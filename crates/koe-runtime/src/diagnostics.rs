@@ -129,6 +129,58 @@ impl KoeRuntime {
         Ok(())
     }
 
+    /// Advances timers and returns the diagnostic projection shared by CLI and local bridge.
+    pub fn doctor_snapshot(&mut self, now: u64) -> Value {
+        self.poll_timers(0, now);
+        self.doctor_snapshot_readonly()
+    }
+
+    pub(crate) fn device_json(&self) -> Value {
+        let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
+        serde_json::to_value(
+            self.device
+                .snapshot_dtos(&self.root, &self.store, live_record_id, live_duration_ms)
+                .0,
+        )
+        .unwrap_or(Value::Null)
+    }
+
+    pub(crate) fn device_status_mcp_json(&self, now: u64) -> Value {
+        let mut device = self.device_json();
+        if let Some(obj) = device.as_object_mut() {
+            obj.insert(
+                "secondaryHardware".into(),
+                self.device.secondary_hardware_mcp_json(),
+            );
+            obj.insert(
+                "inboxSyncStatus".into(),
+                serde_json::to_value(self.inbox_sync_dto(now)).unwrap_or(Value::Null),
+            );
+        }
+        device
+    }
+
+    pub(crate) fn record_has_highlights(&self, id: &str) -> bool {
+        self.store
+            .record_header(id)
+            .is_some_and(koe_client_services::product_store::RecordHeader::has_highlights)
+    }
+
+    // Keep old physical links local. Only a visible entry represents the entire note.
+    pub(crate) fn entry_has_highlights(&self, id: &str) -> bool {
+        if self.store.voice_note_entry_id(id) != Some(id) {
+            return self.record_has_highlights(id);
+        }
+        self.store.voice_note_for_record(id).is_some_and(|note| {
+            !note.marks_ms.is_empty()
+                || note.members.iter().any(|member| {
+                    self.store
+                        .record_header(&member.record_id)
+                        .is_some_and(|header| header.is_live() && header.has_highlights())
+                })
+        })
+    }
+
     /// Builds the expanded read-only doctor projection without advancing timers or mutating state.
     #[must_use]
     pub fn doctor_snapshot_readonly(&self) -> Value {

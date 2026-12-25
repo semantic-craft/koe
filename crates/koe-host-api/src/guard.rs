@@ -51,16 +51,19 @@ pub(crate) fn string(value: String) -> *mut c_char {
 }
 
 #[allow(unsafe_code)]
-pub(crate) unsafe fn read_string(pointer: *const c_char) -> Option<String> {
+pub(crate) unsafe fn borrow_str<'a>(pointer: *const c_char) -> Option<&'a str> {
     if pointer.is_null() {
         None
     } else {
-        // SAFETY: Caller guarantees `pointer` is a valid NUL-terminated C string.
-        unsafe { CStr::from_ptr(pointer) }
-            .to_str()
-            .ok()
-            .map(str::to_string)
+        // SAFETY: Caller guarantees `pointer` is a valid NUL-terminated C string for `'a`.
+        unsafe { CStr::from_ptr(pointer) }.to_str().ok()
     }
+}
+
+#[allow(unsafe_code)]
+pub(crate) unsafe fn read_string(pointer: *const c_char) -> Option<String> {
+    // SAFETY: Caller guarantees `pointer` is a valid NUL-terminated C string.
+    unsafe { borrow_str(pointer) }.map(str::to_owned)
 }
 
 struct SessionEntry {

@@ -18,26 +18,29 @@ public struct SidebarView: View {
 
             ForEach(HostSection.menuSections, id: \.self) { dest in
                 if dest == .settings {
-                    Divider()
-                        .overlay(AppColors.border)
+                    KoeHairlineDivider()
                         .padding(.vertical, AppSpacing.sm)
                 }
                 navigationRow(dest, sidebar: sidebar)
             }
 
             Spacer(minLength: AppSpacing.md)
-            VStack(spacing: AppSpacing.sm) {
-                if sidebar.showBeanDock {
-                    beanDockButton(sidebar)
-                }
-                if sidebar.showDjiDock {
-                    djiDockButton
+            if sidebar.showBeanDock || sidebar.showDjiDock {
+                KoeHairlineDivider()
+                    .padding(.bottom, AppSpacing.xs)
+                VStack(spacing: AppSpacing.xs) {
+                    if sidebar.showBeanDock {
+                        beanDockButton(sidebar)
+                    }
+                    if sidebar.showDjiDock {
+                        djiDockButton
+                    }
                 }
             }
         }
         .padding(AppSpacing.md)
         .frame(width: 208)
-        .background(AppColors.bgPanel)
+        .background(KoeSidebarVisualEffect())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Sidebar.container)
         .onChange(of: store.updatePopoverRequestCount) { _, newValue in
@@ -73,12 +76,18 @@ public struct SidebarView: View {
                         .truncationMode(.tail)
                 }
                 .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(AppColors.surface1, in: Capsule())
-                .overlay(Capsule().stroke(sidebar.hasAvailableUpdate ? AppColors.brandAccent.opacity(0.45) : AppColors.border))
+                .frame(height: 22)
+                .background(AppColors.bgSubtle.opacity(0.75), in: Capsule())
+                .overlay(
+                    Capsule().stroke(
+                        (sidebar.hasAvailableUpdate ? AppColors.brandAccent.opacity(0.45) : AppColors.border).opacity(0.85),
+                        lineWidth: 0.5
+                    )
+                )
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .help("版本 v\(sidebar.appVersion)（构建 \(sidebar.appBuild)），点击检查软件更新")
             .accessibilityIdentifier(KoeAccessibilityID.Sidebar.versionButton)
             .accessibilityValue(sidebar.hasAvailableUpdate ? "update_available" : "v\(sidebar.appVersion)")
@@ -135,16 +144,20 @@ public struct SidebarView: View {
                     .foregroundStyle(AppColors.textMuted)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                isBeanHovered ? AppColors.hoverFill : AppColors.surface1,
-                in: RoundedRectangle(cornerRadius: AppRadii.cardInner)
+                isBeanHovered ? AppColors.hoverFill.opacity(0.75) : AppColors.bgSubtle.opacity(0.55),
+                in: RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous)
             )
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous)
+                    .stroke(AppColors.border.opacity(0.65), lineWidth: 0.5)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { hovering in isBeanHovered = hovering }
         .accessibilityLabel("录音豆，\(beanDockStatus(sidebar))")
         .accessibilityIdentifier(KoeAccessibilityID.Sidebar.beanDockButton)
@@ -177,16 +190,20 @@ public struct SidebarView: View {
             }
             .font(.system(size: AppFontSizes.xs))
             .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                isDjiHovered ? AppColors.hoverFill : AppColors.surface1,
-                in: RoundedRectangle(cornerRadius: AppRadii.cardInner)
+                isDjiHovered ? AppColors.hoverFill.opacity(0.75) : AppColors.bgSubtle.opacity(0.55),
+                in: RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous)
             )
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous)
+                    .stroke(AppColors.border.opacity(0.65), lineWidth: 0.5)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { hovering in isDjiHovered = hovering }
         .accessibilityLabel("\(dji.displayName)，\(store.today.picker?.djiBadge ?? dji.displayStatus)")
         .accessibilityIdentifier(KoeAccessibilityID.Sidebar.djiDockButton)
@@ -202,7 +219,7 @@ public struct SidebarView: View {
         let hovered = hoveredSection == dest
         let count: Int? = switch dest {
         case .records: sidebar.recordCount
-        case .tasks: sidebar.proposedTaskCount
+        case .tasks: sidebar.activeTaskCount
         default: nil
         }
         return Button {
@@ -218,7 +235,7 @@ public struct SidebarView: View {
                 Spacer(minLength: 4)
                 if let count {
                     Text("\(count)")
-                        .font(.system(size: AppFontSizes.xs, weight: selected ? .medium : .regular))
+                        .font(.system(size: AppFontSizes.xs, weight: selected ? .semibold : .regular))
                         .foregroundStyle(selected ? AppColors.textPrimary : AppColors.textMuted)
                         .monospacedDigit()
                 }
@@ -226,14 +243,15 @@ public struct SidebarView: View {
             .font(.system(size: AppFontSizes.sm, weight: selected ? .semibold : .regular))
             .foregroundStyle(selected ? AppColors.textPrimary : AppColors.textSecondary)
             .padding(.horizontal, AppSpacing.md)
-            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: 33, alignment: .leading)
             .background(
-                selected ? AppColors.accentSoft : (hovered ? AppColors.hoverFill.opacity(0.65) : Color.clear),
-                in: RoundedRectangle(cornerRadius: AppRadii.control)
+                selected ? AppColors.accentSoft.opacity(0.9) : (hovered ? AppColors.hoverFill.opacity(0.55) : Color.clear),
+                in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .accessibilityIdentifier(KoeAccessibilityID.Sidebar.navItem(dest.rawValue))
         .accessibilityValue(selected ? "selected" : "unselected")
         .onHover { isHovering in

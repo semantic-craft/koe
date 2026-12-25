@@ -47,12 +47,12 @@ struct RecordRow: View {
             }
         }
         .padding(.horizontal, AppSpacing.lg)
-        .padding(.vertical, AppSpacing.md)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(rowBackground)
         .overlay(alignment: .bottom) {
             if showBottomDivider {
-                Rectangle().fill(AppColors.border).frame(height: 1).padding(.leading, AppSpacing.lg)
+                KoeHairlineDivider(leadingInset: AppSpacing.lg)
             }
         }
         .contentShape(Rectangle())
@@ -154,9 +154,9 @@ struct RecordRow: View {
                     store.send(.selectRecord(recordId: record.id))
                 }
             } label: {
-                HStack(spacing: 14) {
+                HStack(spacing: 12) {
                     recordIcon
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(record.title)
                             .font(.system(size: AppFontSizes.sm, weight: .medium))
                             .foregroundStyle(AppColors.textPrimary)
@@ -165,12 +165,13 @@ struct RecordRow: View {
                             Text(preview)
                                 .font(.system(size: AppFontSizes.xs))
                                 .foregroundStyle(AppColors.textMuted)
-                                .lineLimit(2)
+                                .lineLimit(1)
                         }
                         Text(metadataLine)
                             .font(.system(size: AppFontSizes.xs))
                             .foregroundStyle(AppColors.textMuted)
                             .monospacedDigit()
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 10)
                 }
@@ -178,6 +179,7 @@ struct RecordRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .accessibilityIdentifier(KoeAccessibilityID.Records.row(record.id))
             .accessibilityValue(isManaging ? (isSelected ? "selected" : "unselected") : record.status)
         }
@@ -185,9 +187,10 @@ struct RecordRow: View {
 
     private var recordIcon: some View {
         Image(systemName: record.durationMs > 0 ? "waveform" : "doc.text")
+            .font(.system(size: AppFontSizes.xs, weight: .medium))
             .foregroundStyle(AppColors.textSecondary)
-            .frame(width: 36, height: 36)
-            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+            .frame(width: 30, height: 30)
+            .background(AppColors.bgSubtle.opacity(0.85), in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous))
     }
 
     private var metadataBadges: some View {
@@ -264,12 +267,13 @@ struct RecordRow: View {
             Image(systemName: systemImage)
                 .font(.system(size: AppFontSizes.xs, weight: .medium))
                 .foregroundStyle(tint)
-                .frame(width: 30, height: 30)
-                .background(AppColors.surface0, in: RoundedRectangle(cornerRadius: AppRadii.control))
-                .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+                .frame(width: 28, height: 28)
+                .background(AppColors.surface0, in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .help(label)
         .accessibilityLabel(label)
     }

@@ -10,8 +10,8 @@ mod wakeup;
 pub use credentials::KoeCredentialCallback;
 pub use guard::{HostSessionGuard, PcmIngestInput};
 pub(crate) use guard::{
-    guarded, in_host_callback, ingest_bounded_bytes, read_string, register_session, remove_session,
-    session_wakeup, string, with_session,
+    borrow_str, guarded, in_host_callback, ingest_bounded_bytes, read_string, register_session,
+    remove_session, session_wakeup, string, with_session,
 };
 pub use wakeup::{
     KoeWakeupCallback, koe_host_session_next_timer_delay_ms,
@@ -246,12 +246,12 @@ pub unsafe extern "C" fn koe_host_session_dispatch_json(
     epoch: u64,
 ) -> *mut c_char {
     guarded(|| {
-        // SAFETY: Forwarded caller contract.
-        let Some(command) = (unsafe { read_string(command) }) else {
+        // SAFETY: Forwarded caller contract; `command` stays valid for the duration of this call.
+        let Some(command) = (unsafe { borrow_str(command) }) else {
             return std::ptr::null_mut();
         };
         let Some(json_out) =
-            with_session(handle, |rt| rt.dispatch_json(&command, now(epoch)))
+            with_session(handle, |rt| rt.dispatch_json(command, now(epoch)))
         else {
             return std::ptr::null_mut();
         };
@@ -289,12 +289,12 @@ pub unsafe extern "C" fn koe_host_session_ingest_pcm(
         {
             return KoePcmReceipt::default();
         }
-        // SAFETY: Forwarded caller contract guarantees valid NUL-terminated UTF-8 strings or null.
+        // SAFETY: Forwarded caller contract guarantees valid NUL-terminated UTF-8 strings or null for this call.
         let (Some(record_id), Some(session_id), Some(lane)) = (unsafe {
             (
-                read_string(record_id),
-                read_string(session_id),
-                read_string(lane),
+                borrow_str(record_id),
+                borrow_str(session_id),
+                borrow_str(lane),
             )
         }) else {
             return KoePcmReceipt::default();
@@ -304,9 +304,9 @@ pub unsafe extern "C" fn koe_host_session_ingest_pcm(
         let timing = has_timing.then_some((epoch, captured_start_ns));
         let Some(receipt) = with_session(handle, |rt| {
             rt.ingest_microphone_pcm(koe_runtime::MicrophonePcmChunk {
-                record_id: &record_id,
-                session_id: &session_id,
-                lane: &lane,
+                record_id,
+                session_id,
+                lane,
                 sequence,
                 samples: slice,
                 timing,

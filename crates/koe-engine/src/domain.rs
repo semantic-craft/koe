@@ -866,6 +866,15 @@ impl RecordingAggregate {
     }
 }
 
+/// A source in exactly one recording's utterance spine.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceRef {
+    /// Owning recording.
+    pub record_id: String,
+    /// Stable utterance identifier inside that recording.
+    pub segment_id: SegmentId,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

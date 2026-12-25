@@ -91,18 +91,23 @@ fn format_cjk_key(key: u32, buf: &mut String) {
 /// ASCII-CJK boundary bigrams, Latin tokens, camelCase sub-parts, and Latin stems).
 ///
 /// Every emitted token contains only `[a-z0-9\u{4E00}-\u{9FFF}]`.
+#[inline]
 #[must_use]
 pub fn tokenize_for_index(text: &str) -> String {
     let mut out = String::with_capacity(text.len().saturating_mul(2));
-    let mut cjk_buf = String::with_capacity(8);
     let _ = for_each_cjk_term(text, true, |key| {
-        cjk_buf.clear();
-        format_cjk_key(key, &mut cjk_buf);
-        if !cjk_buf.is_empty() {
+        let left = char::from_u32(key >> 16).filter(|&c| is_valid_token_char(c));
+        let right = char::from_u32(key & 0xffff).filter(|&c| c != '\0' && is_valid_token_char(c));
+        if left.is_some() || right.is_some() {
             if !out.is_empty() {
                 out.push(' ');
             }
-            out.push_str(&cjk_buf);
+            if let Some(c) = left {
+                out.push(c);
+            }
+            if let Some(c) = right {
+                out.push(c);
+            }
         }
     });
     let mut scratch = String::new();
@@ -124,47 +129,52 @@ pub fn tokenize_for_index(text: &str) -> String {
 /// stemmed Latin tokens. Up to 48 CJK terms and 16 Latin terms are reserved so verbose
 /// Chinese queries cannot starve English tokens; unused quota on either side rolls over
 /// to the other up to 64 total. Every emitted token contains only `[a-z0-9\u{4E00}-\u{9FFF}]`.
+#[inline]
 #[must_use]
 pub fn tokenize_for_query(query: &str) -> Vec<String> {
     let trimmed = query.trim_matches(|ch: char| !ch.is_alphanumeric());
     let single_han =
         trimmed.chars().count() == 1 && trimmed.chars().next().is_some_and(is_cjk_ideograph);
-    let mut seen_cjk = BTreeSet::new();
-    let mut cjk_terms = Vec::new();
-    let mut cjk_buf = String::with_capacity(8);
+    let mut cjk_keys: Vec<u32> = Vec::with_capacity(MAX_QUERY_TERMS.min(16));
     let _ = for_each_cjk_term(query, single_han, |key| {
-        if cjk_terms.len() >= MAX_QUERY_TERMS {
+        if cjk_keys.len() >= MAX_QUERY_TERMS || cjk_keys.contains(&key) {
             return;
         }
-        cjk_buf.clear();
-        format_cjk_key(key, &mut cjk_buf);
-        if !cjk_buf.is_empty() && seen_cjk.insert(cjk_buf.clone()) {
-            cjk_terms.push(cjk_buf.clone());
+        let left_ok = char::from_u32(key >> 16).is_some_and(is_valid_token_char);
+        let right = key & 0xffff;
+        let right_ok = right != 0 && char::from_u32(right).is_some_and(is_valid_token_char);
+        if left_ok || right_ok {
+            cjk_keys.push(key);
         }
     });
-    let mut seen_latin = BTreeSet::new();
-    let mut latin_terms = Vec::new();
+    let mut latin_terms: Vec<String> = Vec::with_capacity(16);
     let mut scratch = String::new();
     for_each_latin_term_with_scratch(query, &mut scratch, |term| {
         if latin_terms.len() >= MAX_QUERY_TERMS
             || term.is_empty()
-            || !term.chars().all(is_valid_token_char)
+            || !term.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && !term.chars().all(is_valid_token_char)
         {
             return;
         }
-        if !seen_latin.contains(term) {
-            let owned = term.to_owned();
-            seen_latin.insert(owned.clone());
-            latin_terms.push(owned);
+        if !latin_terms.iter().any(|existing| existing == term) {
+            latin_terms.push(term.to_owned());
         }
     });
     let cjk_quota =
         RESERVED_CJK_QUERY_TERMS.max(MAX_QUERY_TERMS.saturating_sub(latin_terms.len()));
-    let cjk_take = cjk_terms.len().min(cjk_quota);
+    let cjk_take = cjk_keys.len().min(cjk_quota);
     let latin_take = latin_terms.len().min(MAX_QUERY_TERMS.saturating_sub(cjk_take));
-    cjk_terms.truncate(cjk_take);
-    cjk_terms.extend(latin_terms.into_iter().take(latin_take));
-    cjk_terms
+    let mut out = Vec::with_capacity(cjk_take + latin_take);
+    for &key in &cjk_keys[..cjk_take] {
+        let mut s = String::with_capacity(6);
+        format_cjk_key(key, &mut s);
+        if !s.is_empty() {
+            out.push(s);
+        }
+    }
+    out.extend(latin_terms.into_iter().take(latin_take));
+    out
 }
 
 fn stem_latin_token(token: &str) -> Cow<'_, str> {

@@ -11,7 +11,7 @@ use crate::device::{
     DjiTxRecordingIntent, DjiUsbAdapterEvent, DjiUsbIngestOutcome, DjiUsbInput,
 };
 use crate::inbox_bridge::{
-    InboxPollMode, InboxStepOutcome, InboxSyncDto, RetentionGuardUpdate,
+    InboxPollMode, InboxStepOutcome, RetentionGuardUpdate,
 };
 use crate::observability::lifecycle;
 use crate::KoeRuntime;
@@ -1440,14 +1440,6 @@ impl KoeRuntime {
                 },
             );
         }
-    }
-
-    pub(crate) fn inbox_sync_dto(&self, _now: u64) -> InboxSyncDto {
-        self.inbox_bridge.dto(
-            &self.root,
-            self.platform.kind,
-            self.effective_audio_retention_days(),
-        )
     }
 
     fn apply_inbox_step_outcome(&mut self, outcome: &InboxStepOutcome) {

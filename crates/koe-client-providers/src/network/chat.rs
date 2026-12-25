@@ -31,8 +31,10 @@ pub(super) async fn complete(
             None => {}
         }
     }
+    let body = serde_json::to_vec(&payload).map_err(|_| "问答请求编码失败")?;
     let mut response = request
-        .json(&payload)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
         .send()
         .await
         .map_err(|error| {

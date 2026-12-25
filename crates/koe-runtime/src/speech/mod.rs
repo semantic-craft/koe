@@ -397,8 +397,10 @@ pub(crate) struct SpeechSessionSummary<'a> {
 
 pub(crate) struct SpeechState {
     wakeup: WakeupSignal,
+    models_root: std::path::PathBuf,
     worker: Option<OfflineSpeechWorker>,
     worker_error: Option<String>,
+    worker_started: bool,
     loaded_model_id: Option<String>,
     preparation: Option<ModelPreparation>,
     apple_owner: Option<u64>,
@@ -413,15 +415,12 @@ pub(crate) struct SpeechState {
 
 impl SpeechState {
     pub fn new(root: &Path, wakeup: WakeupSignal) -> Self {
-        let (worker, worker_error) =
-            match OfflineSpeechWorker::new(root.join("speech-models"), wakeup.clone()) {
-                Ok(worker) => (Some(worker), None),
-                Err(error) => (None, Some(error)),
-            };
         Self {
             wakeup,
-            worker,
-            worker_error,
+            models_root: root.join("speech-models"),
+            worker: None,
+            worker_error: None,
+            worker_started: false,
             loaded_model_id: None,
             preparation: None,
             apple_owner: None,
@@ -433,6 +432,21 @@ impl SpeechState {
             caption_revision: 0,
             active_vocabulary: Vec::new(),
         }
+    }
+
+    pub(super) fn ensure_worker(&mut self) -> Result<&OfflineSpeechWorker, String> {
+        if self.worker.is_none() && !self.worker_started {
+            self.worker_started = true;
+            match OfflineSpeechWorker::new(self.models_root.clone(), self.wakeup.clone()) {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => self.worker_error = Some(error),
+            }
+        }
+        self.worker.as_ref().ok_or_else(|| {
+            self.worker_error
+                .clone()
+                .unwrap_or_else(|| "本机识别不可用".into())
+        })
     }
 
     fn sync_vocabulary(&mut self, host: &SpeechHost<'_>) {
@@ -562,6 +576,37 @@ impl SpeechState {
             }
         }
         false
+    }
+
+    pub(crate) fn session_ids(&self) -> impl Iterator<Item = &str> {
+        self.sessions.keys().map(String::as_str)
+    }
+
+    pub(crate) fn hash_session_ids(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.sessions.len().hash(h);
+        for id in self.sessions.keys() {
+            id.len().hash(h);
+            h.write(id.as_bytes());
+        }
+    }
+
+    pub(crate) fn hash_session_summaries(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.sessions.len().hash(h);
+        for (id, s) in &self.sessions {
+            id.len().hash(h);
+            h.write(id.as_bytes());
+            s.capture_source().map(|src| src as u8).hash(h);
+            s.is_terminal().hash(h);
+            let mut count = 0usize;
+            for draft in s.drafts() {
+                count += 1;
+                draft.len().hash(h);
+                h.write(draft.as_bytes());
+            }
+            count.hash(h);
+        }
     }
 
     pub(crate) fn session_summaries(&self) -> Vec<SpeechSessionSummary<'_>> {
@@ -1376,6 +1421,9 @@ impl SpeechState {
         s: &mut SpeechSession,
         finish: bool,
     ) -> Result<(), String> {
+        if matches!(s.backend, SpeechBackend::DownloadedLocal { .. }) {
+            let _ = self.ensure_worker()?;
+        }
         let primary_speaker = s.active_speaker.clone();
         match &mut s.backend {
             SpeechBackend::AppleLocal {

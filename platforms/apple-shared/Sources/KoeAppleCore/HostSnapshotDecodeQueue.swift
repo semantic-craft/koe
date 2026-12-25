@@ -1,4 +1,5 @@
 import CKoeHostApi
+import Darwin
 import Dispatch
 import Foundation
 import os
@@ -8,6 +9,25 @@ public enum SnapshotDecodeOutcome: Sendable {
     case nullResponse
     case decodeFailed(any Error)
     case cancelled
+}
+
+public enum SessionOpenOutcome: Sendable {
+    case opened(handle: UInt64, snapshot: HostSnapshot, projectedNowSec: UInt64)
+    case openedWithNullSnapshot(handle: UInt64)
+    case openedWithDecodeFailure(handle: UInt64, error: any Error)
+    case openFailed
+    case cancelled
+
+    var openedHandle: UInt64? {
+        switch self {
+        case let .opened(handle, _, _),
+             let .openedWithNullSnapshot(handle),
+             let .openedWithDecodeFailure(handle, _):
+            return handle != 0 ? handle : nil
+        case .openFailed, .cancelled:
+            return nil
+        }
+    }
 }
 
 public final class HostSnapshotDecodeQueue: @unchecked Sendable {
@@ -38,6 +58,8 @@ public final class HostSnapshotDecodeQueue: @unchecked Sendable {
     }
 
     private let queue: DispatchQueue
+    private let releaseQueue = DispatchQueue(label: "com.semanticcraft.koe.snapshot-release", qos: .utility)
+    private let lastPressureReliefNs = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     private let queueDecoder = JSONDecoder()
     private let state = OSAllocatedUnfairLock(initialState: CoalescingState())
     private let hooks: OSAllocatedUnfairLock<Hooks>
@@ -104,6 +126,41 @@ public final class HostSnapshotDecodeQueue: @unchecked Sendable {
         }
     }
 
+    public func enqueueSessionOpen(
+        workspacePath: String,
+        credentials: HostCredentials?,
+        nowEpochSec: UInt64,
+        onComplete: @escaping @MainActor @Sendable (SessionOpenOutcome) -> Void
+    ) {
+        let epoch = state.withLock(\.epoch)
+        queue.async { [weak self] in
+            guard let self else { return }
+            let outcome = self.performSessionOpen(
+                workspacePath: workspacePath,
+                credentials: credentials,
+                nowEpochSec: nowEpochSec,
+                epoch: epoch
+            )
+            guard self.isActive(epoch: epoch) else {
+                if let handle = outcome.openedHandle {
+                    _ = koe_host_session_destroy(handle)
+                }
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isActive(epoch: epoch) else {
+                    if let handle = outcome.openedHandle {
+                        _ = koe_host_session_destroy(handle)
+                    }
+                    return
+                }
+                MainActor.assumeIsolated {
+                    onComplete(outcome)
+                }
+            }
+        }
+    }
+
     public func cancelAll() {
         state.withLock { current in
             current.epoch &+= 1
@@ -113,8 +170,36 @@ public final class HostSnapshotDecodeQueue: @unchecked Sendable {
     }
 
     func releaseOffMain(_ snapshot: HostSnapshot) {
-        queue.async {
+        releaseQueue.async { [weak self] in
             withExtendedLifetime(snapshot) {}
+            self?.relieveMallocPressureIfDue()
+        }
+    }
+
+    func releaseValuesOffMain<T: Sendable>(_ values: T) {
+        releaseQueue.async { [weak self] in
+            withExtendedLifetime(values) {}
+            self?.relieveMallocPressureIfDue()
+        }
+    }
+
+    public func reclaimMemoryPressureOffMain() {
+        releaseQueue.async { [weak self] in
+            self?.relieveMallocPressureIfDue()
+        }
+    }
+
+    private func relieveMallocPressureIfDue() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let shouldRelieve = lastPressureReliefNs.withLock { last in
+            if now >= last, now - last < 500_000_000 {
+                return false
+            }
+            last = now
+            return true
+        }
+        if shouldRelieve {
+            _ = malloc_zone_pressure_relief(nil, 0)
         }
     }
 
@@ -184,6 +269,44 @@ public final class HostSnapshotDecodeQueue: @unchecked Sendable {
         }
     }
 
+    private func performSessionOpen(
+        workspacePath: String,
+        credentials: HostCredentials?,
+        nowEpochSec: UInt64,
+        epoch: UInt64
+    ) -> SessionOpenOutcome {
+        guard isActive(epoch: epoch) else { return .cancelled }
+        let handle: UInt64
+        if let credentials {
+            let context = Unmanaged.passUnretained(credentials as AnyObject).toOpaque()
+            handle = workspacePath.withCString {
+                koe_host_session_create_with_credentials($0, hostCredentialCallback, context, credentials.isolated)
+            }
+        } else {
+            handle = workspacePath.withCString { koe_host_session_create($0) }
+        }
+        guard handle != 0 else { return .openFailed }
+        guard isActive(epoch: epoch) else {
+            _ = koe_host_session_destroy(handle)
+            return .cancelled
+        }
+        guard let pointer = koe_host_session_snapshot_json(handle, nowEpochSec) else {
+            return .openedWithNullSnapshot(handle: handle)
+        }
+        defer { koe_host_string_free(pointer) }
+        switch decodeResponsePointer(pointer, projectedNowSec: nowEpochSec, epoch: epoch) {
+        case let .decoded(snapshot, projectedNowSec):
+            return .opened(handle: handle, snapshot: snapshot, projectedNowSec: projectedNowSec)
+        case let .decodeFailed(error):
+            return .openedWithDecodeFailure(handle: handle, error: error)
+        case .nullResponse:
+            return .openedWithNullSnapshot(handle: handle)
+        case .cancelled:
+            _ = koe_host_session_destroy(handle)
+            return .cancelled
+        }
+    }
+
     private func performRefresh(_ request: RefreshRequest, epoch: UInt64) -> SnapshotDecodeOutcome {
         guard isActive(epoch: epoch) else { return .cancelled }
         guard let pointer = koe_host_session_snapshot_json(request.handle, request.nowEpochSec) else {
@@ -219,18 +342,18 @@ public final class HostSnapshotDecodeQueue: @unchecked Sendable {
         let currentHooks = hooks.withLock { $0 }
         currentHooks.preDecodeHook?()
         guard isActive(epoch: epoch) else { return .cancelled }
-        // `pointer` stays valid until the caller's `defer { koe_host_string_free(pointer) }` runs.
-        let data = Data(
-            bytesNoCopy: UnsafeMutableRawPointer(pointer),
-            count: strlen(pointer),
-            deallocator: .none
-        )
         do {
-            let snapshot: HostSnapshot
-            if let decodeHook = currentHooks.decodeHook {
-                snapshot = try decodeHook(data)
-            } else {
-                snapshot = try queueDecoder.decode(HostSnapshot.self, from: data)
+            let snapshot: HostSnapshot = try autoreleasepool {
+                // `pointer` stays valid until the caller's `defer { koe_host_string_free(pointer) }` runs.
+                let data = Data(
+                    bytesNoCopy: UnsafeMutableRawPointer(pointer),
+                    count: strlen(pointer),
+                    deallocator: .none
+                )
+                if let decodeHook = currentHooks.decodeHook {
+                    return try decodeHook(data)
+                }
+                return try queueDecoder.decode(HostSnapshot.self, from: data)
             }
             guard isActive(epoch: epoch) else { return .cancelled }
             return .decoded(snapshot, projectedNowSec: projectedNowSec)

@@ -1,10 +1,9 @@
 use std::collections::{BTreeSet, HashSet};
 
-use crate::capture::MicrophoneStatus;
 use crate::host::selection::MIN_RECORD_WINDOW_FLOOR;
 use crate::projection::LiveRecordRowDto;
 use crate::{KoeRuntime, RecordHeader, RecordQuery};
-use koe_client_services::product_store::VoiceNoteSummary;
+use koe_client_services::product_store::{ProductStore, VoiceNoteSummary};
 use koe_engine::context::SearchFilter;
 use koe_engine::product::{RecordMode, SearchScope};
 use serde::Serialize;
@@ -41,7 +40,7 @@ pub(super) struct RecordSearchHitDto<'a> {
 }
 
 pub(super) struct RecordWindowFilter<'a> {
-    runtime: &'a KoeRuntime,
+    store: &'a ProductStore,
     window_days: Option<u32>,
     cutoff_epoch_sec: Option<u64>,
     pinned_ids: BTreeSet<&'a str>,
@@ -65,13 +64,25 @@ impl<'a> RecordWindowFilter<'a> {
             .enumerate()
             .filter(|(index, record)| {
                 *index < MIN_RECORD_WINDOW_FLOOR
-                    || self.runtime.entry_created_at(record) >= cutoff
+                    || entry_created_at_in_store(self.store, record) >= cutoff
                     || self.pinned_ids.contains(record.id())
                     || extra_pinned.is_some_and(|extra| extra.contains(record.id()))
             })
             .map(|(_, record)| record)
             .collect()
     }
+}
+
+fn entry_created_at_in_store(store: &ProductStore, record: &RecordHeader) -> u64 {
+    let created = record.created_at_epoch_sec();
+    if record.mode() != RecordMode::AllDay {
+        return created;
+    }
+    // Offline Bean timestamps each slice. Its source clock survives a change of entry.
+    store
+        .voice_note_for_record(record.id())
+        .and_then(|note| note.members.iter().find(|m| m.record_id == record.id()))
+        .map_or(created, |m| created.saturating_sub(m.start_ms / 1_000))
 }
 
 // Only remove a repeated heading at a word or punctuation boundary. A shared
@@ -165,20 +176,12 @@ impl KoeRuntime {
             })
     }
 
-    pub(crate) fn is_all_day_event(&self, record: &RecordHeader) -> bool {
+    pub(super) fn is_all_day_event(&self, record: &RecordHeader) -> bool {
         crate::processing::daily_rollup::is_all_day_event(&self.store, record)
     }
 
     pub(crate) fn entry_created_at(&self, record: &RecordHeader) -> u64 {
-        let created = record.created_at_epoch_sec();
-        if record.mode() != RecordMode::AllDay {
-            return created;
-        }
-        // Offline Bean timestamps each slice. Its source clock survives a change of entry.
-        self.store
-            .voice_note_for_record(record.id())
-            .and_then(|note| note.members.iter().find(|m| m.record_id == record.id()))
-            .map_or(created, |m| created.saturating_sub(m.start_ms / 1_000))
+        entry_created_at_in_store(&self.store, record)
     }
 
     pub(crate) fn entry_duration_ms(
@@ -252,11 +255,7 @@ impl KoeRuntime {
         )
     }
 
-    pub(super) fn pinned_record_ids<'a>(
-        &'a self,
-        live_record_id: Option<&'a str>,
-        microphone: Option<&'a MicrophoneStatus<'a>>,
-    ) -> BTreeSet<&'a str> {
+    fn pinned_record_ids<'a>(&'a self, live_record_id: Option<&'a str>) -> BTreeSet<&'a str> {
         let mut pinned = BTreeSet::new();
         for id in [
             self.selection.location.record.as_deref(),
@@ -284,16 +283,8 @@ impl KoeRuntime {
         {
             pinned.insert(id);
         }
-        for (_, id) in self
-            .capture
-            .projection_key_fragments(microphone)
-            .active_captures
-        {
-            pinned.insert(id.as_str());
-        }
-        for summary in self.speech.session_summaries() {
-            pinned.insert(summary.id);
-        }
+        pinned.extend(self.capture.active_capture_record_ids());
+        pinned.extend(self.speech.session_ids());
         pinned
     }
 
@@ -301,14 +292,13 @@ impl KoeRuntime {
         &'a self,
         now: u64,
         live_record_id: Option<&'a str>,
-        microphone: Option<&'a MicrophoneStatus<'a>>,
     ) -> RecordWindowFilter<'a> {
         RecordWindowFilter {
-            runtime: self,
+            store: &self.store,
             window_days: self.selection.record_window_days(),
             cutoff_epoch_sec: self.window_cutoff_epoch_sec(now),
             pinned_ids: self
-                .pinned_record_ids(live_record_id, microphone)
+                .pinned_record_ids(live_record_id)
                 .into_iter()
                 .map(|id| self.entry_id(id))
                 .collect(),

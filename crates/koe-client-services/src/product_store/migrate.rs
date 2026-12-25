@@ -27,6 +27,50 @@ static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(super) type OpenedWorkspace = (SqliteBackend, ProductWorkspace, BTreeMap<String, RecordHeader>);
 
+pub(super) fn open_readonly_fast(directory: &Path) -> Result<OpenedWorkspace, StoreError> {
+    let db_path = directory.join(WORKSPACE_DB_FILE);
+    let legacy_path = directory.join(PRODUCT_WORKSPACE_FILE);
+    reject_db_family_symlinks(&db_path)?;
+    reject_symlink_path(&legacy_path)?;
+
+    if fs::symlink_metadata(&db_path).is_ok() {
+        let backend = SqliteBackend::open_readonly(&db_path)?;
+        let (version, state) = backend.read_migration_header()?;
+        if version != SCHEMA_VERSION || state != MIGRATION_COMPLETE {
+            return Err(StoreError::InvalidData(
+                "SQLite workspace has unsupported schema_version or incomplete migration".into(),
+            ));
+        }
+        let (meta, headers) = backend.load_headers_and_meta_fast()?;
+        return Ok((backend, meta, headers));
+    }
+
+    if let Ok(dir_meta) = fs::symlink_metadata(directory) {
+        if !dir_meta.is_dir() {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                "workspace path is not a directory",
+            )));
+        }
+    }
+
+    if fs::symlink_metadata(&legacy_path).is_ok() {
+        let raw = read_checked_string(&legacy_path)?;
+        let decoded = codec::decode(&raw)?;
+        let backend = SqliteBackend::create_in_memory_readonly(&decoded)?;
+        let (meta, entries) = decoded.split_records();
+        let headers = entries
+            .into_iter()
+            .map(|(id, (record, version))| (id, RecordHeader::from_record(&record, version)))
+            .collect();
+        return Ok((backend, meta, headers));
+    }
+
+    let workspace = ProductWorkspace::new();
+    let backend = SqliteBackend::create_in_memory_readonly(&workspace)?;
+    Ok((backend, workspace, BTreeMap::new()))
+}
+
 pub(super) fn open_or_migrate(directory: &Path) -> Result<OpenedWorkspace, StoreError> {
     let db_path = directory.join(WORKSPACE_DB_FILE);
     let legacy_path = directory.join(PRODUCT_WORKSPACE_FILE);

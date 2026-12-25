@@ -11,7 +11,9 @@ use crate::{
     KoeRuntime,
 };
 use koe_client_services::product_store::RecordHeader;
-use koe_engine::product::{build_day_timeline, ProductRecord, RecordMode};
+use koe_engine::product::{
+    build_day_timeline, ProductRecord, RecordMode, RecordOrigin, ADJOINING_EVENT_MERGE_GAP_SEC,
+};
 use koe_engine::session::{ConnectionPhaseTag, TransferPhaseTag};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -195,20 +197,7 @@ impl KoeRuntime {
         let (today_events, today_ms) = if selected_date.is_some() && selected_date == today {
             (all_day.event_count, all_day.total_recorded_ms)
         } else {
-            let hydrated: Vec<Arc<ProductRecord>> = context
-                .records
-                .iter()
-                .copied()
-                .filter(|r| {
-                    r.is_live()
-                        && self.is_all_day_event(r)
-                        && self.local_date(r.created_at_epoch_sec()) == today
-                })
-                .filter_map(|h| self.store.record(h.id()))
-                .collect();
-            let records: Vec<&ProductRecord> = hydrated.iter().map(Arc::as_ref).collect();
-            let timeline = build_day_timeline(&records);
-            (timeline.event_count, timeline.total_recorded_ms)
+            self.today_all_day_summary(today, context.records)
         };
         let picker = self.mode_picker_dto(
             active_mode,
@@ -227,6 +216,74 @@ impl KoeRuntime {
             all_day,
             live_minutes,
         }
+    }
+
+    fn today_all_day_summary(
+        &self,
+        today: Option<chrono::NaiveDate>,
+        records: &[&RecordHeader],
+    ) -> (usize, u64) {
+        let revision = self.store.state().revision;
+        self.projection_cache
+            .today_all_day_or_compute(revision, today, || {
+                let mut today_headers: Vec<&RecordHeader> = records
+                    .iter()
+                    .copied()
+                    .filter(|r| {
+                        r.is_live()
+                            && self.is_all_day_event(r)
+                            && self.local_date(r.created_at_epoch_sec()) == today
+                    })
+                    .collect();
+                if today_headers.is_empty() {
+                    (0, 0)
+                } else if today_headers.iter().all(|h| {
+                    h.origin() == RecordOrigin::Bean
+                        && h.duration_ms() > 0
+                        && !h.has_dji_tx_lanes()
+                }) {
+                    today_headers.sort_by_key(|h| {
+                        (
+                            h.created_at_epoch_sec(),
+                            h.all_day_ordinal().unwrap_or(0),
+                            h.id(),
+                        )
+                    });
+                    let mut event_count = 0usize;
+                    let mut total_ms = 0u64;
+                    let mut current: Option<(Option<&str>, u64)> = None;
+                    for header in today_headers {
+                        let active_ms = header.duration_ms();
+                        let start_sec = header.created_at_epoch_sec();
+                        let end_sec = start_sec.saturating_add(active_ms.div_ceil(1_000));
+                        let run_id = header.all_day_run_id();
+                        total_ms = total_ms.saturating_add(active_ms);
+                        if let Some((cur_run, cur_end)) =
+                            current.as_mut().filter(|(cur_run, cur_end)| {
+                                cur_run.is_some()
+                                    && *cur_run == run_id
+                                    && start_sec.saturating_sub(*cur_end)
+                                        <= ADJOINING_EVENT_MERGE_GAP_SEC
+                            })
+                        {
+                            *cur_end = (*cur_end).max(end_sec);
+                            let _ = cur_run;
+                        } else {
+                            event_count += 1;
+                            current = Some((run_id, end_sec));
+                        }
+                    }
+                    (event_count, total_ms)
+                } else {
+                    let hydrated: Vec<Arc<ProductRecord>> = today_headers
+                        .into_iter()
+                        .filter_map(|h| self.store.record(h.id()))
+                        .collect();
+                    let refs: Vec<&ProductRecord> = hydrated.iter().map(Arc::as_ref).collect();
+                    let timeline = build_day_timeline(&refs);
+                    (timeline.event_count, timeline.total_recorded_ms)
+                }
+            })
     }
 
     fn mode_picker_dto(

@@ -15,16 +15,16 @@ struct TextServiceSettingsCard: View {
                         .font(.system(size: AppFontSizes.md, weight: .medium))
                     KoeBadge(provider.configured ? "已就绪" : "未配置", tint: provider.configured ? AppColors.success : AppColors.textMuted)
                     Spacer()
-                    Picker("LLM 服务商", selection: Binding(
-                        get: { draft.llmProvider },
-                        set: { draft.selectLlmProvider($0) }
-                    )) {
-                        Text("DeepSeek（官方）").tag("deepseek")
-                        Text("自定义兼容").tag("custom")
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 240)
+                    KoeSegmentedControl(
+                        selection: Binding(
+                            get: { draft.llmProvider },
+                            set: { draft.selectLlmProvider($0) }
+                        ),
+                        options: [
+                            KoeSegmentedOption(value: "deepseek", title: "DeepSeek（官方）"),
+                            KoeSegmentedOption(value: "custom", title: "自定义兼容"),
+                        ]
+                    )
                     .accessibilityIdentifier(KoeAccessibilityID.Settings.textServiceProviderPicker)
                     .accessibilityValue(draft.llmProvider)
                 }

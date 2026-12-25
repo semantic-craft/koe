@@ -83,7 +83,7 @@ struct RecordDetailView: View {
                 }
                 .padding(.horizontal, AppSpacing.page)
 
-                Divider().overlay(AppColors.border)
+                KoeHairlineDivider()
 
                 HStack(alignment: .top, spacing: 0) {
                     ZStack {
@@ -129,7 +129,7 @@ struct RecordDetailView: View {
                         if focus != nil { tab = "transcript" }
                     }
 
-                    Rectangle().fill(AppColors.border).frame(width: 1)
+                    Rectangle().fill(AppColors.border.opacity(0.75)).frame(width: 0.5)
 
                     inspector(tasks: slice.recordTasks, memories: slice.recordMemories)
                         .padding(AppSpacing.lg)
@@ -195,6 +195,7 @@ struct RecordDetailView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .focusEffectDisabled()
                     .foregroundStyle(AppColors.textMuted)
                     .help("重命名")
                     .accessibilityLabel("重命名")
@@ -335,8 +336,8 @@ struct RecordDetailView: View {
                 in: RoundedRectangle(cornerRadius: AppRadii.control)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: AppRadii.control)
-                    .stroke(isFocused ? AppColors.brandAccent.opacity(0.45) : AppColors.border)
+                RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous)
+                    .stroke((isFocused ? AppColors.brandAccent.opacity(0.45) : AppColors.border).opacity(0.85), lineWidth: 0.5)
             )
             .background(
                 AccessibilityAnchor(identifier: chipIdentifier, label: chipLabel) {
@@ -346,6 +347,7 @@ struct RecordDetailView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .help(source.quote)
         .accessibilityLabel(chipLabel)
         .accessibilityIdentifier(chipIdentifier)
@@ -404,6 +406,7 @@ struct RecordDetailView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.tab(key))
         .accessibilityValue(active ? "selected" : "unselected")
     }
@@ -427,16 +430,16 @@ struct RecordDetailView: View {
                 jump(detail.openSourceCommand(for: segment, markMs: mark), segmentID: segment.id)
             }
         } else if detail.showsEmptyMinutes {
-            KoeCard {
-                VStack(spacing: AppSpacing.md) {
-                    EmptyState(icon: "text.alignleft", title: "纪要还没有生成", detail: "原始内容已经保留。整理后，这里会显示结论和对应的原话。")
-                    KoeActionButton("整理纪要", systemImage: "text.alignleft", isPrimary: true) {
-                        store.send(.summarize(recordId: detail.id))
-                    }
-                    .disabled(detail.segments.isEmpty || detail.isProcessing)
-                    .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.summarizeButton)
+            VStack(spacing: AppSpacing.md) {
+                EmptyState(icon: "text.alignleft", title: "纪要还没有生成", detail: "原始内容已保留，整理后可查看结论与原话。")
+                KoeActionButton("整理纪要", systemImage: "text.alignleft", isPrimary: true) {
+                    store.send(.summarize(recordId: detail.id))
                 }
+                .disabled(detail.segments.isEmpty || detail.isProcessing)
+                .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.summarizeButton)
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, AppSpacing.lg)
         }
         ForEach(SummarySectionItem.keyed(detail.visibleSummary)) { item in
             let block = item.section
@@ -534,13 +537,13 @@ struct RecordDetailView: View {
                             }
                             .padding(AppSpacing.md)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
-                            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
+                            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
                         }
                     }
                 }
 
-                Divider().overlay(AppColors.border)
+                KoeHairlineDivider()
 
                 Text("值得记住")
                     .font(.system(size: AppFontSizes.sm, weight: .semibold))
@@ -570,8 +573,8 @@ struct RecordDetailView: View {
                             }
                             .padding(AppSpacing.md)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
-                            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
+                            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
                         }
                     }
                 }

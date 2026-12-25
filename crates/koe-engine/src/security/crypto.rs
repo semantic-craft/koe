@@ -544,13 +544,12 @@ impl AesCipher {
             | (SBOX[(w & 0xFF) as usize] as u32)
     }
 
-    /// Encrypts a single 16-byte block in 32-bit registers using `TE0` rotations.
-    #[must_use]
-    pub fn encrypt_block(&self, input: &[u8; 16]) -> [u8; 16] {
-        let mut s0 = u32::from_be_bytes([input[0], input[1], input[2], input[3]]) ^ self.rk[0];
-        let mut s1 = u32::from_be_bytes([input[4], input[5], input[6], input[7]]) ^ self.rk[1];
-        let mut s2 = u32::from_be_bytes([input[8], input[9], input[10], input[11]]) ^ self.rk[2];
-        let mut s3 = u32::from_be_bytes([input[12], input[13], input[14], input[15]]) ^ self.rk[3];
+    #[inline]
+    fn encrypt_block_words(&self, w: [u32; 4]) -> [u32; 4] {
+        let mut s0 = w[0] ^ self.rk[0];
+        let mut s1 = w[1] ^ self.rk[1];
+        let mut s2 = w[2] ^ self.rk[2];
+        let mut s3 = w[3] ^ self.rk[3];
 
         for r in 1..self.rounds {
             let k = r * 4;
@@ -601,7 +600,18 @@ impl AesCipher {
             | ((SBOX[((s1 >> 8) & 0xFF) as usize] as u32) << 8)
             | (SBOX[(s2 & 0xFF) as usize] as u32))
             ^ self.rk[k + 3];
+        [f0, f1, f2, f3]
+    }
 
+    /// Encrypts a single 16-byte block in 32-bit registers using `TE0` rotations.
+    #[must_use]
+    pub fn encrypt_block(&self, input: &[u8; 16]) -> [u8; 16] {
+        let [f0, f1, f2, f3] = self.encrypt_block_words([
+            u32::from_be_bytes([input[0], input[1], input[2], input[3]]),
+            u32::from_be_bytes([input[4], input[5], input[6], input[7]]),
+            u32::from_be_bytes([input[8], input[9], input[10], input[11]]),
+            u32::from_be_bytes([input[12], input[13], input[14], input[15]]),
+        ]);
         let mut out = [0u8; 16];
         out[0..4].copy_from_slice(&f0.to_be_bytes());
         out[4..8].copy_from_slice(&f1.to_be_bytes());
@@ -612,19 +622,38 @@ impl AesCipher {
 
     /// Applies AES-CTR keystream XOR in-place starting from `iv` (padded/truncated to 16 bytes,
     /// incrementing the 128-bit big-endian counter per 16-byte block like JCE/PointyCastle `SICStreamCipher`).
+    #[inline(always)]
     pub fn apply_ctr_in_place(&self, data: &mut [u8], iv: &[u8]) {
         let mut counter = [0u8; 16];
         let copy_len = iv.len().min(16);
         counter[..copy_len].copy_from_slice(&iv[..copy_len]);
         let mut ctr_u128 = u128::from_be_bytes(counter);
 
-        for chunk in data.chunks_mut(16) {
+        let (blocks, tail) = data.as_chunks_mut::<16>();
+        for block in blocks {
+            let ctr_bytes = ctr_u128.to_be_bytes();
+            let [f0, f1, f2, f3] = self.encrypt_block_words([
+                u32::from_be_bytes([ctr_bytes[0], ctr_bytes[1], ctr_bytes[2], ctr_bytes[3]]),
+                u32::from_be_bytes([ctr_bytes[4], ctr_bytes[5], ctr_bytes[6], ctr_bytes[7]]),
+                u32::from_be_bytes([ctr_bytes[8], ctr_bytes[9], ctr_bytes[10], ctr_bytes[11]]),
+                u32::from_be_bytes([ctr_bytes[12], ctr_bytes[13], ctr_bytes[14], ctr_bytes[15]]),
+            ]);
+            let d0 = u32::from_be_bytes([block[0], block[1], block[2], block[3]]) ^ f0;
+            let d1 = u32::from_be_bytes([block[4], block[5], block[6], block[7]]) ^ f1;
+            let d2 = u32::from_be_bytes([block[8], block[9], block[10], block[11]]) ^ f2;
+            let d3 = u32::from_be_bytes([block[12], block[13], block[14], block[15]]) ^ f3;
+            block[0..4].copy_from_slice(&d0.to_be_bytes());
+            block[4..8].copy_from_slice(&d1.to_be_bytes());
+            block[8..12].copy_from_slice(&d2.to_be_bytes());
+            block[12..16].copy_from_slice(&d3.to_be_bytes());
+            ctr_u128 = ctr_u128.wrapping_add(1);
+        }
+        if !tail.is_empty() {
             let block_iv = ctr_u128.to_be_bytes();
             let ks = self.encrypt_block(&block_iv);
-            for (dst, &k) in chunk.iter_mut().zip(ks.iter()) {
+            for (dst, &k) in tail.iter_mut().zip(ks.iter()) {
                 *dst ^= k;
             }
-            ctr_u128 = ctr_u128.wrapping_add(1);
         }
     }
 }
@@ -673,15 +702,25 @@ impl AesCtrStreamDecrypt {
     }
 
     /// Decrypts a single chunk at `sequence` using the cached key schedule.
+    #[inline]
     #[must_use]
     pub fn decrypt_chunk(&self, data: &[u8], sequence: u32) -> Vec<u8> {
-        let mut out = data.to_vec();
-        let iv = self.build_counter(sequence);
-        self.cipher.apply_ctr_in_place(&mut out, &iv);
+        let mut out = Vec::new();
+        self.decrypt_chunk_into(data, sequence, &mut out);
         out
     }
 
+    /// Decrypts a single chunk at `sequence` into `out`, reusing its allocation.
+    #[inline]
+    pub fn decrypt_chunk_into(&self, data: &[u8], sequence: u32, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(data);
+        let iv = self.build_counter(sequence);
+        self.cipher.apply_ctr_in_place(out, &iv);
+    }
+
     /// Decrypts contiguous 160-byte chunks in place starting at `start_sequence` (`soa_simd` zero-alloc path).
+    #[inline]
     pub fn decrypt_contiguous_in_place(&self, data: &mut [u8], start_sequence: u32) {
         let iv = self.build_counter(start_sequence);
         self.cipher.apply_ctr_in_place(data, &iv);

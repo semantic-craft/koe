@@ -425,62 +425,94 @@ pub(super) fn clone_lanes_for_retry(
 
 impl KoeRuntime {
     pub(crate) fn recover_local_captures(&mut self) -> Result<(), String> {
-        let ids: Vec<_> = self
-            .store
-            .query_headers(RecordQuery::Live)
-            .into_iter()
-            .map(|r| {
-                (
-                    r.id().to_owned(),
-                    r.origin() == RecordOrigin::Microphone,
-                    r.has_capture_lanes(),
-                )
-            })
-            .collect();
-        for (id, microphone, committed) in ids {
-            let system_id = format!("{id}-system");
-            let assets = [("microphone", &id), ("system", &system_id)]
-                .into_iter()
-                .take(if microphone { 2 } else { 1 });
-            let mut outcomes = Vec::new();
-            for (lane, asset_id) in assets.clone().filter(|_| !committed) {
-                let staging =
-                    recording_assets::audio_path(&self.root, asset_id)?.with_extension("capture");
-                if microphone && staging.metadata().is_ok_and(|m| m.len() == 0) {
-                    continue;
-                }
-                let Some(duration_ms) = CaptureAsset::recover(&self.root, asset_id)? else {
-                    continue;
-                };
-                // CaptureAsset writes a canonical PCM WAV header; no runtime clock survives.
-                let mut header = [0; 28];
-                std::fs::File::open(recording_assets::audio_path(&self.root, asset_id)?)
-                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
-                    .map_err(|e| e.to_string())?;
-                outcomes.push(CaptureLaneRecord {
-                    lane: lane.into(),
-                    asset_id: Some(asset_id.clone()),
-                    sample_rate: Some(u32::from_le_bytes([
-                        header[24], header[25], header[26], header[27],
-                    ])),
-                    duration_ms,
-                    interruption: Some("录音意外中断，已恢复本机音频".into()),
-                    timeline: Vec::new(),
-                });
-            }
-            let duration = outcomes.iter().map(|l| l.duration_ms).max();
-            if let Some(duration) = duration {
-                self.commit_record(&id, |w| {
-                    w.finish_capture(&id, duration, &[])?;
-                    if microphone {
-                        w.set_capture_lanes(&id, outcomes)?;
+        let audio_dir = self.root.join("audio");
+        let (capture_stems, scan_failed) = match std::fs::symlink_metadata(&audio_dir) {
+            Ok(meta) if meta.file_type().is_dir() => match std::fs::read_dir(&audio_dir) {
+                Ok(entries) => {
+                    let mut stems = std::collections::HashSet::new();
+                    for entry in entries.flatten() {
+                        if let Some(stem) = entry
+                            .file_name()
+                            .to_str()
+                            .and_then(|name| name.strip_suffix(".capture"))
+                        {
+                            stems.insert(stem.to_owned());
+                        }
                     }
-                    Ok(())
-                })?;
+                    (stems, false)
+                }
+                Err(_) => (std::collections::HashSet::new(), true),
+            },
+            Ok(_) => (std::collections::HashSet::new(), true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (std::collections::HashSet::new(), false)
             }
-            if committed || duration.is_some() {
-                for (_, asset_id) in assets {
-                    CaptureAsset::release_recovered(&self.root, asset_id)?;
+            Err(_) => (std::collections::HashSet::new(), true),
+        };
+        if scan_failed || !capture_stems.is_empty() {
+            let ids: Vec<_> = self
+                .store
+                .query_headers(RecordQuery::Live)
+                .into_iter()
+                .filter(|r| {
+                    scan_failed
+                        || capture_stems.contains(r.id())
+                        || (r.origin() == RecordOrigin::Microphone
+                            && capture_stems.contains(&format!("{}-system", r.id())))
+                })
+                .map(|r| {
+                    (
+                        r.id().to_owned(),
+                        r.origin() == RecordOrigin::Microphone,
+                        r.has_capture_lanes(),
+                    )
+                })
+                .collect();
+            for (id, microphone, committed) in ids {
+                let system_id = format!("{id}-system");
+                let assets = [("microphone", &id), ("system", &system_id)]
+                    .into_iter()
+                    .take(if microphone { 2 } else { 1 });
+                let mut outcomes = Vec::new();
+                for (lane, asset_id) in assets.clone().filter(|_| !committed) {
+                    let staging = recording_assets::audio_path(&self.root, asset_id)?
+                        .with_extension("capture");
+                    if microphone && staging.metadata().is_ok_and(|m| m.len() == 0) {
+                        continue;
+                    }
+                    let Some(duration_ms) = CaptureAsset::recover(&self.root, asset_id)? else {
+                        continue;
+                    };
+                    // CaptureAsset writes a canonical PCM WAV header; no runtime clock survives.
+                    let mut header = [0; 28];
+                    std::fs::File::open(recording_assets::audio_path(&self.root, asset_id)?)
+                        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+                        .map_err(|e| e.to_string())?;
+                    outcomes.push(CaptureLaneRecord {
+                        lane: lane.into(),
+                        asset_id: Some(asset_id.clone()),
+                        sample_rate: Some(u32::from_le_bytes([
+                            header[24], header[25], header[26], header[27],
+                        ])),
+                        duration_ms,
+                        interruption: Some("录音意外中断，已恢复本机音频".into()),
+                        timeline: Vec::new(),
+                    });
+                }
+                let duration = outcomes.iter().map(|l| l.duration_ms).max();
+                if let Some(duration) = duration {
+                    self.commit_record(&id, |w| {
+                        w.finish_capture(&id, duration, &[])?;
+                        if microphone {
+                            w.set_capture_lanes(&id, outcomes)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                if committed || duration.is_some() {
+                    for (_, asset_id) in assets {
+                        CaptureAsset::release_recovered(&self.root, asset_id)?;
+                    }
                 }
             }
         }
@@ -491,25 +523,30 @@ impl KoeRuntime {
                 .query_headers(RecordQuery::Live)
                 .into_iter()
                 .filter(|record| {
+                    let needs_check = should_recover_local_transcription(
+                        record,
+                        &configured_engine,
+                        true,
+                    ) || (record.is_live()
+                        && record.is_analysis_idle()
+                        && record.segment_count() == 0
+                        && super::is_free_local_speech_engine(&configured_engine)
+                        && self.device.dji_recording_source(record.id())
+                            == Some(DjiRecordingSource::LocalImport));
+                    if !needs_check {
+                        return false;
+                    }
                     let has_asset = |asset_id: &str| {
                         recording_assets::audio_path(&self.root, asset_id)
                             .is_ok_and(|path| path.is_file())
                             || recording_assets::opus_path(&self.root, asset_id)
                                 .is_ok_and(|path| path.is_file())
                     };
-                    let has_audio = has_asset(record.id())
+                    has_asset(record.id())
                         || snapshot_capture_lanes(record)
                             .iter()
                             .filter_map(|lane| lane.asset_id.as_deref())
-                            .any(has_asset);
-                    should_recover_local_transcription(record, &configured_engine, has_audio)
-                        || (self.device.dji_recording_source(record.id())
-                            == Some(DjiRecordingSource::LocalImport)
-                            && record.is_live()
-                            && has_audio
-                            && record.is_analysis_idle()
-                            && record.segment_count() == 0
-                            && super::is_free_local_speech_engine(&configured_engine))
+                            .any(has_asset)
                 })
                 .map(|record| record.id().to_owned())
                 .collect();

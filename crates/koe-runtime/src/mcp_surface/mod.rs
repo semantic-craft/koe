@@ -50,7 +50,9 @@ pub(crate) fn dispatch_tool_step(
     let obj = args
         .as_object()
         .ok_or_else(|| McpToolError::invalid_params("工具参数必须是对象"))?;
-    rt.poll_timers(0, now);
+    if !rt.is_readonly_fast() {
+        rt.poll_timers(0, now);
+    }
 
     match name {
         "get_workspace_view" => rt.mcp_call_get_workspace_view(obj, now),

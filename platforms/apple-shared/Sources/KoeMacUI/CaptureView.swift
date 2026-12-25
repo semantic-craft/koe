@@ -63,16 +63,19 @@ public struct CaptureView: View {
                                 .foregroundStyle(isAuto ? AppColors.accent : AppColors.textSecondary)
                                 .padding(.horizontal, 8).padding(.vertical, 3)
                                 .background(isAuto ? AppColors.accentSoft : AppColors.bgSubtle, in: Capsule())
-                                .overlay(Capsule().stroke(isAuto ? AppColors.accent : AppColors.border))
+                                .overlay(Capsule().stroke((isAuto ? AppColors.accent : AppColors.border).opacity(0.8), lineWidth: 0.5))
                                 .contentShape(Rectangle())
                             }.buttonStyle(.plain)
+                            .focusEffectDisabled()
                             .disabled(isRecordingLocked)
                             .accessibilityIdentifier(KoeAccessibilityID.Capture.autoPriorityButton)
                             .accessibilityValue(isAuto ? "selected" : "unselected")
                         }
                         HStack(spacing: 8) {
                             Text(capture.selectedLabel).font(.system(size: AppFontSizes.md, weight: .semibold))
-                            KoeBadge(isAuto ? "\(capture.selectedBadge) / 自动优先" : "\(capture.selectedBadge) / 手动指定")
+                            Text(isAuto ? "\(capture.selectedBadge) · 自动优先" : "\(capture.selectedBadge) · 手动指定")
+                                .font(.system(size: AppFontSizes.xs))
+                                .foregroundStyle(AppColors.textSecondary)
                         }
                     }
                     Spacer()
@@ -82,9 +85,12 @@ public struct CaptureView: View {
                         .multilineTextAlignment(.trailing)
                         .frame(maxWidth: 280, alignment: .trailing)
                 }
-                Divider().overlay(AppColors.border)
+                KoeHairlineDivider()
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Mac 蓝牙、USB 与本机麦克风").font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textMuted)
+                    HStack(spacing: 6) {
+                        Text("Mac 蓝牙、USB 与本机麦克风").font(.system(size: AppFontSizes.xs, weight: .medium)).foregroundStyle(AppColors.textSecondary)
+                        Text("· 支持双路采集系统音频").font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textMuted)
+                    }
                     if capture.inputs.isEmpty {
                         fallbackSystemDefaultCard
                     } else if macInputs.isEmpty {
@@ -131,11 +137,12 @@ public struct CaptureView: View {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(selected ? AppColors.accent : AppColors.textMuted)
             }
-            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? AppColors.accentSoft : AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(selected ? AppColors.accent : AppColors.border))
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? AppColors.accentSoft : AppColors.bgSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous).stroke((selected ? AppColors.accent.opacity(0.45) : AppColors.border).opacity(0.85), lineWidth: 0.5))
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
+        .focusEffectDisabled()
         .disabled(isRecordingLocked)
         .accessibilityIdentifier(KoeAccessibilityID.Capture.djiSourceCard)
         .accessibilityValue(selected ? "selected" : "unselected")
@@ -164,12 +171,13 @@ public struct CaptureView: View {
                     Image(systemName: on && available ? "checkmark.circle.fill" : "circle")
                         .foregroundStyle(on && available ? AppColors.accent : AppColors.textMuted)
                 }
-                .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                .background(on && available ? AppColors.accentSoft : AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-                .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(on && available ? AppColors.accent : AppColors.border))
+                .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                .background(on && available ? AppColors.accentSoft : AppColors.bgSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous).stroke((on && available ? AppColors.accent.opacity(0.45) : AppColors.border).opacity(0.85), lineWidth: 0.5))
                 .opacity(available ? 1.0 : 0.72)
                 .contentShape(Rectangle())
             }.buttonStyle(.plain)
+            .focusEffectDisabled()
             .disabled(isRecordingLocked || !available)
             .accessibilityLabel("同时采集系统音频")
             .accessibilityIdentifier(KoeAccessibilityID.Capture.systemAudioToggle)
@@ -188,19 +196,30 @@ public struct CaptureView: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
                     Label("安克录音豆 · Soundcore Work", systemImage: "waveform.badge.mic")
-                        .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .font(.system(size: AppFontSizes.md, weight: .medium))
                         .foregroundStyle(AppColors.textPrimary)
-                    KoeBadge(device.state, tint: device.connected ? AppColors.success : AppColors.textMuted)
+                    if device.connected {
+                        Circle().fill(AppColors.success).frame(width: 6, height: 6)
+                        Text(device.state)
+                            .font(.system(size: AppFontSizes.xs))
+                            .foregroundStyle(AppColors.success)
+                    }
                     if !batteryBadge.isEmpty {
-                        KoeBadge(batteryBadge, tint: AppColors.textSecondary)
+                        Text(batteryBadge)
+                            .font(.system(size: AppFontSizes.xs))
+                            .foregroundStyle(AppColors.textSecondary)
+                            .monospacedDigit()
                     }
                     if !device.files.isEmpty {
-                        KoeBadge("\(device.files.count) 条离线文件", tint: AppColors.textMuted)
+                        Text("\(device.files.count) 条离线文件")
+                            .font(.system(size: AppFontSizes.xs))
+                            .foregroundStyle(AppColors.textMuted)
+                            .monospacedDigit()
                     }
                     Spacer()
                 }
                 beanSourceCard
-                Divider().overlay(AppColors.border)
+                KoeHairlineDivider()
                 offlineFilesSection
             }
         }
@@ -242,12 +261,8 @@ public struct CaptureView: View {
         return Button { store.send(.selectCaptureSource(source: "bean")) } label: {
             HStack(spacing: 12) {
                 Image(systemName: "waveform.badge.mic").foregroundStyle(selected ? AppColors.accent : AppColors.textSecondary)
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(device.deviceName).font(.system(size: AppFontSizes.sm, weight: .medium))
-                        KoeBadge("录音豆", tint: AppColors.accent)
-                        KoeBadge(device.state, tint: device.connected ? AppColors.success : AppColors.textMuted)
-                    }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(device.deviceName).font(.system(size: AppFontSizes.sm, weight: .medium)).foregroundStyle(AppColors.textPrimary)
                     Text(RecordingGuide.bean)
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
@@ -256,11 +271,12 @@ public struct CaptureView: View {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(selected ? AppColors.accent : AppColors.textMuted)
             }
-            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? AppColors.accentSoft : AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(selected ? AppColors.accent : AppColors.border))
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? AppColors.accentSoft : AppColors.bgSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous).stroke((selected ? AppColors.accent.opacity(0.45) : AppColors.border).opacity(0.85), lineWidth: 0.5))
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
+        .focusEffectDisabled()
         .disabled(isRecordingLocked)
         .accessibilityIdentifier(KoeAccessibilityID.Capture.beanSourceCard)
         .accessibilityValue(selected ? "selected" : "unselected")
@@ -278,25 +294,20 @@ public struct CaptureView: View {
         return Button { store.send(.selectCaptureSource(source: input.sourceKey)) } label: {
             HStack(spacing: 10) {
                 Image(systemName: iconName).foregroundStyle(selected ? AppColors.accent : AppColors.textSecondary)
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text(input.name).font(.system(size: AppFontSizes.sm, weight: .medium))
-                        KoeBadge(input.badge, tint: input.transport == "bluetooth" ? AppColors.accent : AppColors.textSecondary)
-                        if input.isDefault { KoeBadge("系统默认", tint: AppColors.textMuted) }
-                    }
-                    Text("支持同时采集系统音频，用于双路录制线上会议")
-                        .font(.system(size: AppFontSizes.xs))
-                        .foregroundStyle(AppColors.textMuted)
-                }
+                Text(input.name).font(.system(size: AppFontSizes.sm, weight: .medium)).foregroundStyle(AppColors.textPrimary)
+                Text(input.isDefault ? "\(input.badge) · 系统默认" : input.badge)
+                    .font(.system(size: AppFontSizes.xs))
+                    .foregroundStyle(AppColors.textMuted)
                 Spacer()
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(selected ? AppColors.accent : AppColors.textMuted)
             }
-            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? AppColors.accentSoft : AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(selected ? AppColors.accent : AppColors.border))
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? AppColors.accentSoft : AppColors.bgSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous).stroke((selected ? AppColors.accent.opacity(0.45) : AppColors.border).opacity(0.85), lineWidth: 0.5))
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
+        .focusEffectDisabled()
         .disabled(isRecordingLocked)
         .accessibilityIdentifier(KoeAccessibilityID.Capture.macInputCard(input.sourceKey))
         .accessibilityValue(selected ? "selected" : "unselected")
@@ -313,11 +324,12 @@ public struct CaptureView: View {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(selected ? AppColors.accent : AppColors.textMuted)
             }
-            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? AppColors.accentSoft : AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(selected ? AppColors.accent : AppColors.border))
+            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? AppColors.accentSoft : AppColors.bgSubtle.opacity(0.65), in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous).stroke((selected ? AppColors.accent.opacity(0.45) : AppColors.border).opacity(0.85), lineWidth: 0.5))
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
+        .focusEffectDisabled()
         .disabled(isRecordingLocked)
         .accessibilityIdentifier(KoeAccessibilityID.Capture.systemDefaultSourceCard)
         .accessibilityValue(selected ? "selected" : "unselected")

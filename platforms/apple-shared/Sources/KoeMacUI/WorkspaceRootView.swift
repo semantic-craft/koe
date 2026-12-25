@@ -29,7 +29,7 @@ public struct KoeWorkspaceRootView: View {
         let nav = store.navigation
         HStack(spacing: 0) {
             SidebarView(store: store)
-            Rectangle().fill(AppColors.border).frame(width: 1)
+            Rectangle().fill(AppColors.border.opacity(0.75)).frame(width: 0.5)
             VStack(spacing: 0) {
                 toolbar(nav)
                 if nav.section != "live_minutes" {
@@ -77,6 +77,9 @@ public struct KoeWorkspaceRootView: View {
         .foregroundStyle(AppColors.textPrimary)
         .tint(AppColors.brandAccent)
         .frame(minWidth: 920, minHeight: 680)
+        .onChange(of: nav.section) { _, _ in
+            store.reclaimMemoryOffMain()
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Workspace.root)
         .overlay {
@@ -122,9 +125,9 @@ public struct KoeWorkspaceRootView: View {
             }
         }
         .padding(.horizontal, AppSpacing.page)
-        .frame(height: 48)
+        .frame(height: 46)
         .background(AppColors.surface0)
-        .overlay(alignment: .bottom) { Rectangle().fill(AppColors.border).frame(height: 1) }
+        .overlay(alignment: .bottom) { KoeHairlineDivider() }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Workspace.toolbar)
     }
@@ -195,7 +198,7 @@ private struct UndoTrashBar: View {
         .padding(.horizontal, AppSpacing.page)
         .padding(.vertical, AppSpacing.sm)
         .background(AppColors.surface1)
-        .overlay(alignment: .top) { Rectangle().fill(AppColors.border).frame(height: 1) }
+        .overlay(alignment: .top) { KoeHairlineDivider() }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Workspace.undoTrashBar)
     }

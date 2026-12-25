@@ -285,8 +285,13 @@ impl MicrophoneSession {
         self.current_record_id == id || self.lanes.values().any(|l| l.asset_id == id)
     }
 
-    pub(super) fn lane_asset_ids(&self) -> Vec<&str> {
-        self.lanes.values().map(|l| l.asset_id.as_str()).collect()
+    pub(super) fn hash_lane_asset_ids(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.lanes.len().hash(h);
+        for lane in self.lanes.values() {
+            lane.asset_id.len().hash(h);
+            h.write(lane.asset_id.as_bytes());
+        }
     }
 
     pub(super) fn audio_filenames(&self) -> BTreeSet<String> {

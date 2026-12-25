@@ -4,9 +4,11 @@
 
 use core::fmt;
 
-use crate::commands::VerifiedCustodyReceipt;
 use crate::crypto::{AesCtrStreamDecrypt, AudioFileSecretKey};
-use crate::frame::{read_u16_le, read_u32_le, DecodedPacket, ProtocolFrame, TX_MAGIC};
+use crate::frame::{
+    decode_hex_bytes, read_u16_le, read_u32_le, DecodedPacket, ProtocolFrame,
+    VerifiedCustodyReceipt, TX_MAGIC,
+};
 use crate::transport::{
     OpenedFileHead, TransportSliceProcessor, UnpackedSliceBatch, UNFINISHED_FILE_SIZE,
 };
@@ -425,30 +427,6 @@ pub fn parse_wifi_rx_packet(
             cmd_id: packet.cmd_id,
         },
     }
-}
-
-pub(crate) fn decode_hex_bytes(text: &str) -> Option<Vec<u8>> {
-    let mut nibbles = Vec::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_whitespace() || byte == b':' {
-            continue;
-        }
-        let val = match byte {
-            b'0'..=b'9' => byte - b'0',
-            b'a'..=b'f' => byte - b'a' + 10,
-            b'A'..=b'F' => byte - b'A' + 10,
-            _ => return None,
-        };
-        nibbles.push(val);
-    }
-    if nibbles.len() % 2 != 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(nibbles.len() / 2);
-    for pair in nibbles.as_chunks::<2>().0 {
-        out.push((pair[0] << 4) | pair[1]);
-    }
-    Some(out)
 }
 
 #[cfg(test)]

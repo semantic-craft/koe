@@ -118,6 +118,7 @@ struct DjiHardwareSettingsSection: View {
                 Text("双人立体声").tag("stereo")
             }
             .pickerStyle(.segmented)
+            .tint(AppColors.accent)
             .labelsHidden()
             .disabled(!dji.connected || dji.rxChannelMode == nil || isRecordingLocked)
             .accessibilityIdentifier(KoeAccessibilityID.Dji.channelModePicker)
@@ -158,6 +159,7 @@ struct DjiHardwareSettingsSection: View {
                 Text("TX2（我）").tag(2)
             }
             .pickerStyle(.segmented)
+            .tint(AppColors.accent)
             .labelsHidden()
             .accessibilityIdentifier(KoeAccessibilityID.Dji.primaryTxSlotPicker)
             .accessibilityValue("tx\(dji.primaryTxSlot == 2 ? 2 : 1)")
@@ -182,6 +184,7 @@ struct DjiHardwareSettingsSection: View {
                 Text("强").tag("strong")
             }
             .pickerStyle(.segmented)
+            .tint(AppColors.accent)
             .labelsHidden()
             .disabled(!dji.connected || onlineTransmitters.isEmpty)
             .accessibilityIdentifier(KoeAccessibilityID.Dji.noiseCancellationPicker)
@@ -258,6 +261,7 @@ struct DjiHardwareSettingsSection: View {
                     Text("随 RX").tag("with_rx")
                 }
                 .pickerStyle(.segmented)
+                .tint(AppColors.accent)
                 .labelsHidden()
                 .accessibilityIdentifier(KoeAccessibilityID.Dji.txAutoRecordModePicker)
                 .accessibilityValue(tx.autoRecordMode)

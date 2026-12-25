@@ -14,18 +14,63 @@ public struct ViewRequestGeneration {
 }
 
 @MainActor
+private struct HostSnapshotCore: Equatable {
+    var version: UInt32 = HostSnapshot.empty.version
+    var generation: UInt64 = HostSnapshot.empty.generation
+    var section: String = HostSnapshot.empty.section
+    var canGoBack: Bool = HostSnapshot.empty.canGoBack
+    var selectedRecordId: String?
+    var focusSegmentId: String?
+    var undoTrash: UndoTrashSnapshot?
+    var error: String?
+    var notice: String?
+    var lifecycle: LifecycleSnapshot?
+    var microphone: MicrophoneSnapshot?
+    var reviewCounts: ReviewCountsSnapshot?
+    var hasWorkspaces: Bool = false
+    var hasExplicitRecordWindow: Bool = false
+
+    init() {}
+
+    init(from snapshot: HostSnapshot) {
+        version = snapshot.version
+        generation = snapshot.generation
+        section = snapshot.section
+        canGoBack = snapshot.canGoBack
+        selectedRecordId = snapshot.selectedRecordId
+        focusSegmentId = snapshot.focusSegmentId
+        undoTrash = snapshot.undoTrash
+        error = snapshot.error
+        notice = snapshot.notice
+        lifecycle = snapshot.lifecycle
+        microphone = snapshot.microphone
+        reviewCounts = snapshot.reviewCounts
+        hasWorkspaces = snapshot.workspaces != nil
+        hasExplicitRecordWindow = snapshot.recordWindow != nil
+    }
+}
+
+@MainActor
 @Observable
 public final class HostSessionStore {
     static let encoder = JSONEncoder()
     private static let decoder = JSONDecoder()
 
-    @ObservationIgnored public private(set) var snapshot: HostSnapshot = .empty
-    @ObservationIgnored var currentSnapshotGeneration: UInt64 { snapshot.generation }
-    @ObservationIgnored var runtimeDevice: DeviceSnapshot { snapshot.device }
-    @ObservationIgnored var playbackRequest: PlaybackSnapshot { snapshot.playback }
-    @ObservationIgnored var microphone: MicrophoneSnapshot? { snapshot.microphone }
-    @ObservationIgnored var runtimeError: String? { snapshot.error }
-    @ObservationIgnored public var lifecycle: LifecycleSnapshot? { snapshot.lifecycle }
+    @ObservationIgnored private var _core = HostSnapshotCore()
+    @ObservationIgnored private var _pendingOffscreenSnapshot: HostSnapshot?
+    @ObservationIgnored public var snapshot: HostSnapshot {
+        if let pending = _pendingOffscreenSnapshot {
+            return pending
+        }
+        return buildCurrentSnapshot()
+    }
+    @ObservationIgnored var currentSnapshotGeneration: UInt64 { _pendingOffscreenSnapshot?.generation ?? _core.generation }
+    @ObservationIgnored var runtimeDevice: DeviceSnapshot { _pendingOffscreenSnapshot?.device ?? _device }
+    @ObservationIgnored var playbackRequest: PlaybackSnapshot { _pendingOffscreenSnapshot?.playback ?? _playback }
+    @ObservationIgnored var microphone: MicrophoneSnapshot? { _pendingOffscreenSnapshot?.microphone ?? _core.microphone }
+    @ObservationIgnored public var hasActiveMicrophone: Bool { (_pendingOffscreenSnapshot?.microphone ?? _core.microphone) != nil }
+    @ObservationIgnored var runtimeError: String? { _pendingOffscreenSnapshot?.error ?? _core.error }
+    @ObservationIgnored public var lifecycle: LifecycleSnapshot? { _pendingOffscreenSnapshot?.lifecycle ?? _core.lifecycle }
     @ObservationIgnored public internal(set) var nativeError: String? {
         didSet {
             guard nativeError != oldValue else { return }
@@ -48,8 +93,17 @@ public final class HostSessionStore {
     @ObservationIgnored private var traceBuffer: HostTraceRingBuffer
     @ObservationIgnored private let verificationTrace: Bool
     @ObservationIgnored private var resumeLiveOnCommand = false
+    enum DeferredAsyncPayload {
+        case command(HostCommand)
+        case event(HostAdapterEvent)
+    }
+
     @ObservationIgnored let decodeQueue = HostSnapshotDecodeQueue()
     @ObservationIgnored var inFlightRefreshMinGeneration: UInt64 = 0
+    @ObservationIgnored var isShutDown = false
+    @ObservationIgnored var isOpeningSession = false
+    @ObservationIgnored var pendingDeferredCommands: [(payload: DeferredAsyncPayload, nowEpochSec: UInt64)] = []
+    @ObservationIgnored var pendingOpenCallbacks: [@MainActor @Sendable (Bool) -> Void] = []
 
     public internal(set) var platform: HostPlatformSnapshot = .macosDefault
     public internal(set) var navigation: NavigationChromeSlice = .empty
@@ -81,7 +135,8 @@ public final class HostSessionStore {
         workspacePath: String? = nil,
         credentials: HostCredentials? = nil,
         verificationTrace: Bool = false,
-        diagnostics: HostDiagnosticLog = .shared
+        diagnostics: HostDiagnosticLog = .shared,
+        deferInitialOpen: Bool = false
     ) {
         self.verificationTrace = verificationTrace
         self.diagnostics = diagnostics
@@ -97,6 +152,7 @@ public final class HostSessionStore {
             nativeError = "应用与数据引擎版本不一致，请重新构建应用。"
             return
         }
+        guard !deferInitialOpen else { return }
         if let credentials {
             let context = Unmanaged.passUnretained(credentials as AnyObject).toOpaque()
             handle = directory.withCString {
@@ -127,21 +183,46 @@ public final class HostSessionStore {
     }
 
     public func shutdown() {
+        isShutDown = true
+        isOpeningSession = false
+        pendingDeferredCommands.removeAll()
+        let callbacks = pendingOpenCallbacks
+        pendingOpenCallbacks.removeAll()
         decodeQueue.cancelAll()
         inFlightRefreshMinGeneration = 0
+        for callback in callbacks {
+            callback(false)
+        }
         guard handle != 0 else { return }
         onBeforeDestroySession?(handle)
         _ = koe_host_session_destroy(handle)
         handle = 0
     }
 
+    func installOpenedSessionHandle(_ openedHandle: UInt64) {
+        handle = openedHandle
+    }
+
+    var sessionCredentials: HostCredentials? { credentials }
+
     public func setUISlicesActive(_ active: Bool) {
         guard isUISlicesActive != active else { return }
         isUISlicesActive = active
         if active, hasDeferredSliceReconcile {
             hasDeferredSliceReconcile = false
-            reconcileSlices()
+            if let pending = _pendingOffscreenSnapshot {
+                _pendingOffscreenSnapshot = nil
+                let retired = captureRetiredState()
+                applySnapshotToSlices(pending)
+                releaseRetiredIfNonEmpty(retired)
+            } else {
+                reconcileSlices()
+            }
         }
+    }
+
+    public func reclaimMemoryOffMain() {
+        decodeQueue.reclaimMemoryPressureOffMain()
     }
 
     public func reportNativeError(_ message: String) {
@@ -250,7 +331,7 @@ public final class HostSessionStore {
     }
 
     public func refreshSnapshotIfNeeded(minGeneration: UInt64, nowEpochSec: UInt64 = 0) {
-        if minGeneration > snapshot.generation {
+        if minGeneration > currentSnapshotGeneration {
             refreshSnapshot(nowEpochSec: nowEpochSec)
         }
     }
@@ -277,15 +358,46 @@ public final class HostSessionStore {
         let status = PcmIngestStatus(rawValue: raw.status) ?? .rejected
         let level = Double(raw.level_milli) / 1000.0
         if status == .accepted, !raw.needs_full_snapshot,
-           raw.prev_generation == snapshot.generation, requestGate.acceptRustGeneration(raw.generation) {
-            let next = snapshot.updatingMicrophoneProgress(
-                generation: raw.generation, lane: lane, nextSequence: raw.next_sequence,
-                durationMs: raw.duration_ms, level: level, sampleCount: samples.count
-            )
-            snapshot = next
+           raw.prev_generation == currentSnapshotGeneration, requestGate.acceptRustGeneration(raw.generation) {
             if raw.now_epoch_sec > 0 { lastProjectedNowSec = raw.now_epoch_sec }
-            syncMicrophoneProgressSlices()
-            onSnapshotChanged?(next)
+            if isUISlicesActive {
+                let nextMic = _core.microphone?.updatingProgress(
+                    lane: lane, nextSequence: raw.next_sequence,
+                    durationMs: raw.duration_ms, level: level, sampleCount: samples.count
+                )
+                let nextActiveCapture = _activeCapture?.updatingProgress(
+                    durationMs: raw.duration_ms, level: level
+                )
+                _core.generation = raw.generation
+                _core.microphone = nextMic
+                if _activeCapture != nextActiveCapture { activeCapture = nextActiveCapture }
+                let nextActions = nextActiveCapture?.actions ?? []
+                if _activeCaptureActions != nextActions { activeCaptureActions = nextActions }
+                if _core.hasWorkspaces,
+                   nextActiveCapture?.mode == .meeting,
+                   _liveMinutesWorkspace.isActive,
+                   let activeRecordId = _liveMinutesWorkspace.activeRecordId,
+                   activeRecordId == _liveMinutesWorkspace.selectedRecordId,
+                   activeRecordId == nextMic?.recordId,
+                   let coverage = _liveMinutesCoverage {
+                    let nextCoverage = coverage.updatingAudioDuration(raw.duration_ms, segments: _liveMinutesWorkspace.segments)
+                    if nextCoverage != coverage {
+                        liveMinutesCoverage = nextCoverage
+                    }
+                }
+                if let onSnapshotChanged {
+                    onSnapshotChanged(buildCurrentSnapshot())
+                }
+            } else {
+                let base = _pendingOffscreenSnapshot ?? buildCurrentSnapshot()
+                let next = base.updatingMicrophoneProgress(
+                    generation: raw.generation, lane: lane, nextSequence: raw.next_sequence,
+                    durationMs: raw.duration_ms, level: level, sampleCount: samples.count
+                )
+                _pendingOffscreenSnapshot = next
+                hasDeferredSliceReconcile = true
+                onSnapshotChanged?(next)
+            }
         }
         onRuntimeStateMutated?()
         return PcmIngestReceipt(
@@ -314,24 +426,30 @@ public final class HostSessionStore {
             refreshSnapshotIfNeeded(minGeneration: receipt.generation, nowEpochSec: nowEpochSec)
             return
         }
-        guard receipt.prev_generation == snapshot.generation,
+        guard receipt.prev_generation == currentSnapshotGeneration,
               requestGate.acceptRustGeneration(receipt.generation) else {
             refreshSnapshot(nowEpochSec: nowEpochSec)
             return
         }
-        let nextSnapshot = snapshot.updatingPlayback(
-            generation: receipt.generation,
-            positionMs: receipt.position_ms,
-            isPlaying: receipt.is_playing
-        )
-        snapshot = nextSnapshot
         lastProjectedNowSec = receipt.now_epoch_sec
         if isUISlicesActive {
-            if playback != snapshot.playback { playback = snapshot.playback }
+            _core.generation = receipt.generation
+            let nextPlayback = _playback.updatingProgress(positionMs: receipt.position_ms, isPlaying: receipt.is_playing)
+            if _playback != nextPlayback { playback = nextPlayback }
+            if let onSnapshotChanged {
+                onSnapshotChanged(buildCurrentSnapshot())
+            }
         } else {
+            let base = _pendingOffscreenSnapshot ?? buildCurrentSnapshot()
+            let nextSnapshot = base.updatingPlayback(
+                generation: receipt.generation,
+                positionMs: receipt.position_ms,
+                isPlaying: receipt.is_playing
+            )
+            _pendingOffscreenSnapshot = nextSnapshot
             hasDeferredSliceReconcile = true
+            onSnapshotChanged?(nextSnapshot)
         }
-        onSnapshotChanged?(nextSnapshot)
     }
 
     public func ingestBleChunk(_ data: Data, nowEpochSec: UInt64 = 0) {
@@ -339,7 +457,7 @@ public final class HostSessionStore {
         let generation = data.withUnsafeBytes { buffer in
             koe_host_session_ingest_ble(handle, buffer.bindMemory(to: UInt8.self).baseAddress, data.count, nowEpochSec)
         }
-        if generation > snapshot.generation { refreshSnapshot(nowEpochSec: nowEpochSec) }
+        if generation > currentSnapshotGeneration { refreshSnapshot(nowEpochSec: nowEpochSec) }
         onRuntimeStateMutated?()
     }
 
@@ -348,20 +466,21 @@ public final class HostSessionStore {
         let generation = data.withUnsafeBytes { buffer in
             koe_host_session_ingest_dji_usb(handle, buffer.bindMemory(to: UInt8.self).baseAddress, data.count, nowEpochSec)
         }
-        if generation > snapshot.generation { refreshSnapshot(nowEpochSec: nowEpochSec) }
+        if generation > currentSnapshotGeneration { refreshSnapshot(nowEpochSec: nowEpochSec) }
         onRuntimeStateMutated?()
     }
 
     func flushPendingDjiOutbound() {
-        if !snapshot.dji.pendingOutbound.isEmpty {
-            bridgeActions.flushDjiOutbound(snapshot.dji.pendingOutbound)
+        let pending = (_pendingOffscreenSnapshot?.dji ?? _djiSlice).pendingOutbound
+        if !pending.isEmpty {
+            bridgeActions.flushDjiOutbound(pending)
         }
     }
 
     public func pollTimers(elapsedMs: UInt64, nowEpochSec: UInt64 = 0) {
         guard handle != 0 else { return }
         let generation = koe_host_session_poll_timers(handle, elapsedMs, nowEpochSec)
-        if generation > snapshot.generation {
+        if generation > currentSnapshotGeneration {
             refreshSnapshot(nowEpochSec: nowEpochSec)
         } else {
             flushPendingDjiOutbound()
@@ -430,8 +549,10 @@ public final class HostSessionStore {
 
     // The caller keeps the C buffer alive until this synchronous decode returns.
     static func decodeSnapshot(_ response: UnsafeMutablePointer<CChar>) throws -> HostSnapshot {
-        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(response), count: strlen(response), deallocator: .none)
-        return try decoder.decode(HostSnapshot.self, from: data)
+        try autoreleasepool {
+            let data = Data(bytesNoCopy: UnsafeMutableRawPointer(response), count: strlen(response), deallocator: .none)
+            return try decoder.decode(HostSnapshot.self, from: data)
+        }
     }
 
     func decodeAndApplySnapshot(
@@ -459,12 +580,24 @@ public final class HostSessionStore {
                 guard requestGate.acceptRustGeneration(decoded.generation) else { return (false, decoded.error, nil) }
                 if projectedNowSec > 0 { lastProjectedNowSec = projectedNowSec }
             }
-            if decoded != snapshot {
-                let previous = snapshot
-                snapshot = decoded
-                if isUISlicesActive { reconcileSlices() } else { hasDeferredSliceReconcile = true }
-                onSnapshotChanged?(decoded)
-                if previous.records.count >= 256 || (previous.detail?.segments.count ?? 0) >= 256 { decodeQueue.releaseOffMain(previous) }
+            if isUISlicesActive {
+                if !matchesCurrentState(decoded) {
+                    let retired = captureRetiredState()
+                    applySnapshotToSlices(decoded)
+                    onSnapshotChanged?(decoded)
+                    releaseRetiredIfNonEmpty(retired)
+                }
+            } else {
+                let current = _pendingOffscreenSnapshot ?? buildCurrentSnapshot()
+                if decoded != current {
+                    let previousPending = _pendingOffscreenSnapshot
+                    _pendingOffscreenSnapshot = decoded
+                    hasDeferredSliceReconcile = true
+                    onSnapshotChanged?(decoded)
+                    if let previousPending, hasHeavyCollections(previousPending) {
+                        decodeQueue.releaseOffMain(previousPending)
+                    }
+                }
             }
             if !isFixture, !decoded.dji.pendingOutbound.isEmpty {
                 bridgeActions.flushDjiOutbound(decoded.dji.pendingOutbound)
@@ -480,19 +613,231 @@ public final class HostSessionStore {
     }
 
     func recordTrace(kind: String, name: String, errorDetail: String? = nil) {
-        if verificationTrace && kind == "snapshot" && nativeError == nil && snapshot.error == nil { return }
+        let error = runtimeError
+        if verificationTrace && kind == "snapshot" && nativeError == nil && error == nil { return }
         let timestampEpochMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000))
         traceBuffer.append(
             HostTraceEntry(
                 kind: kind,
                 name: name,
-                generation: snapshot.generation,
-                section: snapshot.section,
-                hasError: (nativeError ?? snapshot.error) != nil,
+                generation: currentSnapshotGeneration,
+                section: _pendingOffscreenSnapshot?.section ?? _core.section,
+                hasError: (nativeError ?? error) != nil,
                 timestampEpochMs: timestampEpochMs,
                 errorDetail: errorDetail.map(HostDiagnosticLog.redact)
             )
         )
         onTraceRecorded?()
+    }
+
+    func syncNavigationErrorSlice() {
+        if isUISlicesActive {
+            let nextNav = NavigationChromeSlice(snapshot: buildCurrentSnapshot(), nativeError: nativeError)
+            if _navigation != nextNav { navigation = nextNav }
+        } else {
+            hasDeferredSliceReconcile = true
+        }
+    }
+
+    public func reconcileMenuSlicesIfNeeded() {
+        guard hasDeferredSliceReconcile else { return }
+        let source = _pendingOffscreenSnapshot ?? buildCurrentSnapshot()
+        if _platform != source.platform { platform = source.platform }
+        let nextNavigation = NavigationChromeSlice(snapshot: source, nativeError: nativeError)
+        if _navigation != nextNavigation { navigation = nextNavigation }
+        let nextToday = TodaySlice(snapshot: source)
+        if _today != nextToday { today = nextToday }
+        if _device != source.device { device = source.device }
+        if _djiSlice != source.dji { djiSlice = source.dji }
+        if _activeCapture != source.activeCapture { activeCapture = source.activeCapture }
+        let nextSettings = SettingsSlice(snapshot: source)
+        if _settings != nextSettings { settings = nextSettings }
+    }
+
+    func reconcileSlices() {
+        hasDeferredSliceReconcile = false
+        applySnapshotToSlices(buildCurrentSnapshot())
+    }
+
+    private func buildCurrentSnapshot() -> HostSnapshot {
+        let workspaces: ModeWorkspacesSnapshot? = _core.hasWorkspaces
+            ? ModeWorkspacesSnapshot(
+                picker: _today.picker ?? .empty,
+                quickNote: _quickNoteWorkspace,
+                allDay: _allDayWorkspace,
+                liveMinutes: _liveMinutesWorkspace.withCoverage(_liveMinutesCoverage)
+            )
+            : nil
+        return HostSnapshot(
+            platform: _platform,
+            speech: _settings.speech,
+            appUpdate: _settings.appUpdate,
+            liveCaption: _liveCaption,
+            microphone: _core.microphone,
+            capture: _captureStudio.studio,
+            dji: _djiSlice,
+            inboxSync: _settings.inboxSync,
+            lifecycle: _core.lifecycle,
+            activeCapture: _activeCapture,
+            workspaces: workspaces,
+            reviewCounts: _core.reviewCounts,
+            recordWindow: _core.hasExplicitRecordWindow ? _recordsSlice.window : nil,
+            recordSearch: _recordsSlice.search,
+            version: _core.version,
+            generation: _core.generation,
+            section: _core.section,
+            canGoBack: _core.canGoBack,
+            selectedRecordId: _core.selectedRecordId,
+            focusSegmentId: _core.focusSegmentId,
+            records: _recordsSlice.records,
+            trashRecords: _trashRecords,
+            undoTrash: _core.undoTrash,
+            detail: _recordDetail.detail,
+            tasks: _tasks,
+            memories: _memories,
+            ask: _ask,
+            device: _device,
+            provider: _settings.provider,
+            playback: _playback,
+            error: _core.error,
+            notice: _core.notice
+        )
+    }
+
+    private func matchesCurrentState(_ decoded: HostSnapshot) -> Bool {
+        let nextCore = HostSnapshotCore(from: decoded)
+        guard _core == nextCore else { return false }
+        guard _platform == decoded.platform,
+              _device == decoded.device,
+              _djiSlice == decoded.dji,
+              _playback == decoded.playback,
+              _activeCapture == decoded.activeCapture,
+              _liveCaption == decoded.liveCaption,
+              _captureStudio.studio == decoded.capture,
+              _settings.speech == decoded.speech,
+              _settings.provider == decoded.provider,
+              _settings.appUpdate == decoded.appUpdate,
+              _settings.inboxSync == decoded.inboxSync,
+              _recordsSlice.records == decoded.records,
+              _recordsSlice.search == decoded.recordSearch,
+              _tasks == decoded.tasks,
+              _memories == decoded.memories,
+              _trashRecords == decoded.trashRecords,
+              _ask == decoded.ask,
+              _recordDetail.detail == decoded.detail else {
+            return false
+        }
+        if let decodedWindow = decoded.recordWindow {
+            guard _recordsSlice.window == decodedWindow else { return false }
+        }
+        if let ws = decoded.workspaces {
+            guard _today.picker == ws.picker,
+                  _quickNoteWorkspace == ws.quickNote,
+                  _allDayWorkspace == ws.allDay,
+                  _liveMinutesCoverage == ws.liveMinutes.coverage,
+                  _liveMinutesWorkspace == ws.liveMinutes.withoutCoverage() else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func applySnapshotToSlices(_ source: HostSnapshot) {
+        _core = HostSnapshotCore(from: source)
+        if _platform != source.platform { platform = source.platform }
+        let nextNavigation = NavigationChromeSlice(snapshot: source, nativeError: nativeError)
+        if _navigation != nextNavigation { navigation = nextNavigation }
+        let nextSidebar = SidebarSlice(snapshot: source)
+        if _sidebar != nextSidebar { sidebar = nextSidebar }
+        let nextToday = TodaySlice(snapshot: source)
+        if _today != nextToday { today = nextToday }
+        let nextQuickNote = source.workspaces?.quickNote ?? .empty
+        if _quickNoteWorkspace != nextQuickNote { quickNoteWorkspace = nextQuickNote }
+        let nextAllDay = source.workspaces?.allDay ?? .empty
+        if _allDayWorkspace != nextAllDay { allDayWorkspace = nextAllDay }
+        let resolvedLive = source.workspaces?.liveMinutes ?? .empty
+        let strippedLive = resolvedLive.withoutCoverage()
+        if _liveMinutesWorkspace != strippedLive { liveMinutesWorkspace = strippedLive }
+        if _liveMinutesCoverage != resolvedLive.coverage { liveMinutesCoverage = resolvedLive.coverage }
+        let nextDetail = RecordDetailSlice(snapshot: source)
+        if _recordDetail != nextDetail { recordDetail = nextDetail }
+        let nextRecords = RecordsSlice(snapshot: source)
+        if _recordsSlice != nextRecords { recordsSlice = nextRecords }
+        if _tasks != source.tasks { tasks = source.tasks }
+        if _memories != source.memories { memories = source.memories }
+        if _trashRecords != source.trashRecords { trashRecords = source.trashRecords }
+        if _ask != source.ask { ask = source.ask }
+        let nextCaptureStudio = CaptureStudioSlice(snapshot: source)
+        if _captureStudio != nextCaptureStudio { captureStudio = nextCaptureStudio }
+        if _device != source.device { device = source.device }
+        if _djiSlice != source.dji { djiSlice = source.dji }
+        let nextSettings = SettingsSlice(snapshot: source)
+        if _settings != nextSettings { settings = nextSettings }
+        if _playback != source.playback { playback = source.playback }
+        if _activeCapture != source.activeCapture { activeCapture = source.activeCapture }
+        let nextMode = source.activeCapture?.mode
+        if _activeCaptureMode != nextMode { activeCaptureMode = nextMode }
+        let nextActions = source.activeCapture?.actions ?? []
+        if _activeCaptureActions != nextActions { activeCaptureActions = nextActions }
+        if _liveCaption != source.liveCaption { liveCaption = source.liveCaption }
+    }
+
+    private func captureRetiredState() -> (
+        records: [RecordSnapshot],
+        detail: RecordDetailSnapshot?,
+        tasks: [TaskSnapshot],
+        memories: [MemorySnapshot],
+        trashRecords: [TrashRecordSnapshot],
+        quickNote: QuickNoteWorkspaceSnapshot,
+        allDay: AllDayWorkspaceSnapshot,
+        liveMinutes: LiveMinutesWorkspaceSnapshot,
+        ask: AskSnapshot
+    ) {
+        (
+            _recordsSlice.records,
+            _recordDetail.detail,
+            _tasks,
+            _memories,
+            _trashRecords,
+            _quickNoteWorkspace,
+            _allDayWorkspace,
+            _liveMinutesWorkspace,
+            _ask
+        )
+    }
+
+    private func releaseRetiredIfNonEmpty(
+        _ retired: (
+            records: [RecordSnapshot],
+            detail: RecordDetailSnapshot?,
+            tasks: [TaskSnapshot],
+            memories: [MemorySnapshot],
+            trashRecords: [TrashRecordSnapshot],
+            quickNote: QuickNoteWorkspaceSnapshot,
+            allDay: AllDayWorkspaceSnapshot,
+            liveMinutes: LiveMinutesWorkspaceSnapshot,
+            ask: AskSnapshot
+        )
+    ) {
+        guard !retired.records.isEmpty
+            || retired.detail != nil
+            || !retired.tasks.isEmpty
+            || !retired.memories.isEmpty
+            || !retired.trashRecords.isEmpty
+            || !retired.quickNote.cards.isEmpty
+            || !retired.allDay.spans.isEmpty
+            || !retired.liveMinutes.segments.isEmpty
+            || !retired.ask.messages.isEmpty else {
+            return
+        }
+        decodeQueue.releaseValuesOffMain(retired)
+    }
+
+    private func hasHeavyCollections(_ snapshot: HostSnapshot) -> Bool {
+        !snapshot.records.isEmpty
+            || snapshot.detail != nil
+            || !snapshot.tasks.isEmpty
+            || !snapshot.memories.isEmpty
+            || snapshot.workspaces != nil
     }
 }

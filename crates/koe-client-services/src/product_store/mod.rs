@@ -1,6 +1,7 @@
 //! Single-writer SQLite WAL + FTS5 persistence for the product workspace.
 
 mod codec;
+mod error;
 mod header;
 mod migrate;
 mod sqlite;
@@ -8,8 +9,9 @@ mod sqlite_fts;
 mod voice_note_read;
 mod voice_notes;
 
+pub use error::StoreError;
 pub use voice_note_read::{VoiceNoteRead, VoiceNoteSource};
-use voice_notes::VoiceNotes;
+use voice_notes::{RecordChange, VoiceNotes};
 pub use sqlite::voice_edition::VoiceNoteSummary;
 pub use sqlite::voice_history::{VoiceNoteQuote, VoiceNoteRevision};
 pub use voice_notes::{VoiceNoteMember, VoiceNoteMembers};
@@ -20,9 +22,8 @@ pub use sqlite_fts::{
     FtsOptimizeReceipt, FTS_OPTIMIZE_COOLDOWN_SEC, FTS_OPTIMIZE_WRITE_THRESHOLD,
 };
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,8 +41,6 @@ use koe_engine::product::{
     ProviderConfiguration, RecordOrigin, SearchScope, SourceRef, SourcedItem,
 };
 
-use sqlite::RecordChange;
-
 /// Legacy JSON workspace snapshot filename (migrated automatically on open).
 pub const PRODUCT_WORKSPACE_FILE: &str = "product-workspace.json";
 
@@ -52,47 +51,7 @@ pub const WORKSPACE_DB_FILE: &str = "workspace.db";
 pub const LEGACY_WORKSPACE_BACKUP_FILE: &str = "product-workspace.json.bak";
 
 const HYDRATED_RECORD_LRU_CAPACITY: usize = 64;
-
-/// Storage failures remain distinct from rejected domain operations.
-#[derive(Debug)]
-pub enum StoreError {
-    /// Filesystem, SQLite, or exclusive-lock failure before a confirmed commit.
-    Io(io::Error),
-    /// Existing data does not satisfy the supported schema or domain invariants.
-    InvalidData(String),
-    /// The requested product operation was rejected.
-    Domain(ProductError),
-    /// Commit succeeded but the durability barrier failed; this store stops writing.
-    CommitUncertain(io::Error),
-    /// A prior uncertain commit requires closing and reopening the store.
-    Unavailable,
-}
-
-impl fmt::Display for StoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(f, "无法保存或读取工作区：{error}"),
-            Self::InvalidData(error) => write!(f, "工作区数据无效：{error}"),
-            Self::Domain(error) => error.fmt(f),
-            Self::CommitUncertain(error) => {
-                write!(f, "无法确认保存结果，请重新打开工作区：{error}")
-            }
-            Self::Unavailable => f.write_str("保存结果尚未确认，请重新打开工作区"),
-        }
-    }
-}
-
-impl std::error::Error for StoreError {}
-impl From<io::Error> for StoreError {
-    fn from(error: io::Error) -> Self {
-        Self::Io(error)
-    }
-}
-impl From<ProductError> for StoreError {
-    fn from(error: ProductError) -> Self {
-        Self::Domain(error)
-    }
-}
+const READONLY_RECORD_LRU_CAPACITY: usize = 8;
 
 /// Filter selecting a committed slice of workspace recordings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,13 +114,22 @@ impl StoreState<'_> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RecordLru {
     entries: HashMap<String, (Arc<ProductRecord>, u64)>,
     tick: u64,
+    capacity: usize,
 }
 
 impl RecordLru {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
     fn next_tick(&mut self) -> u64 {
         self.tick = self.tick.wrapping_add(1);
         self.tick
@@ -185,7 +153,7 @@ impl RecordLru {
             slot.1 = tick;
             return;
         }
-        if self.entries.len() >= HYDRATED_RECORD_LRU_CAPACITY {
+        if self.entries.len() >= self.capacity {
             if let Some(evict_id) = self
                 .entries
                 .iter()
@@ -205,6 +173,21 @@ impl RecordLru {
     fn len(&self) -> usize {
         self.entries.len()
     }
+
+    fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+        while self.entries.len() > self.capacity {
+            let Some(evict_id) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&evict_id);
+        }
+    }
 }
 
 /// Exclusive single-writer SQLite WAL (`synchronous = NORMAL`) store whose
@@ -217,6 +200,7 @@ pub struct ProductStore {
     headers: BTreeMap<String, RecordHeader>,
     cache: RefCell<RecordLru>,
     minutes_summary_cache: RefCell<HashMap<String, Option<RecordMinutesSummary>>>,
+    minutes_summaries_preloaded: Cell<bool>,
     uncertain_pinned: HashMap<String, Option<Arc<ProductRecord>>>,
     last_record_write_count: usize,
     full_hydration_count: AtomicU64,
@@ -224,10 +208,11 @@ pub struct ProductStore {
     next_trashed_expiry_ms: Option<u64>,
     wal_dir_synced: bool,
     uncertain: bool,
+    readonly: bool,
     // Drop order: SQLite connection must close completely before `.koe-workspace.lock` unlocks.
     voice_notes: VoiceNotes,
     backend: sqlite::SqliteBackend,
-    _lock: WorkspaceLockGuard,
+    _lock: Option<WorkspaceLockGuard>,
 }
 
 fn compute_trash_summary(headers: &BTreeMap<String, RecordHeader>) -> (bool, Option<u64>) {
@@ -363,8 +348,9 @@ impl ProductStore {
             voice_notes: backend.load_voice_notes(&headers)?,
             meta,
             headers,
-            cache: RefCell::new(RecordLru::default()),
+            cache: RefCell::new(RecordLru::with_capacity(HYDRATED_RECORD_LRU_CAPACITY)),
             minutes_summary_cache: RefCell::new(HashMap::new()),
+            minutes_summaries_preloaded: Cell::new(false),
             uncertain_pinned: HashMap::new(),
             last_record_write_count: 0,
             full_hydration_count: AtomicU64::new(0),
@@ -372,8 +358,9 @@ impl ProductStore {
             next_trashed_expiry_ms,
             wal_dir_synced: false,
             uncertain: false,
+            readonly: false,
             backend,
-            _lock: lock,
+            _lock: Some(lock),
         };
         let pending_ids: Vec<String> = store
             .headers
@@ -385,6 +372,36 @@ impl ProductStore {
             store.recover_pending_on_open(&pending_ids)?;
         }
         Ok(store)
+    }
+
+    /// Opens an existing SQLite workspace in read-only mode without acquiring `.koe-workspace.lock`,
+    /// running WAL recovery, or scanning full-table structural/FTS5 counts.
+    ///
+    /// Intended for read-only CLI inspection commands; mutating operations return [`StoreError::Unavailable`],
+    /// and search falls back cleanly to a read-only table scan if FTS5 shadow tables are corrupt.
+    pub fn open_readonly_fast(workspace_root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let directory = workspace_root.as_ref();
+        let (backend, meta, headers) = migrate::open_readonly_fast(directory)?;
+        let (has_trashed_records, next_trashed_expiry_ms) = compute_trash_summary(&headers);
+        Ok(Self {
+            directory: directory.to_path_buf(),
+            voice_notes: backend.load_voice_notes(&headers)?,
+            meta,
+            headers,
+            cache: RefCell::new(RecordLru::with_capacity(READONLY_RECORD_LRU_CAPACITY)),
+            minutes_summary_cache: RefCell::new(HashMap::new()),
+            minutes_summaries_preloaded: Cell::new(false),
+            uncertain_pinned: HashMap::new(),
+            last_record_write_count: 0,
+            full_hydration_count: AtomicU64::new(0),
+            has_trashed_records,
+            next_trashed_expiry_ms,
+            wal_dir_synced: false,
+            uncertain: false,
+            readonly: true,
+            backend,
+            _lock: None,
+        })
     }
 
     fn recover_pending_on_open(&mut self, pending_ids: &[String]) -> Result<(), StoreError> {
@@ -473,6 +490,11 @@ impl ProductStore {
         self.cache.borrow().len()
     }
 
+    /// Sets the maximum number of full records retained in the hydrated LRU cache, evicting oldest entries.
+    pub fn set_hydrated_cache_capacity(&self, capacity: usize) {
+        self.cache.borrow_mut().set_capacity(capacity);
+    }
+
     /// Returns how many times this store hydrated the full recording corpus from SQLite.
     #[must_use]
     pub fn full_hydration_count(&self) -> u64 {
@@ -497,7 +519,7 @@ impl ProductStore {
         &self,
         now_epoch_sec: u64,
     ) -> Result<FtsOptimizeReceipt, StoreError> {
-        if self.uncertain {
+        if self.uncertain || self.readonly {
             return Err(StoreError::Unavailable);
         }
         self.backend.maybe_optimize_fts_idle(now_epoch_sec)
@@ -560,7 +582,8 @@ impl ProductStore {
         if matching_ids.is_empty() {
             return Vec::new();
         }
-        if matching_ids.len() <= HYDRATED_RECORD_LRU_CAPACITY {
+        let cache_cap = self.cache.borrow().capacity;
+        if matching_ids.len() <= cache_cap {
             return matching_ids
                 .into_iter()
                 .filter_map(|id| self.record(id))
@@ -613,6 +636,35 @@ impl ProductStore {
             .flatten()
     }
 
+    /// Loads all committed `record_minutes` summaries in a single SQLite query and warms the
+    /// in-memory summary cache, eliminating per-record N+1 lookups during workspace projection.
+    pub fn load_all_minutes_summaries(&self) -> Result<HashMap<String, RecordMinutesSummary>, StoreError> {
+        let mut loaded = self.backend.load_all_minutes_summaries()?;
+        if self.uncertain {
+            for (id, pinned) in &self.uncertain_pinned {
+                match pinned
+                    .as_ref()
+                    .and_then(|r| r.aggregate.minutes.as_ref())
+                    .map(RecordMinutesSummary::from_minutes)
+                {
+                    Some(summary) => {
+                        loaded.insert(id.clone(), summary);
+                    }
+                    None => {
+                        loaded.remove(id);
+                    }
+                }
+            }
+        } else {
+            let mut cache = self.minutes_summary_cache.borrow_mut();
+            for (id, summary) in &loaded {
+                cache.insert(id.clone(), Some(summary.clone()));
+            }
+            self.minutes_summaries_preloaded.set(true);
+        }
+        Ok(loaded)
+    }
+
     /// Returns lightweight overview and decision count from `record_minutes` without hydrating
     /// transcript segments or evicting entries from the bounded full-record LRU cache.
     #[must_use]
@@ -643,6 +695,21 @@ impl ProductStore {
                 .insert(id.to_owned(), summary.clone());
             return summary;
         }
+        if !self.minutes_summaries_preloaded.get()
+            && !self.uncertain
+            && self.headers.values().filter(|h| h.has_minutes()).take(2).count() > 1
+        {
+            if let Ok(all) = self.backend.load_all_minutes_summaries_lenient() {
+                let mut cache = self.minutes_summary_cache.borrow_mut();
+                for (rec_id, summary) in all {
+                    cache.insert(rec_id, summary);
+                }
+                self.minutes_summaries_preloaded.set(true);
+                if let Some(cached) = cache.get(id) {
+                    return cached.clone();
+                }
+            }
+        }
         let Ok(summary) = self.backend.load_minutes_summary(id) else {
             return None;
         };
@@ -650,6 +717,83 @@ impl ProductStore {
             .borrow_mut()
             .insert(id.to_owned(), summary.clone());
         summary
+    }
+
+    fn resolve_live_sources(&self, sources: &[SourceRef]) -> Result<Vec<Evidence>, ProductError> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        if sources.len() == 1 {
+            return Ok(vec![self.resolve_live_source(&sources[0])?]);
+        }
+        let mut resolved: Vec<Option<Evidence>> = vec![None; sources.len()];
+        let mut missing_indices = Vec::new();
+        let mut missing_refs = Vec::new();
+        {
+            let cache = self.cache.borrow();
+            for (idx, source) in sources.iter().enumerate() {
+                let header = self
+                    .headers
+                    .get(&source.record_id)
+                    .ok_or(ProductError::InvalidSource)?;
+                header.ensure_live()?;
+                if self.uncertain {
+                    if let Some(pinned) = self.uncertain_pinned.get(&source.record_id) {
+                        let record = pinned.as_ref().ok_or(ProductError::InvalidSource)?;
+                        record.ensure_live()?;
+                        let segment = record
+                            .aggregate
+                            .spine
+                            .get(source.segment_id)
+                            .ok_or(ProductError::InvalidSource)?;
+                        resolved[idx] = Some(Evidence {
+                            source: source.clone(),
+                            title: record.title.clone(),
+                            quote: segment.text.clone(),
+                            start_ms: segment.start_ms,
+                        });
+                        continue;
+                    }
+                }
+                if let Some(record) = cache.peek(&source.record_id) {
+                    let segment = record
+                        .aggregate
+                        .spine
+                        .get(source.segment_id)
+                        .ok_or(ProductError::InvalidSource)?;
+                    resolved[idx] = Some(Evidence {
+                        source: source.clone(),
+                        title: record.title.clone(),
+                        quote: segment.text.clone(),
+                        start_ms: segment.start_ms,
+                    });
+                    continue;
+                }
+                missing_indices.push(idx);
+                missing_refs.push((source.record_id.as_str(), source.segment_id));
+            }
+        }
+        if !missing_refs.is_empty() {
+            let rows = self
+                .backend
+                .load_segment_evidence_batch(&missing_refs)
+                .map_err(|_| ProductError::InvalidPersistedState)?;
+            for (idx, row) in missing_indices.into_iter().zip(rows) {
+                let (quote, start_ms) = row.ok_or(ProductError::InvalidSource)?;
+                let source = &sources[idx];
+                let header = self
+                    .headers
+                    .get(&source.record_id)
+                    .ok_or(ProductError::InvalidSource)?;
+                resolved[idx] = Some(Evidence {
+                    source: source.clone(),
+                    title: header.title().to_owned(),
+                    quote,
+                    start_ms,
+                });
+            }
+        }
+        Ok(resolved.into_iter().flatten().collect())
     }
 
     /// Resolves a live recording utterance source into displayable evidence without hydrating full records.
@@ -774,16 +918,16 @@ impl ProductStore {
         }
         let hits = self
             .backend
-            .search_hits_filtered(query, filter, limit, &self.voice_notes)
+            .search_hits_filtered(query, filter, limit, &self.voice_notes, self.readonly)
             .map_err(|_| ProductError::InvalidPersistedState)?;
-        hits.into_iter()
-            .map(|hit| {
-                self.resolve_live_source(&SourceRef {
-                    record_id: hit.record_id,
-                    segment_id: hit.segment_id,
-                })
+        let sources: Vec<SourceRef> = hits
+            .into_iter()
+            .map(|hit| SourceRef {
+                record_id: hit.record_id,
+                segment_id: hit.segment_id,
             })
-            .collect()
+            .collect();
+        self.resolve_live_sources(&sources)
     }
 
     /// Searches live recordings using the committed SQLite FTS5 index, returning at most one
@@ -822,16 +966,16 @@ impl ProductStore {
         }
         let hits = self
             .backend
-            .search_hits_grouped_filtered(query, filter, limit, &self.voice_notes)
+            .search_hits_grouped_filtered(query, filter, limit, &self.voice_notes, self.readonly)
             .map_err(|_| ProductError::InvalidPersistedState)?;
-        hits.into_iter()
-            .map(|hit| {
-                self.resolve_live_source(&SourceRef {
-                    record_id: hit.record_id,
-                    segment_id: hit.segment_id,
-                })
+        let sources: Vec<SourceRef> = hits
+            .into_iter()
+            .map(|hit| SourceRef {
+                record_id: hit.record_id,
+                segment_id: hit.segment_id,
             })
-            .collect()
+            .collect();
+        self.resolve_live_sources(&sources)
     }
 
     /// Starts a durable Ask using the SQLite FTS5 index without hydrating the full corpus.
@@ -856,7 +1000,7 @@ impl ProductStore {
         now: u64,
         local: bool,
     ) -> Result<Option<AskRequest>, StoreError> {
-        if self.uncertain {
+        if self.uncertain || self.readonly {
             return Err(StoreError::Unavailable);
         }
         self.validate_scope_headers(&scope)?;
@@ -935,15 +1079,20 @@ impl ProductStore {
             }
             SearchScope::All => {
                 let stats = self.ask_scope_stats_filtered(None, filter);
-                let mut direct = self
-                    .backend
-                    .search_hits_filtered(question, filter, ASK_TOP_K_LIMIT, &self.voice_notes)?;
+                let mut direct = self.backend.search_hits_filtered(
+                    question,
+                    filter,
+                    ASK_TOP_K_LIMIT,
+                    &self.voice_notes,
+                    self.readonly,
+                )?;
                 let hits = if let Some(expanded_q) = self.meta.followup_query(&scope, question) {
                     let expanded = self.backend.search_hits_filtered(
                         &expanded_q,
                         filter,
                         ASK_TOP_K_LIMIT,
                         &self.voice_notes,
+                        self.readonly,
                     )?;
                     merge_ask_hits(&mut direct, expanded)
                 } else {
@@ -1010,7 +1159,7 @@ impl ProductStore {
         record_id: &str,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, StoreError> {
-        if self.uncertain {
+        if self.uncertain || self.readonly {
             return Err(StoreError::Unavailable);
         }
         let old_header = self.headers.get(record_id);
@@ -1105,7 +1254,7 @@ impl ProductStore {
         &mut self,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, StoreError> {
-        if self.uncertain {
+        if self.uncertain || self.readonly {
             return Err(StoreError::Unavailable);
         }
         let mut candidate = self.meta.fork_with_records([]);
@@ -1211,7 +1360,7 @@ impl ProductStore {
         publication: Option<sqlite::voice_edition::Publication>,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, StoreError> {
-        if self.uncertain {
+        if self.uncertain || self.readonly {
             return Err(StoreError::Unavailable);
         }
         let target_ids: BTreeSet<String> = record_ids
@@ -1401,7 +1550,7 @@ impl ProductStore {
         &mut self,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, StoreError> {
-        if self.uncertain {
+        if self.uncertain || self.readonly {
             return Err(StoreError::Unavailable);
         }
         let previous = self.materialize_workspace()?;
@@ -1618,424 +1767,4 @@ impl ProductStore {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-    use koe_engine::product::RecordOrigin;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(1);
-            let path = std::env::temp_dir().join(format!(
-                "koe-store-unit-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn seed_pair(store: &mut ProductStore) {
-        store
-            .transact(|w| {
-                for (id, text) in [("a", "alpha decision"), ("b", "beta report")] {
-                    w.insert_record(
-                        id.into(),
-                        id.into(),
-                        RecordOrigin::Note,
-                        0,
-                        1_800_000_000,
-                        0,
-                    )?;
-                    w.append_transcript(id, text, 0, 1000, "manual")?;
-                }
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn workspace_transaction_shares_untouched_records_and_preserves_snapshots() {
-        let dir = TempDir::new();
-        let mut store = ProductStore::open(&dir.0).unwrap();
-        seed_pair(&mut store);
-        let before_a = store.record("a").unwrap();
-        let before_b = store.record("b").unwrap();
-        let a_version = store.record_header("a").unwrap().record_version();
-        let b_version = store.record_header("b").unwrap().record_version();
-
-        store.transact(|_| Ok(())).unwrap();
-        assert!(Arc::ptr_eq(&before_a, &store.record("a").unwrap()));
-        store.transact_record("a", |w| w.rename_record("a", "a")).unwrap();
-        assert_eq!(
-            store.record_header("a").unwrap().record_version(),
-            a_version
-        );
-        assert!(Arc::ptr_eq(&before_a, &store.record("a").unwrap()));
-
-        store
-            .transact_record("a", |w| w.rename_record("a", "renamed"))
-            .unwrap();
-        let after_a = store.record("a").unwrap();
-        let after_b = store.record("b").unwrap();
-        assert!(Arc::ptr_eq(&before_b, &after_b));
-        assert!(!Arc::ptr_eq(&before_a, &after_a));
-        assert_eq!(before_a.title, "a");
-        assert_eq!(after_a.title, "renamed");
-        assert_ne!(
-            store.record_header("a").unwrap().record_version(),
-            a_version
-        );
-        assert_eq!(
-            store.record_header("b").unwrap().record_version(),
-            b_version
-        );
-
-        drop(store);
-        let reopened = ProductStore::open(&dir.0).unwrap();
-        assert_eq!(reopened.hydrated_cache_len(), 0);
-        assert_eq!(reopened.record_header("a").unwrap().title(), "renamed");
-        assert_eq!(reopened.hydrated_cache_len(), 0);
-        assert_eq!(reopened.record("a").unwrap().title, "renamed");
-        assert_eq!(reopened.hydrated_cache_len(), 1);
-    }
-
-    #[test]
-    #[ignore = "release benchmark: 3000 records x 100 segments, writes a large disposable workspace"]
-    fn wave_b1_workspace_benchmark() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        let dir = TempDir::new();
-        let mut store = ProductStore::open(&dir.0).unwrap();
-        store
-            .transact(|w| {
-                for i in 0..3000 {
-                    let id = format!("record-{i:04}");
-                    w.insert_record(
-                        id.clone(),
-                        id.clone(),
-                        RecordOrigin::Note,
-                        0,
-                        1_800_000_000,
-                        100_000,
-                    )?;
-                    for j in 0..100 {
-                        w.append_transcript(
-                            &id,
-                            &format!(
-                                "Record {i} segment {j}: meeting transcript and decision evidence"
-                            ),
-                            j * 1000,
-                            (j + 1) * 1000,
-                            "manual",
-                        )?;
-                    }
-                }
-                Ok(())
-            })
-            .unwrap();
-        let all = store.query_headers(RecordQuery::All);
-        assert_eq!(all.len(), 3000);
-        assert_eq!(
-            all.iter().map(|r| r.segment_count()).sum::<usize>(),
-            300_000
-        );
-
-        fn measure(case: &str, iterations: usize, mut action: impl FnMut(usize)) {
-            let mut samples = Vec::with_capacity(iterations);
-            for i in 0..iterations {
-                let start = Instant::now();
-                action(i);
-                samples.push(start.elapsed().as_secs_f64() * 1000.0);
-            }
-            samples.sort_by(f64::total_cmp);
-            println!(
-                "{case} n={iterations} p50_ms={:.3} p95_ms={:.3} samples_ms={samples:?}",
-                samples[(iterations * 50).div_ceil(100) - 1],
-                samples[(iterations * 95).div_ceil(100) - 1]
-            );
-        }
-
-        measure("store_rename_single_record", 30, |i| {
-            store
-                .transact_record("record-1500", |w| {
-                    w.rename_record("record-1500", &format!("disk {i}"))
-                })
-                .unwrap();
-        });
-        let revision = store.state().revision;
-        measure("store_noop_single_record", 30, |_| {
-            black_box(&mut store)
-                .transact_record("record-1500", |_| Ok(()))
-                .unwrap();
-        });
-        assert_eq!(store.state().revision, revision);
-    }
-
-    #[test]
-    fn structured_filter_pushdown_covers_date_speaker_mode_ask_title_and_uncertain_fallback() {
-        use koe_client_base::fault_injection::arm_fs_fault;
-        use koe_engine::domain::SegmentId;
-        use koe_engine::product::RecordMode;
-
-        let dir = TempDir::new();
-        let mut store = ProductStore::open(&dir.0).unwrap();
-        store
-            .transact(|w| {
-                w.insert_record("r-meet-early".into(), "星辰架构评审".into(), RecordOrigin::Microphone, 0, 1_700_000_000, 20_000)?;
-                w.set_record_mode("r-meet-early", RecordMode::Meeting)?;
-                let m1 = w.append_transcript("r-meet-early", "量子网关预算确认通过", 0, 3_000, "qwen")?;
-                w.set_segment_speaker(&SourceRef { record_id: "r-meet-early".into(), segment_id: m1 }, Some("Alice"))?;
-                let m2 = w.append_transcript("r-meet-early", "普通跟进说明无关键词", 3_000, 6_000, "qwen")?;
-                w.set_segment_speaker(&SourceRef { record_id: "r-meet-early".into(), segment_id: m2 }, Some("Bob"))?;
-
-                w.insert_record("r-quick-mid".into(), "日常随记".into(), RecordOrigin::Note, 0, 1_710_000_000, 20_000)?;
-                w.set_record_mode("r-quick-mid", RecordMode::QuickNote)?;
-                let q1 = w.append_transcript("r-quick-mid", "量子网关预算二次核对", 0, 3_000, "qwen")?;
-                w.set_segment_speaker(&SourceRef { record_id: "r-quick-mid".into(), segment_id: q1 }, Some("Alice"))?;
-
-                w.insert_record("r-allday-late".into(), "全天记录".into(), RecordOrigin::Bean, 0, 1_720_000_000, 20_000)?;
-                w.set_record_mode("r-allday-late", RecordMode::AllDay)?;
-                let a1 = w.append_transcript("r-allday-late", "Alice之前说量子网关预算需要复查", 0, 3_000, "qwen")?;
-                w.set_segment_speaker(&SourceRef { record_id: "r-allday-late".into(), segment_id: a1 }, Some("Carol"))?;
-
-                for i in 0..300u64 {
-                    let id = format!("r-bulk-{i:03}");
-                    w.insert_record(id.clone(), format!("批量会议 {i}"), RecordOrigin::Microphone, 0, 1_730_000_000 + i * 60, 10_000)?;
-                    w.set_record_mode(&id, RecordMode::Meeting)?;
-                    let seg = w.append_transcript(&id, "常规例会量子网关同步", 0, 2_000, "qwen")?;
-                    w.set_segment_speaker(&SourceRef { record_id: id, segment_id: seg }, Some("Dave"))?;
-                }
-                Ok(())
-            })
-            .unwrap();
-
-        let mode_and_speaker = SearchFilter { mode: Some("meeting".into()), speaker: Some("alice".into()), ..SearchFilter::default() };
-        let hits = store.search_filtered(&SearchScope::All, "量子网关", &mode_and_speaker, 10).unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].source.record_id, "r-meet-early");
-        assert_eq!(hits[0].source.segment_id, SegmentId::new(1).unwrap());
-
-        let spk_ids: BTreeSet<String> = store
-            .search_filtered(&SearchScope::All, "量子网关", &SearchFilter { speaker: Some("Alice".into()), ..SearchFilter::default() }, 10)
-            .unwrap()
-            .into_iter()
-            .map(|h| h.source.record_id)
-            .collect();
-        assert_eq!(spk_ids, BTreeSet::from(["r-meet-early".to_string(), "r-quick-mid".to_string()]));
-
-        let date_hits = store
-            .search_records_grouped_filtered("量子网关", &SearchFilter { date_from: Some(1_705_000_000), date_to: Some(1_715_000_000), ..SearchFilter::default() }, 10)
-            .unwrap();
-        assert_eq!(date_hits.len(), 1);
-        assert_eq!(date_hits[0].source.record_id, "r-quick-mid");
-
-        let title_hits = store
-            .search_filtered(&SearchScope::All, "星辰架构评审", &SearchFilter { speaker: Some("Bob".into()), ..SearchFilter::default() }, 10)
-            .unwrap();
-        assert_eq!(title_hits.len(), 1);
-        assert_eq!(title_hits[0].source.record_id, "r-meet-early");
-        assert_eq!(title_hits[0].source.segment_id, SegmentId::new(2).unwrap());
-        assert!(store.search_filtered(&SearchScope::All, "星辰架构评审", &SearchFilter { speaker: Some("Carol".into()), ..SearchFilter::default() }, 10).unwrap().is_empty());
-
-        let broad_hits = store
-            .search_filtered(&SearchScope::All, "量子网关", &SearchFilter { mode: Some("meeting".into()), speaker: Some("Dave".into()), date_from: Some(1_730_000_000), date_to: Some(1_740_000_000) }, 10)
-            .unwrap();
-        assert_eq!(broad_hits.len(), 10);
-        assert!(broad_hits.iter().all(|h| h.source.record_id.starts_with("r-bulk-")));
-        assert!(store.search_filtered(&SearchScope::Record("r-meet-early".into()), "量子网关", &SearchFilter { mode: Some("quick_note".into()), ..SearchFilter::default() }, 10).unwrap().is_empty());
-
-        let ask_req = store
-            .begin_ask_filtered(
-                SearchScope::All,
-                "量子网关预算怎么样了？",
-                &SearchFilter { date_from: Some(1_705_000_000), date_to: Some(1_715_000_000), speaker: Some("Alice".into()), mode: Some("quick_note".into()) },
-                1_750_000_000,
-                false,
-            )
-            .unwrap()
-            .unwrap();
-        assert!(ask_req.source_text.contains("量子网关预算二次核对"));
-        assert!(!ask_req.source_text.contains("预算确认通过"));
-        store.complete_ask(ask_req.operation, "已完成二次核对 [S1]。").unwrap();
-        assert!(store.begin_ask_filtered(SearchScope::Record("r-meet-early".into()), "量子网关预算", &SearchFilter { mode: Some("all_day".into()), ..SearchFilter::default() }, 1_750_000_010, false).unwrap().is_none());
-
-        let _fault = arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "uncertain filtered search");
-        assert!(matches!(store.transact_record("r-quick-mid", |w| w.rename_record("r-quick-mid", "未确认标题")), Err(StoreError::CommitUncertain(_))));
-        drop(_fault);
-        let uncertain_hits = store.search_filtered(&SearchScope::All, "量子网关", &mode_and_speaker, 10).unwrap();
-        assert_eq!(uncertain_hits.len(), 1);
-        assert_eq!(uncertain_hits[0].source.record_id, "r-meet-early");
-    }
-
-    #[test]
-    fn idle_fts_optimize_respects_threshold_cooldown_idempotency_and_integrity() {
-        let dir = TempDir::new();
-        let mut store = ProductStore::open(&dir.0).unwrap();
-        let t0 = 1_800_000_000u64;
-        assert_eq!(store.fts_optimize_count(), 0);
-        assert!(!store.maybe_optimize_fts_idle(t0).unwrap().optimized);
-
-        store
-            .transact(|w| {
-                w.insert_record("opt-seed".into(), "opt-seed".into(), RecordOrigin::Note, 0, t0, 100_000)?;
-                for i in 0..10u64 {
-                    w.append_transcript("opt-seed", &format!("小批量写入 {i}"), i * 100, i * 100 + 50, "manual")?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        let below = store.maybe_optimize_fts_idle(t0).unwrap();
-        assert!(!below.optimized && below.pending_writes_before < FTS_OPTIMIZE_WRITE_THRESHOLD);
-
-        store
-            .transact(|w| {
-                for i in 10..150u64 {
-                    w.append_transcript("opt-seed", &format!("增量写入第{i}段 量子检索优化验证"), i * 100, i * 100 + 50, "manual")?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        assert!(!store.maybe_optimize_fts_idle(0).unwrap().optimized);
-        let first_opt = store.maybe_optimize_fts_idle(t0).unwrap();
-        assert!(first_opt.optimized && first_opt.pending_writes_before >= FTS_OPTIMIZE_WRITE_THRESHOLD && first_opt.optimize_count == 1);
-        let repeat = store.maybe_optimize_fts_idle(t0 + 60).unwrap();
-        assert!(!repeat.optimized && repeat.pending_writes_before == 0 && repeat.optimize_count == 1);
-
-        store
-            .transact(|w| {
-                for i in 150..300u64 {
-                    w.append_transcript("opt-seed", &format!("冷却期内写入第{i}段 量子检索"), i * 100, i * 100 + 50, "manual")?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        assert!(!store.maybe_optimize_fts_idle(t0 + FTS_OPTIMIZE_COOLDOWN_SEC - 1).unwrap().optimized);
-        let second_opt = store.maybe_optimize_fts_idle(t0 + FTS_OPTIMIZE_COOLDOWN_SEC).unwrap();
-        assert!(second_opt.optimized && second_opt.optimize_count == 2);
-        drop(store);
-
-        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
-        conn.execute_batch(
-            "INSERT INTO record_search_fts(record_search_fts) VALUES('integrity-check');
-             INSERT INTO record_title_fts(record_title_fts) VALUES('integrity-check');",
-        )
-        .unwrap();
-        drop(conn);
-
-        let reopened = ProductStore::open(&dir.0).unwrap();
-        assert_eq!(reopened.fts_optimize_count(), 2);
-        assert!(!reopened.search(&SearchScope::All, "量子检索优化验证", 10).unwrap().is_empty());
-        drop(reopened);
-
-        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
-        conn.execute("DROP TABLE fts_maintenance_meta", []).unwrap();
-        drop(conn);
-        let mut legacy = ProductStore::open(&dir.0).unwrap();
-        assert_eq!(legacy.fts_optimize_count(), 0);
-        assert!(!legacy.maybe_optimize_fts_idle(t0 + 100_000).unwrap().optimized);
-        legacy
-            .transact(|w| {
-                for i in 300..440u64 {
-                    w.append_transcript("opt-seed", &format!("遗留升级第{i}段"), i * 100, i * 100 + 50, "manual")?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        let upgraded = legacy.maybe_optimize_fts_idle(t0 + 100_000).unwrap();
-        assert!(upgraded.optimized && upgraded.optimize_count == 1);
-    }
-
-    #[test]
-    fn begin_ask_filtered_blocks_neighbor_speaker_leak_and_matches_colon_and_mode_case_parity() {
-        let dir = TempDir::new();
-        let mut store = ProductStore::open(&dir.0).unwrap();
-        let t0 = 1_760_000_000u64;
-        store
-            .transact(|w| {
-                w.insert_record("rec-ask".into(), "评审会".into(), RecordOrigin::Microphone, 0, t0, 30_000)?;
-                w.set_record_mode("rec-ask", koe_engine::product::RecordMode::Meeting)?;
-                let s1 = w.append_transcript("rec-ask", "星河预算最终评审通过", 0, 2_000, "qwen")?;
-                let s2 = w.append_transcript("rec-ask", "私密报价细节不要外传给客户", 2_000, 4_000, "qwen")?;
-                let s3 = w.append_transcript("rec-ask", "星河预算执行节奏下周一启动", 4_000, 6_000, "qwen")?;
-                w.set_segment_speaker(&SourceRef { record_id: "rec-ask".into(), segment_id: s1 }, Some("Alice"))?;
-                w.set_segment_speaker(&SourceRef { record_id: "rec-ask".into(), segment_id: s2 }, Some("Bob"))?;
-                w.set_segment_speaker(&SourceRef { record_id: "rec-ask".into(), segment_id: s3 }, Some("Alice"))?;
-                Ok(())
-            })
-            .unwrap();
-
-        let alice_filter = SearchFilter {
-            speaker: Some("Alice".into()),
-            ..SearchFilter::default()
-        };
-        for scope in [SearchScope::All, SearchScope::Record("rec-ask".into())] {
-            let req = store
-                .begin_ask_filtered(scope, "星河预算怎么安排", &alice_filter, t0 + 100, false)
-                .unwrap()
-                .expect("Alice ask should produce request");
-            assert!(
-                !req.source_text.contains("Bob") && !req.source_text.contains("私密报价"),
-                "repro 5: neighbor expansion leaked Bob segment: {}",
-                req.source_text
-            );
-            assert!(
-                req.evidence.iter().all(|e| e.source.segment_id != koe_engine::domain::SegmentId::new(2).unwrap()),
-                "repro 5: Bob S2 leaked into ask evidence: {:?}",
-                req.evidence
-            );
-            store
-                .transact(|w| w.fail_ask(req.operation, "reset for next scope"))
-                .unwrap();
-        }
-        drop(store);
-
-        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
-        conn.execute(
-            "UPDATE record_segments SET speaker = 'Alice：' WHERE record_id = 'rec-ask' AND segment_id = 1",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE record_segments SET speaker = 'Alice:' WHERE record_id = 'rec-ask' AND segment_id = 3",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-
-        let store = ProductStore::open(&dir.0).unwrap();
-        let colon_all = store
-            .search_filtered(&SearchScope::All, "星河预算", &alice_filter, 10)
-            .unwrap();
-        let colon_rec = store
-            .search_filtered(&SearchScope::Record("rec-ask".into()), "星河预算", &alice_filter, 10)
-            .unwrap();
-        assert_eq!(
-            colon_all.iter().map(|e| e.source.segment_id).collect::<Vec<_>>(),
-            colon_rec.iter().map(|e| e.source.segment_id).collect::<Vec<_>>(),
-            "repro 6: SQLite SearchScope::All must strip trailing speaker colons identically to SearchScope::Record"
-        );
-        assert_eq!(colon_all.len(), 2, "repro 6: expected both colon-suffixed Alice segments");
-
-        let mixed_mode_filter = SearchFilter {
-            mode: Some("Meeting".into()),
-            ..SearchFilter::default()
-        };
-        let mode_all = store
-            .search_filtered(&SearchScope::All, "星河预算", &mixed_mode_filter, 10)
-            .unwrap();
-        let mode_rec = store
-            .search_filtered(&SearchScope::Record("rec-ask".into()), "星河预算", &mixed_mode_filter, 10)
-            .unwrap();
-        assert_eq!(mode_all.len(), mode_rec.len(), "mixed-case mode must match identically across scopes");
-        assert_eq!(mode_all.len(), 2);
-    }
-}
+mod tests;

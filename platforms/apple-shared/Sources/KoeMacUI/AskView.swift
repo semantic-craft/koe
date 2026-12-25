@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct AskView: View {
-    @Bindable var store: HostSessionStore
+    let store: HostSessionStore
     private var ask: AskSnapshot { store.ask }
     private var latestSources: [SourceSnapshot] {
         ask.messages.last(where: { $0.role == "assistant" })?.sources ?? []
@@ -9,13 +9,13 @@ struct AskView: View {
 
     var body: some View {
         let ask = store.ask
-        let records = store.records
+        let records = store.recordsSlice.records
         let selectedRecordId = store.navigation.selectedRecordId
         let providerConfigured = store.settings.provider.configured
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: AppSpacing.lg) {
-                    PageHeading(title: "问 AI", subtitle: "从记下来的事情中，找到有出处的回答。")
+                VStack(alignment: .leading, spacing: AppSpacing.md) {
+                    PageHeading(title: "问 AI")
                     HStack(spacing: AppSpacing.sm) {
                         scopeButton("all", title: "所有记录", ask: ask)
                         if let recordId = ask.recordId,
@@ -33,9 +33,10 @@ struct AskView: View {
                         }
                     }
                 }
-                .padding(AppSpacing.page)
+                .padding(.horizontal, AppSpacing.page)
+                .padding(.vertical, AppSpacing.lg)
 
-                Divider().overlay(AppColors.border)
+                KoeHairlineDivider()
 
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -76,7 +77,10 @@ struct AskView: View {
                 }
 
                 HStack(alignment: .bottom, spacing: AppSpacing.md) {
-                    TextField("问问你记下来的事…", text: $store.askDraft, axis: .vertical)
+                    TextField("问问你记下来的事…", text: Binding(
+                        get: { store.askDraft },
+                        set: { store.askDraft = $0 }
+                    ), axis: .vertical)
                         .textFieldStyle(.plain)
                         .lineLimit(1...5)
                         .font(.system(size: AppFontSizes.sm))
@@ -91,21 +95,21 @@ struct AskView: View {
                 }
                 .padding(.horizontal, AppSpacing.md)
                 .padding(.vertical, AppSpacing.sm)
-                .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
-                .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
+                .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
                 .padding(.horizontal, AppSpacing.page)
                 .padding(.vertical, AppSpacing.lg)
             }
 
             if !latestSources.isEmpty {
-                Rectangle().fill(AppColors.border).frame(width: 1)
+                Rectangle().fill(AppColors.border.opacity(0.75)).frame(width: 0.5)
                 ScrollView {
-                    VStack(alignment: .leading, spacing: AppSpacing.lg) {
+                    LazyVStack(alignment: .leading, spacing: AppSpacing.md) {
                         Text("回答的来源")
                             .font(.system(size: AppFontSizes.sm, weight: .semibold))
                             .foregroundStyle(AppColors.textPrimary)
                         ForEach(latestSources) { source in
-                            VStack(alignment: .leading, spacing: AppSpacing.sm) {
+                            VStack(alignment: .leading, spacing: AppSpacing.xs) {
                                 SourceLink(source: source, store: store)
                                 Text(source.quote)
                                     .font(.system(size: AppFontSizes.xs))
@@ -115,8 +119,8 @@ struct AskView: View {
                             }
                             .padding(AppSpacing.md)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
-                            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
+                            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous).stroke(AppColors.border.opacity(0.75), lineWidth: 0.5))
                         }
                     }
                     .padding(AppSpacing.lg)
@@ -144,18 +148,19 @@ struct AskView: View {
                 .font(.system(size: AppFontSizes.xs, weight: isSelected ? .semibold : .regular))
                 .foregroundStyle(isSelected ? AppColors.textPrimary : AppColors.textMuted)
                 .padding(.horizontal, AppSpacing.md)
-                .frame(minHeight: 30)
+                .frame(minHeight: 28)
                 .background(
                     isSelected ? AppColors.accentSoft : AppColors.surface1,
-                    in: RoundedRectangle(cornerRadius: AppRadii.control)
+                    in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: AppRadii.control)
-                        .stroke(isSelected ? AppColors.accent.opacity(0.45) : AppColors.border)
+                    RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous)
+                        .stroke((isSelected ? AppColors.accent.opacity(0.4) : AppColors.border).opacity(0.85), lineWidth: 0.5)
                 )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .disabled(ask.phase == "pending")
         .accessibilityIdentifier(accessibilityID)
         .accessibilityValue(isSelected ? "selected" : "unselected")
@@ -170,7 +175,9 @@ struct AskView: View {
                         .font(.system(size: AppFontSizes.sm))
                         .foregroundStyle(AppColors.textMuted)
                 } else {
-                    KoeDayringMark(size: 18)
+                    Image(systemName: "waveform.circle.fill")
+                        .font(.system(size: AppFontSizes.sm))
+                        .foregroundStyle(AppColors.textPrimary)
                 }
                 Text(isUser ? "你" : "Koe")
                     .font(.system(size: AppFontSizes.xs, weight: .semibold))
@@ -193,12 +200,12 @@ struct AskView: View {
         .padding(AppSpacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            isUser ? AppColors.bgSubtle.opacity(0.75) : AppColors.surface1,
-            in: RoundedRectangle(cornerRadius: AppRadii.cardOuter)
+            isUser ? AppColors.bgSubtle.opacity(0.85) : AppColors.surface1,
+            in: RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: AppRadii.cardOuter)
-                .stroke(AppColors.border)
+            RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous)
+                .stroke(AppColors.border.opacity(isUser ? 0.55 : 0.8), lineWidth: 0.5)
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Ask.message(message.id))

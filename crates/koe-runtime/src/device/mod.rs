@@ -596,11 +596,22 @@ pub(crate) struct BeanCaptureStepInfo {
 
 impl DeviceHub {
     pub(crate) fn open(root: &Path, wakeup: WakeupSignal) -> Result<Self, String> {
+        let dji_case = dji_case::DjiCase::open(root, wakeup)?;
+        let hub = Self::from_case(dji_case);
+        let _ = hub.offline_staging_handle(root);
+        Ok(hub)
+    }
+
+    pub(crate) fn open_readonly(wakeup: WakeupSignal) -> Self {
+        Self::from_case(dji_case::DjiCase::open_readonly(wakeup))
+    }
+
+    fn from_case(dji_case: dji_case::DjiCase) -> Self {
         let mut session = TransportSession::with_decoder_factory(Some(koe_opus::create_libopus_decoder));
         session.set_defer_auto_resume(true);
         session.reconnect_on_busy = cfg!(target_vendor = "apple");
-        Ok(Self {
-            dji_case: dji_case::DjiCase::open(root, wakeup)?,
+        Self {
+            dji_case,
             dji: dji::DjiRuntime::default(),
             session,
             awaiting_stop: false,
@@ -638,7 +649,7 @@ impl DeviceHub {
             transcription_window_ms_override: None,
             #[cfg(test)]
             auto_pull_evals: std::cell::Cell::new(0),
-        })
+        }
     }
 
     pub(super) fn effective_offline_all_day_min_duration_ms(&self) -> u64 {
@@ -1185,19 +1196,17 @@ impl DeviceHub {
         })
     }
 
-    pub(crate) fn projection_in_flight_key(&self) -> DeviceInFlightKey {
+    pub(crate) fn hash_projection_in_flight(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
         let status = self.session.status();
-        let finalized = self
-            .finalized
-            .iter()
-            .map(|r| (r.entry.id, r.ogg_opus_bytes.len()))
-            .collect();
-        (
-            status.downloading_file_id,
-            status.realtime_file_id,
-            self.session.transfer.file_id,
-            finalized,
-        )
+        status.downloading_file_id.hash(h);
+        status.realtime_file_id.hash(h);
+        self.session.transfer.file_id.hash(h);
+        self.finalized.len().hash(h);
+        for r in &self.finalized {
+            r.entry.id.hash(h);
+            r.ogg_opus_bytes.len().hash(h);
+        }
     }
 
     pub(crate) fn set_binding_credentials(&mut self, credentials: Option<BindingCredentials>) -> bool {
@@ -1439,8 +1448,6 @@ impl crate::KoeRuntime {
         })
     }
 }
-
-pub(crate) type DeviceInFlightKey = (Option<u32>, Option<u32>, u32, Vec<(u32, usize)>);
 
 pub(super) fn transact_store_record<T>(
     store: &mut ProductStore,

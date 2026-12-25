@@ -4,10 +4,12 @@ mod audio_policy;
 pub mod credentials;
 pub(crate) mod daily_rollup;
 mod dual_lane;
+mod pool;
 mod provider_settings;
 mod voice_note;
 mod voice_queue;
-use voice_queue::NoteRequest;
+use pool::LazyProviderPool;
+use voice_queue::{minutes_system_prompt, NoteRequest};
 
 pub(crate) use app_update::AppUpdateDto;
 pub(crate) use provider_settings::ConfigureProviderParams;
@@ -18,7 +20,7 @@ use crate::{KoeRuntime, RuntimeError};
 use asr_route::resolve_batch_asr_route;
 use dual_lane::{DualTranscriptionPlan, MultiStepOutcome, MultiStepTranscriptionMode};
 use koe_client_providers::{
-    ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput, ProviderPool, ProviderRequest,
+    ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput, ProviderRequest,
     ProviderTask, ThinkingMode, WakeupSignal, MAX_AUDIO_CONCURRENCY,
 };
 use koe_client_services::product_store::{ProductStore, RecordHeader, StoreError};
@@ -161,7 +163,7 @@ pub(crate) struct ProcessingHub {
     capture_requests: bool,
     #[cfg(test)]
     captured_task: Option<ProviderTask>,
-    provider: ProviderPool,
+    provider: LazyProviderPool,
     app_update: app_update::AppUpdateState,
     settings: provider_settings::ProviderSettings,
     credentials: Box<dyn credentials::CredentialStore>,
@@ -177,13 +179,6 @@ pub(crate) struct ProcessingHub {
     #[cfg(any(test, feature = "test-support"))]
     transcription_window_ms_override: Option<u64>,
 }
-
-pub(crate) type ProcessingBusyKey<'a> = (
-    Vec<(&'a u64, u8, Option<&'a str>)>,
-    Vec<(u64, &'a str)>,
-    Vec<&'a str>,
-    u64,
-);
 
 pub(super) struct PollContext<'a> {
     pub(super) store: &'a mut ProductStore,
@@ -213,12 +208,27 @@ impl ProcessingHub {
         wakeup: WakeupSignal,
     ) -> Result<Self, String> {
         let daily_rollups = daily_rollup::DailyRollupStore::open(root)?;
-        Ok(Self {
+        Ok(Self::from_parts(daily_rollups, credentials, wakeup))
+    }
+
+    pub(crate) fn open_readonly(
+        credentials: Box<dyn credentials::CredentialStore>,
+        wakeup: WakeupSignal,
+    ) -> Self {
+        Self::from_parts(daily_rollup::DailyRollupStore::default(), credentials, wakeup)
+    }
+
+    fn from_parts(
+        daily_rollups: daily_rollup::DailyRollupStore,
+        credentials: Box<dyn credentials::CredentialStore>,
+        wakeup: WakeupSignal,
+    ) -> Self {
+        Self {
             #[cfg(test)]
             capture_requests: false,
             #[cfg(test)]
             captured_task: None,
-            provider: ProviderPool::with_wakeup(wakeup)?,
+            provider: LazyProviderPool::new(wakeup),
             app_update: Default::default(),
             settings: Default::default(),
             credentials,
@@ -233,7 +243,7 @@ impl ProcessingHub {
             audio_policy_error: None,
             #[cfg(any(test, feature = "test-support"))]
             transcription_window_ms_override: None,
-        })
+        }
     }
 
     pub(super) fn effective_transcription_window_ms(&self) -> u64 {
@@ -432,32 +442,49 @@ impl ProcessingHub {
             .any(|work| matches!(work, PendingWork::DailyRollup { date: d, .. } if d == date))
     }
 
-    pub(crate) fn projection_busy_key(&self) -> ProcessingBusyKey<'_> {
-        let pending = self
-            .pending
-            .iter()
-            .map(|(op, work)| match work {
-                PendingWork::Transcription(k, _) => (op, 0, Some(k.record_id.as_str())),
-                PendingWork::Summary(k, _) => (op, 1, Some(k.record_id.as_str())),
-                PendingWork::LiveSummary { key, .. } => (op, 2, Some(key.record_id.as_str())),
-                PendingWork::Ask(_) => (op, 3, None),
-                PendingWork::DailyRollup { date, .. } => (op, 4, Some(date.as_str())),
-            })
-            .collect();
-        let completed = self
-            .completed
-            .iter()
-            .map(|ev| (ev.operation_id, ev.record_id.as_str()))
-            .collect();
-        let mut auto_transcribe: Vec<&str> =
-            self.auto_transcribe.iter().map(String::as_str).collect();
-        auto_transcribe.extend(self.local_opus_windows.keys().map(String::as_str));
-        (
-            pending,
-            completed,
-            auto_transcribe,
-            self.daily_rollups.revision(),
-        )
+    pub(crate) fn has_queued_auto_transcribe(&self) -> bool {
+        !self.auto_transcribe.is_empty()
+    }
+
+    pub(crate) fn hash_projection_busy(&self, h: &mut impl std::hash::Hasher) -> u64 {
+        use std::hash::Hash;
+        self.pending.len().hash(h);
+        for (op, work) in &self.pending {
+            op.hash(h);
+            let (kind, id): (u8, Option<&str>) = match work {
+                PendingWork::Transcription(k, _) => (0, Some(k.record_id.as_str())),
+                PendingWork::Summary(k, _) => (1, Some(k.record_id.as_str())),
+                PendingWork::LiveSummary { key, .. } => (2, Some(key.record_id.as_str())),
+                PendingWork::Ask(_) => (3, None),
+                PendingWork::DailyRollup { date, .. } => (4, Some(date.as_str())),
+            };
+            kind.hash(h);
+            match id {
+                Some(s) => {
+                    1u8.hash(h);
+                    s.len().hash(h);
+                    h.write(s.as_bytes());
+                }
+                None => 0u8.hash(h),
+            }
+        }
+        self.completed.len().hash(h);
+        for ev in &self.completed {
+            ev.operation_id.hash(h);
+            ev.record_id.len().hash(h);
+            h.write(ev.record_id.as_bytes());
+        }
+        self.auto_transcribe.len().hash(h);
+        for id in &self.auto_transcribe {
+            id.len().hash(h);
+            h.write(id.as_bytes());
+        }
+        self.local_opus_windows.len().hash(h);
+        for id in self.local_opus_windows.keys() {
+            id.len().hash(h);
+            h.write(id.as_bytes());
+        }
+        self.daily_rollups.revision()
     }
 
     pub(crate) fn has_pending_or_completed_work_for(&self, id: &str, store: &ProductStore) -> bool {
@@ -696,20 +723,6 @@ impl ProcessingHub {
         Ok(())
     }
 
-    fn minutes_system_prompt(store: &ProductStore, mode: RecordMode) -> String {
-        build_meeting_minutes_system_prompt(
-            "zh",
-            &[],
-            Some(MINUTES_INSTRUCTIONS),
-            &store.state().provider.minutes_vocabulary,
-            match mode {
-                RecordMode::QuickNote => MinutesStyle::ReadingNote,
-                RecordMode::Meeting => MinutesStyle::Meeting,
-                RecordMode::AllDay => MinutesStyle::AllDayOutline,
-            },
-        )
-    }
-
     fn batch_asr_config(&self, store: &ProductStore) -> ProviderConfig {
         let cfg = store.state().provider;
         let route = resolve_batch_asr_route(cfg);
@@ -863,7 +876,7 @@ impl ProcessingHub {
             }
             return self.start_voice_note(store, job_seq, id, explicit);
         }
-        let system = Self::minutes_system_prompt(store, record.mode);
+        let system = minutes_system_prompt(store, record.mode);
         let sources = record
             .aggregate
             .spine
@@ -919,7 +932,7 @@ impl ProcessingHub {
         let sources = record.aggregate.spine.clone();
         let source_text =
             sources.format_numbered_transcript_with_marks(&record.aggregate.bookmarks);
-        let system = Self::minutes_system_prompt(store, record.mode);
+        let system = minutes_system_prompt(store, record.mode);
         let key = self.commit_provider_record(store, id, |w| w.begin_live_summary(id))?;
         on_dispatched(&key);
         let pending = PendingWork::LiveSummary { key, sources };
@@ -1527,6 +1540,15 @@ impl ProcessingHub {
     pub(crate) fn test_auto_summarize_snapshot(&self) -> BTreeSet<String> {
         self.auto_summarize.clone()
     }
+
+    pub(crate) fn voice_note_members_ready(
+        &self,
+        store: &ProductStore,
+        device: &DeviceHub,
+        id: &str,
+    ) -> bool {
+        self.voice_note_members_ready_inner(store, device, id)
+    }
 }
 
 fn accept_transcript_segment(
@@ -1746,19 +1768,8 @@ impl KoeRuntime {
     }
 
     pub(crate) fn voice_note_members_ready(&self, id: &str) -> bool {
-        self.store.voice_note_for_record(id).is_none_or(|note| {
-            note.gaps().next().is_none()
-                && note.members.iter().all(|member| {
-                    let part = &member.record_id;
-                    self.store.record_header(part).is_some_and(|header| {
-                        !header.is_trashed()
-                            && header.segment_count() > 0
-                            && !header.is_analysis_pending()
-                    }) && !self.processing.is_transcription_pending(part)
-                        && !self.processing.local_opus_windows.contains_key(part)
-                        && !self.device.awaiting_bean_original(&self.store, part)
-                })
-        })
+        self.processing
+            .voice_note_members_ready(&self.store, &self.device, id)
     }
 
     pub(crate) fn start_summary(&mut self, id: &str) -> Result<(), String> {

@@ -282,6 +282,13 @@ impl DjiCase {
             ..Self::default()
         })
     }
+
+    pub(super) fn open_readonly(wakeup: WakeupSignal) -> Self {
+        Self {
+            wakeup,
+            ..Self::default()
+        }
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_import_all_day_threshold_ms(&mut self, ms: u64) {
         self.import_all_day_threshold_ms_override = Some(ms);

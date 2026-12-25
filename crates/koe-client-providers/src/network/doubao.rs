@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::{
     client::IntoClientRequest, protocol::WebSocketConfig, Message,
 };
 
-use super::{http_asr, ProviderConfig, ProviderOutput, MAX_RESPONSE_BYTES};
+use super::{ProviderConfig, ProviderOutput, TranscriptSegment, MAX_RESPONSE_BYTES};
 
 const BAD_FRAME: &str = "豆包语音响应格式无效";
 const PACKET_MS: u64 = 200;
@@ -116,6 +116,55 @@ fn response(frame: &[u8]) -> Result<(bool, Value), String> {
     Ok((negative || frame[1] & 2 != 0, value))
 }
 
+pub(super) fn doubao_body(vocabulary: &[String]) -> Value {
+    let mut body = json!({"user":{"uid":"koe"},"audio":{"data":""},"request":{
+        "model_name":"bigmodel","enable_itn":true,"enable_punc":true,"enable_ddc":true,
+        "enable_speaker_info":true,"show_utterances":true
+    }});
+    if !vocabulary.is_empty() {
+        let words: Vec<_> = vocabulary.iter().map(|word| json!({"word":word})).collect();
+        body["request"]["corpus"] = json!({"context":json!({"hotwords":words}).to_string()});
+    }
+    body
+}
+
+pub(super) fn doubao_segments(
+    value: &Value,
+    offset: u64,
+    keep_speakers: bool,
+) -> Result<Vec<TranscriptSegment>, String> {
+    let items = value["result"]["utterances"]
+        .as_array()
+        .ok_or("豆包响应缺少分句")?;
+    let mut segments = Vec::new();
+    for item in items {
+        let text = item["text"].as_str().ok_or("豆包分句缺少文本")?.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let start = item["start_time"].as_u64().ok_or("豆包分句缺少开始时间")?;
+        let end = item["end_time"].as_u64().ok_or("豆包分句缺少结束时间")?;
+        let speaker_id = &item["additions"];
+        let speaker = match speaker_id
+            .get("speaker_id")
+            .unwrap_or(&speaker_id["speaker"])
+        {
+            Value::String(id) if keep_speakers && !id.trim().is_empty() => {
+                Some(format!("说话人 {id}"))
+            }
+            Value::Number(id) if keep_speakers => Some(format!("说话人 {id}")),
+            _ => None,
+        };
+        segments.push(TranscriptSegment {
+            start_ms: offset.saturating_add(start),
+            end_ms: offset.saturating_add(end.max(start)),
+            text: text.into(),
+            speaker,
+        });
+    }
+    Ok(segments)
+}
+
 pub(super) async fn transcribe(
     config: &ProviderConfig,
     pcm: &[u8],
@@ -132,7 +181,7 @@ pub(super) async fn transcribe(
     let (mut ws, _) = tokio_tungstenite::connect_async_with_config(req, Some(limits), false)
         .await
         .map_err(|_| "豆包连接失败，请检查网络和 Seed-ASR 2.0 资源权限")?;
-    let mut init = http_asr::doubao_body(&config.vocabulary);
+    let mut init = doubao_body(&config.vocabulary);
     init["audio"] = json!({"format":"pcm","codec":"raw","rate":16000,"bits":16,"channel":1});
     // Each response replaces earlier hypotheses. Only the final package is durable.
     init["request"]["result_type"] = json!("full");
@@ -161,7 +210,7 @@ pub(super) async fn transcribe(
                     if cursor != pcm.len() {
                         return Err("豆包在音频发送完成前结束任务".into());
                     }
-                    let segments = http_asr::doubao_segments(&body, 0, true)?;
+                    let segments = doubao_segments(&body, 0, true)?;
                     let _ = ws.close(None).now_or_never();
                     return Ok(ProviderOutput::Transcript { segments });
                 }

@@ -285,7 +285,7 @@ struct AllDayReviewColumn: View {
                         }
                     } else if allDay.canGenerateDailyRollup {
                         Text(
-                            store.snapshot.provider.configured
+                            store.settings.provider.configured
                                 ? "当日已有已完成转写的切片，可点击「生成 AI 回顾」汇总跨切片脉络并附精确原话引用。"
                                 : "当前未配置云端模型，不会伪造 AI 回顾；配置模型后可跨切片归纳当日脉络并校验原话引用。"
                         )

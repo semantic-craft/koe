@@ -14,17 +14,17 @@ struct SpeechSettingsCard: View {
                     Label("语音识别（ASR）", systemImage: "waveform")
                         .font(.system(size: AppFontSizes.md, weight: .medium))
                     Spacer()
-                    Picker("识别引擎", selection: Binding(
-                        get: { speech.engine },
-                        set: { store.send(.configureSpeech(engine: $0)) }
-                    )) {
-                        Text("云端识别").tag("cloud")
-                        Text("Apple 本机").tag("apple_speech")
-                        Text("本机离线模型").tag("downloaded")
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 300)
+                    KoeSegmentedControl(
+                        selection: Binding(
+                            get: { speech.engine },
+                            set: { store.send(.configureSpeech(engine: $0)) }
+                        ),
+                        options: [
+                            KoeSegmentedOption(value: "cloud", title: "云端识别"),
+                            KoeSegmentedOption(value: "apple_speech", title: "Apple 本机"),
+                            KoeSegmentedOption(value: "downloaded", title: "本机离线模型"),
+                        ]
+                    )
                     .accessibilityIdentifier(KoeAccessibilityID.Settings.speechEnginePicker)
                     .accessibilityValue(speech.engine)
                 }
@@ -55,7 +55,7 @@ struct SpeechSettingsCard: View {
                     }
                 }
 
-                Divider().overlay(AppColors.border)
+                KoeHairlineDivider()
 
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {

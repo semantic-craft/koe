@@ -10,18 +10,18 @@ struct TasksView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Picker("行动与记忆", selection: Binding(
-                get: { initialTab },
-                set: { store.send(.navigate(section: $0 == .memory ? "memory" : "tasks")) }
-            )) {
-                Text("行动").tag(ReviewTab.actions)
-                Text("记忆").tag(ReviewTab.memory)
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .fixedSize()
+            KoeSegmentedControl(
+                selection: Binding(
+                    get: { initialTab },
+                    set: { store.send(.navigate(section: $0 == .memory ? "memory" : "tasks")) }
+                ),
+                options: [
+                    KoeSegmentedOption(value: ReviewTab.actions, title: "行动"),
+                    KoeSegmentedOption(value: ReviewTab.memory, title: "记忆"),
+                ]
+            )
             .padding(.horizontal, AppSpacing.page)
-            .padding(.top, AppSpacing.xl)
+            .padding(.top, AppSpacing.lg)
             .accessibilityIdentifier(KoeAccessibilityID.Review.tabPicker)
             .accessibilityValue(initialTab == .memory ? "memory" : "actions")
 
@@ -50,27 +50,35 @@ private struct ActionsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: AppSpacing.xl) {
-                PageHeading(title: "行动", subtitle: "从讨论中找到行动，由你决定是否开始。")
-                Picker("显示待办", selection: $filter) {
-                    Text("待处理").tag("active")
-                    Text("已完成").tag("completed")
-                    Text("已忽略").tag("dismissed")
+            VStack(alignment: .leading, spacing: AppSpacing.lg) {
+                HStack(alignment: .center, spacing: AppSpacing.md) {
+                    PageHeading(title: "行动")
+                    Spacer()
+                    KoeSegmentedControl(
+                        selection: $filter,
+                        options: [
+                            KoeSegmentedOption(value: "active", title: "待处理"),
+                            KoeSegmentedOption(value: "completed", title: "已完成"),
+                            KoeSegmentedOption(value: "dismissed", title: "已忽略"),
+                        ]
+                    )
+                    .accessibilityIdentifier(KoeAccessibilityID.Review.taskFilterPicker)
+                    .accessibilityValue(filter)
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .fixedSize()
-                .accessibilityIdentifier(KoeAccessibilityID.Review.taskFilterPicker)
-                .accessibilityValue(filter)
 
                 if items.isEmpty {
                     EmptyState(icon: "checkmark.circle", title: "这里暂时没有待办", detail: "在记录原文中选择“设为待办”，或整理纪要后确认提取的行动。")
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            TaskRow(item: item, store: store, showBottomDivider: index < items.count - 1)
+                        }
+                    }
+                    .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier(KoeAccessibilityID.Review.taskList)
                 }
-                LazyVStack(spacing: AppSpacing.md) {
-                    ForEach(items) { item in TaskRow(item: item, store: store) }
-                }
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier(KoeAccessibilityID.Review.taskList)
             }
             .padding(AppSpacing.page)
             .frame(maxWidth: 960, alignment: .leading)
@@ -82,7 +90,9 @@ private struct ActionsView: View {
 struct TaskRow: View {
     let item: TaskSnapshot
     let store: HostSessionStore
+    var showBottomDivider: Bool = false
     @State private var editing = false
+    @State private var isHovered = false
 
     var body: some View {
         HStack(alignment: .top, spacing: AppSpacing.md) {
@@ -91,10 +101,11 @@ struct TaskRow: View {
                     Image(systemName: item.completed ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: AppFontSizes.md))
                         .foregroundStyle(item.completed ? AppColors.success : AppColors.textMuted)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .help(item.completed ? "恢复待办" : "完成待办")
                 .accessibilityLabel(item.completed ? "恢复待办" : "完成待办")
                 .accessibilityIdentifier(KoeAccessibilityID.Review.taskCompleteButton(item.id))
@@ -103,21 +114,23 @@ struct TaskRow: View {
                 Image(systemName: "checklist")
                     .font(.system(size: AppFontSizes.sm))
                     .foregroundStyle(AppColors.textSecondary)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 24, height: 24)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(item.text)
                     .font(.system(size: AppFontSizes.sm))
                     .strikethrough(item.completed)
                     .foregroundStyle(item.completed ? AppColors.textMuted : AppColors.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
-                if let due = item.due {
-                    Text(due)
-                        .font(.system(size: AppFontSizes.xs))
-                        .foregroundStyle(AppColors.textMuted)
+                HStack(spacing: AppSpacing.sm) {
+                    if let due = item.due {
+                        Text(due)
+                            .font(.system(size: AppFontSizes.xs))
+                            .foregroundStyle(AppColors.textMuted)
+                    }
+                    if let source = item.sources.first { SourceLink(source: source, store: store) }
                 }
-                if let source = item.sources.first { SourceLink(source: source, store: store) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -133,12 +146,20 @@ struct TaskRow: View {
                     .accessibilityIdentifier(KoeAccessibilityID.Review.taskRestoreButton(item.id))
             } else {
                 KoeInlineActionButton(title: "编辑", icon: "pencil") { editing = true }
+                    .opacity(isHovered ? 1 : 0.001)
                     .accessibilityIdentifier(KoeAccessibilityID.Review.taskEditButton(item.id))
             }
         }
-        .padding(AppSpacing.lg)
-        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
+        .padding(.horizontal, AppSpacing.lg)
+        .padding(.vertical, 11)
+        .background(isHovered ? AppColors.hoverFill.opacity(0.45) : Color.clear)
+        .overlay(alignment: .bottom) {
+            if showBottomDivider {
+                KoeHairlineDivider(leadingInset: 48)
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering in isHovered = hovering }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Review.taskRow(item.id))
         .sheet(isPresented: $editing) {
@@ -158,9 +179,9 @@ struct MemoryView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: AppSpacing.xl) {
-                HStack(alignment: .top) {
-                    PageHeading(title: "记忆", subtitle: "留下有用的决定、偏好与事实，每一条都有来处。")
+            VStack(alignment: .leading, spacing: AppSpacing.lg) {
+                HStack(alignment: .center) {
+                    PageHeading(title: "记忆")
                     Spacer()
                     Toggle("显示已忽略", isOn: $showDismissed)
                         .toggleStyle(.checkbox)
@@ -169,12 +190,17 @@ struct MemoryView: View {
                 }
                 if items.isEmpty {
                     EmptyState(icon: "square.stack.3d.up", title: "让值得记住的内容留在这里", detail: "在记录中点击“记住”，或确认整理出的记忆。随时可以修改或移除。")
+                } else {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            MemoryRow(item: item, store: store, showBottomDivider: index < items.count - 1)
+                        }
+                    }
+                    .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier(KoeAccessibilityID.Review.memoryList)
                 }
-                LazyVStack(spacing: AppSpacing.md) {
-                    ForEach(items) { item in MemoryRow(item: item, store: store) }
-                }
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier(KoeAccessibilityID.Review.memoryList)
             }
             .padding(AppSpacing.page)
             .frame(maxWidth: 960, alignment: .leading)
@@ -186,19 +212,21 @@ struct MemoryView: View {
 struct MemoryRow: View {
     let item: MemorySnapshot
     let store: HostSessionStore
+    var showBottomDivider: Bool = false
     @State private var editing = false
+    @State private var isHovered = false
 
     var body: some View {
         HStack(alignment: .top, spacing: AppSpacing.md) {
-            Image(systemName: "bookmark.circle")
-                .font(.system(size: AppFontSizes.md))
+            Image(systemName: "bookmark")
+                .font(.system(size: AppFontSizes.sm))
                 .foregroundStyle(AppColors.textSecondary)
-                .frame(width: 26, height: 26)
-            VStack(alignment: .leading, spacing: AppSpacing.sm) {
+                .frame(width: 24, height: 24)
+            VStack(alignment: .leading, spacing: 4) {
                 Text(item.text)
                     .font(.system(size: AppFontSizes.sm))
                     .foregroundStyle(AppColors.textPrimary)
-                    .lineSpacing(5)
+                    .lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
                 if let source = item.sources.first { SourceLink(source: source, store: store) }
             }
@@ -227,13 +255,21 @@ struct MemoryRow: View {
                 .menuIndicator(.hidden)
                 .tint(AppColors.textSecondary)
                 .frame(width: 30)
+                .opacity(isHovered ? 1 : 0.35)
                 .accessibilityLabel("更多记忆操作")
                 .accessibilityIdentifier(KoeAccessibilityID.Review.memoryMenu(item.id))
             }
         }
-        .padding(AppSpacing.lg)
-        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
+        .padding(.horizontal, AppSpacing.lg)
+        .padding(.vertical, 11)
+        .background(isHovered ? AppColors.hoverFill.opacity(0.45) : Color.clear)
+        .overlay(alignment: .bottom) {
+            if showBottomDivider {
+                KoeHairlineDivider(leadingInset: 48)
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering in isHovered = hovering }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Review.memoryRow(item.id))
         .sheet(isPresented: $editing) {

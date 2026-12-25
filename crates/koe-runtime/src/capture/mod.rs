@@ -344,11 +344,25 @@ pub(crate) struct CaptureView<'a> {
     pub first_active_bean_record_id: Option<&'a str>,
 }
 
-pub(crate) struct ProjectionCaptureKey<'a> {
-    pub active_mic: Option<(&'a str, bool, &'a str, u64, &'a str)>,
-    pub mic_asset_ids: Vec<&'a str>,
-    pub active_captures: Vec<(&'a u32, &'a String)>,
-    pub active_targets: Vec<(u32, &'a str)>,
+impl crate::KoeRuntime {
+    pub(crate) fn live_bean_capture_progress(&self) -> (Option<&str>, u64) {
+        let dev = self.device.view();
+        let (live_record_id, pcm_ms) = self.capture.live_bean_progress(&self.device, &self.speech);
+        let live_duration_ms = if dev.ble_recording_active
+            || matches!(
+                dev.ble_transfer_phase,
+                koe_engine::session::TransferPhaseTag::StreamingRealtime
+            ) {
+            let opus_ms = u64::from(dev.ble_received_slices) * 20;
+            let record_ms = live_record_id
+                .and_then(|id| self.store.record_header(id))
+                .map_or(0, koe_client_services::product_store::RecordHeader::duration_ms);
+            opus_ms.max(pcm_ms).max(record_ms)
+        } else {
+            0
+        };
+        (live_record_id, live_duration_ms)
+    }
 }
 
 #[derive(Default)]
@@ -501,36 +515,58 @@ impl CaptureHub {
         capture_busy.then_some("这条录音正在同步或保存中，请等待完成后再")
     }
 
-    pub(crate) fn projection_key_fragments<'a>(
-        &'a self,
-        mic: Option<&'a MicrophoneStatus<'a>>,
-    ) -> ProjectionCaptureKey<'a> {
-        let active_mic = self.active.microphone().zip(mic).map(|(m, status)| {
-            (
-                m.current_record_id(),
-                m.can_pause(),
-                status.phase,
-                status.duration_ms,
-                status.input_label.as_str(),
-            )
-        });
-        let mic_asset_ids = self
-            .active
-            .microphone()
-            .map(|m| m.lane_asset_ids())
-            .unwrap_or_default();
-        let active_captures = self.captures.active.iter().collect();
-        let active_targets = self
-            .captures
-            .targets
-            .iter()
-            .map(|(fid, id)| (*fid, id.as_str()))
-            .collect();
-        ProjectionCaptureKey {
-            active_mic,
-            mic_asset_ids,
-            active_captures,
-            active_targets,
+    pub(crate) fn active_capture_record_ids(&self) -> impl Iterator<Item = &str> {
+        self.captures.active.values().map(String::as_str)
+    }
+
+    pub(crate) fn hash_active_capture_ids(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        self.captures.active.len().hash(h);
+        for id in self.captures.active.values() {
+            id.len().hash(h);
+            h.write(id.as_bytes());
+        }
+    }
+
+    pub(crate) fn hash_projection_key(
+        &self,
+        mic: Option<&MicrophoneStatus<'_>>,
+        h: &mut impl std::hash::Hasher,
+    ) {
+        use std::hash::Hash;
+        match self.active.microphone().zip(mic) {
+            Some((m, status)) => {
+                1u8.hash(h);
+                let id = m.current_record_id();
+                id.len().hash(h);
+                h.write(id.as_bytes());
+                m.can_pause().hash(h);
+                status.phase.len().hash(h);
+                h.write(status.phase.as_bytes());
+                status.duration_ms.hash(h);
+                status.input_label.len().hash(h);
+                h.write(status.input_label.as_bytes());
+            }
+            None => 0u8.hash(h),
+        }
+        match self.active.microphone() {
+            Some(m) => {
+                1u8.hash(h);
+                m.hash_lane_asset_ids(h);
+            }
+            None => 0u8.hash(h),
+        }
+        self.captures.active.len().hash(h);
+        for (&fid, id) in &self.captures.active {
+            fid.hash(h);
+            id.len().hash(h);
+            h.write(id.as_bytes());
+        }
+        self.captures.targets.len().hash(h);
+        for (fid, id) in &self.captures.targets {
+            fid.hash(h);
+            id.len().hash(h);
+            h.write(id.as_bytes());
         }
     }
 
