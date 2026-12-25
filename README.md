@@ -158,4 +158,4 @@ Koe 在独立实现的 Rust 与原生宿主 代码底座上吸收了多个开源
 
 D3200 协议逆向文档与 Rust 移植实现源自 [tacshi/Soundcore](https://github.com/tacshi/Soundcore)（MIT License，Copyright (c) 2026 Rocky Shi），完整许可正文见 [soundcore.txt](assets/licenses/soundcore.txt)；其余参考项目、模型与依赖许可说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-Cargo 元数据中的 MIT 字段不替代第三方组件的独立许可证；签名版安装包会在 `Koe.app/Contents/Resources/Licenses/` 目录随包附带完整署名与许可正文。
+仓库根许可证（[Semantic Craft No-Claude License 1.0（禁止 Claude / Anthropic）](LICENSE)）不替代第三方组件的独立许可证；签名版安装包会在 `Koe.app/Contents/Resources/Licenses/` 目录随包附带完整署名与许可正文。
