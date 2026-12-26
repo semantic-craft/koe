@@ -82,7 +82,6 @@ if [[ "$mode" == "macos-only" ]]; then
     exit 1
   fi
   note "test: Apple-only Rust tests (macOS/Apple cfg parity)"
-  python3 scripts/test_mac_ax_permissions.py
   run_exact_rust_test koe-client-providers --lib "" "offline_speech::worker::tests::macos_prefers_metal_then_cpu_and_registers_static_backends"
   run_exact_rust_test koe-runtime --lib "" "device::custody::tests::d3200_stop_reports_pause_and_zero_end_but_short_preview_needs_original"
   run_exact_rust_test koe-runtime --lib "" "tests::lifecycle_tests::offline_busy_requests_one_link_reset_then_waits_for_reconnect"
@@ -96,9 +95,6 @@ fi
 
 note "architecture contracts"
 python3 scripts/test_architecture_contracts.py
-if [[ "$(uname -s)" == "Darwin" ]]; then
-  python3 scripts/test_mac_ax_permissions.py
-fi
 
 note "compile & clippy: rust workspace"
 if [[ "${KOE_RUN_DESLOP:-0}" == "1" || "${GITHUB_ACTIONS:-}" == "true" ]]; then

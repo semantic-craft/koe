@@ -121,13 +121,9 @@ koe dji import-volume <volume_id> --bridge-only
 
 原生 `KoeMacUI` 控件在 `platforms/apple-shared/Sources/KoeMacUI/AccessibilityIDs.swift` 中集中登记稳定标识符（前缀 `koe.*`，例如 `koe.sidebar.nav.records`、`koe.today.start-meeting`、`koe.workspace.section-title`），带状态控件同步暴露语义 `accessibilityValue`。
 
-`scripts/mac-ax` 默认按 Bundle ID `com.anker.ankerRecorder` 定位运行中的 `Koe.app`（macOS 27.3+ 需在 `System Settings -> Privacy & Security -> System & App Protection Override (系统与App保护覆盖)` 中点击 `+ -> Recently Requested (最近请求) -> Override System Protections (覆盖系统保护)`，或执行 `macos-perm ensure` 为终端/宿主应用授权；macOS 27.0–27.2 为 `Device Control and Data Access`，macOS 26 及更早为 `Accessibility`）：
+`scripts/mac-ax` 默认按 Bundle ID `com.anker.ankerRecorder` 定位运行中的 `Koe.app`（需要为终端或宿主授予 macOS 辅助功能权限）：
 
 ```bash
-# 检查当前宿主进程的 4 态权限状态（granted / needs_restart / limited / denied）或执行非抢焦探针
-scripts/mac-ax permissions --json
-scripts/mac-ax --macos-perm-probe /tmp/koe-mac-ax-perm.json
-
 # 以 JSON 导出当前窗口的语义控件树
 scripts/mac-ax dump --json --scope window
 
