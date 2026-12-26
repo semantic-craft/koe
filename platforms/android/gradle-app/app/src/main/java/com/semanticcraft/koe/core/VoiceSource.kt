@@ -35,7 +35,9 @@ private fun List<SegmentSnapshot>.resolveSource(
     globalSegmentId: String? = null,
     source: SourceSnapshot? = null,
 ): VoiceSource? {
-    val grouped = any { it.recordId != null || it.segmentId != null || it.contentRevision != null || it.revision != null }
+    // Revisions are also present on single recordings. Only physical aliases
+    // indicate a joined transcript, including partial mappings we must reject.
+    val grouped = any { it.recordId != null || it.segmentId != null }
     // A missing mapping in a grouped transcript must never redirect an action to the first recording.
     val version = if (grouped) inputVersion ?: return null else inputVersion ?: contentRevision
     val line = when {

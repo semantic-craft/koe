@@ -282,6 +282,7 @@ data class StructuredMinutesSnapshot(
     val decisions: List<StructuredPointSnapshot>,
     val actions: List<StructuredPointSnapshot>,
     val questions: List<StructuredPointSnapshot>,
+    val overviewPoints: List<StructuredPointSnapshot> = emptyList(),
 )
 
 @Serializable

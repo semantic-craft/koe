@@ -135,7 +135,7 @@ fun RecordDetailScreen(
         DetailTab.HIGHLIGHTS -> highlightsState
     }
     val minutes = detail?.structuredMinutes?.takeUnless { detail.minutesStale }?.takeIf {
-        it.overview.isNotBlank() || it.topics.any { topic ->
+        it.overviewPoints.isNotEmpty() || it.overview.isNotBlank() || it.topics.any { topic ->
             topic.title.isNotBlank() || topic.summary.isNotBlank() || topic.citations.isNotEmpty() || topic.points.isNotEmpty()
         } || it.decisions.isNotEmpty() || it.actions.isNotEmpty() || it.questions.isNotEmpty()
     }
