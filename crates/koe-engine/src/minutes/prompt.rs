@@ -160,7 +160,7 @@ pub fn build_meeting_minutes_system_prompt(
         ("en", MinutesStyle::AllDayOutline) => "\n- Organize the day by chronological activity, keeping unrelated contexts separate.",
         ("ja", MinutesStyle::AllDayOutline) => "\n- 一日の活動を時系列で整理し、別の話題を混ぜないでください。",
         ("en" | "ja", MinutesStyle::Meeting) => "",
-        (_, MinutesStyle::Meeting) => "\n- 按会议议题梳理讨论、决定、分工与未决问题。",
+        (_, MinutesStyle::Meeting) => "\n- 按会议议题梳理讨论、决定、分工与未决问题。概览每句沿用对应原句，细节放在带出处的正文。actions 的 text 沿用承诺中的动作和对象，期限原样单列 due，owner 只填本人明确接受时的发言标签。跨句答应须同时引用请求和答复。改期、撤回、转派或反对须同时引用前后原句，未重新确认的列入 questions。词表不能用来认定人名。",
         (_, MinutesStyle::ReadingNote) => "\n- 写成读书或个人思考笔记。写清真正关注的对象、具体术语和卡在哪里。分清作者的方法、说话人的理解和打算怎样用，顺带提及的对象不派任务。",
         (_, MinutesStyle::AllDayOutline) => "\n- 按发生顺序将全天活动分为独立主题，概括各时段进展与待办，不跨场景拼接结论。",
     });

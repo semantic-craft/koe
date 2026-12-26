@@ -1,17 +1,20 @@
+mod overview;
 use crate::{
     command::CaptureMode,
     projection::{MinutesSections, Shared, WorkspaceItemDto, WorkspaceProjection},
     KoeRuntime,
 };
 use koe_client_services::product_store::RecordHeader;
+use koe_client_services::product_store::VoiceNoteRead;
 use koe_engine::domain::{
     MeetingMinutes, MinutePoint, MinuteTopic, SegmentId, SummaryChapter, UtteranceSegment,
     UtteranceSpine,
 };
 use koe_engine::product::{
-    compute_meeting_coverage, ConsolidationStage, ProductRecord, RecordMode, RecordOrigin, SourceRef,
+    compute_meeting_coverage, ConsolidationStage, ProductRecord, RecordMode, RecordOrigin,
+    SourceRef,
 };
-use koe_client_services::product_store::VoiceNoteRead;
+use overview::overview_points;
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -46,11 +49,20 @@ struct StructuredTopicDto {
 pub(super) struct StructuredMinutesDto {
     title: String,
     overview: String,
+    overview_points: Vec<StructuredPointDto>,
     chapters: Vec<SummaryChapterDto>,
     topics: Vec<StructuredTopicDto>,
     decisions: Vec<StructuredPointDto>,
     actions: Vec<StructuredPointDto>,
     questions: Vec<StructuredPointDto>,
+}
+
+fn overview_label(sentence: &str, pending: bool) -> String {
+    if pending {
+        format!("待核 · {sentence}")
+    } else {
+        sentence.to_owned()
+    }
 }
 
 fn citation_ids(ids: &[SegmentId]) -> Vec<String> {
@@ -103,6 +115,15 @@ impl StructuredMinutesDto {
         Self {
             title: minutes.title.clone(),
             overview: minutes.overview.clone(),
+            overview_points: overview_points(minutes, spine)
+                .into_iter()
+                .map(|(sentence, ids)| StructuredPointDto {
+                    text: overview_label(sentence, ids.is_empty()),
+                    owner: None,
+                    due: None,
+                    citations: citation_ids(&ids),
+                })
+                .collect(),
             chapters: chapters.into_iter().map(Into::into).collect(),
             topics: minutes.topics.iter().map(Into::into).collect(),
             decisions: structured_points(&minutes.decisions),
@@ -153,21 +174,41 @@ pub(crate) struct TranscriptLine {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SentenceOrigin {
-    record_id: String,
-    segment_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    segment_id: Option<String>,
     content_revision: u64,
     revision: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_start_ms: Option<u64>,
 }
 
 impl TranscriptLine {
-    pub(super) fn from_reading(line: &UtteranceSegment, read: Option<&VoiceNoteRead>) -> Self {
+    pub(super) fn from_reading(
+        line: &UtteranceSegment,
+        read: Option<&VoiceNoteRead>,
+        record: &ProductRecord,
+    ) -> Self {
         let mut result = Self::from(line);
         if let Some(source) = read.and_then(|r| r.source(line.id)) {
             result.origin = Some(SentenceOrigin {
-                record_id: source.source.record_id.clone(),
-                segment_id: source.source.segment_id.to_string(),
+                record_id: Some(source.source.record_id.clone()),
+                segment_id: Some(source.source.segment_id.to_string()),
                 content_revision: source.content_revision,
                 revision: source.revision,
+                file_start_ms: read
+                    .and_then(|r| r.file_position(line.start_ms))
+                    .filter(|(id, _)| *id == source.source.record_id && line.duration_ms() > 0)
+                    .map(|(_, ms)| ms),
+            });
+        } else if read.is_none() {
+            result.origin = Some(SentenceOrigin {
+                record_id: None,
+                segment_id: None,
+                content_revision: record.content_revision,
+                revision: line.revision,
+                file_start_ms: None,
             });
         }
         result
@@ -200,7 +241,20 @@ pub(crate) struct SourceView {
     segment_id: String,
     title: String,
     quote: String,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    provenance: Option<SourceProvenance>,
     start_ms: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceProvenance {
+    speaker: Option<String>,
+    original_text: Option<String>,
+    revision: u32,
+    content_revision: u64,
+    recording_start_ms: u64,
+    recording_end_ms: u64,
 }
 
 #[derive(Serialize)]
@@ -276,10 +330,9 @@ impl KoeRuntime {
             capture_selection,
         } = *context;
         let cap = self.capture.view();
-        let meeting_mic_id =
-            (cap.single_shot_mic_mode == Some(CaptureMode::Meeting))
-                .then_some(cap.active_mic_record_id)
-                .flatten();
+        let meeting_mic_id = (cap.single_shot_mic_mode == Some(CaptureMode::Meeting))
+            .then_some(cap.active_mic_record_id)
+            .flatten();
         let meeting_bean_active = cap.bean_single_shot_mode == Some(CaptureMode::Meeting)
             && self
                 .capture
@@ -439,13 +492,7 @@ impl KoeRuntime {
 
         let segments: Vec<_> = selected_record
             .as_deref()
-            .map(|r| {
-                r.aggregate
-                    .spine
-                    .iter()
-                    .map(TranscriptLine::from)
-                    .collect()
-            })
+            .map(|r| r.aggregate.spine.iter().map(TranscriptLine::from).collect())
             .unwrap_or_default();
         let drafts: Vec<&str> = speech_drafts;
         let live_sections = Shared::new(
@@ -505,6 +552,7 @@ impl KoeRuntime {
             })
             .ok()?;
         Some(SourceView {
+            provenance: None,
             marks_ms: Vec::new(),
             record_id: record_id.to_owned(),
             segment_id: segment_id.to_string(),
@@ -544,18 +592,46 @@ impl KoeRuntime {
         let Some(minutes) = &aggregate.minutes else {
             return Vec::new();
         };
-        let sources = |ids: &[SegmentId]| {
+        let sources = |ids: &[SegmentId]| -> Vec<SourceView> {
             ids.iter()
-                .filter_map(|id| self.reading_source(&aggregate.recording_id, *id, read))
+                .filter_map(|id| {
+                    // The reading already owns the transcript. Generic task and
+                    // search links must not hydrate a full record per citation.
+                    let line = aggregate.spine.get(*id)?;
+                    let origin = read.and_then(|r| r.source(*id));
+                    let mut link = match origin {
+                        Some(s) => self.source_view(&s.source.record_id, s.source.segment_id)?,
+                        None if read.is_none() => self.source_view(&aggregate.recording_id, *id)?,
+                        None => return None,
+                    };
+                    let start = link.start_ms;
+                    link.start_ms = line.start_ms;
+                    link.provenance = Some(SourceProvenance {
+                        speaker: line.speaker.clone(),
+                        original_text: line.original_text.clone(),
+                        revision: origin.map_or(line.revision, |s| s.revision),
+                        content_revision: origin
+                            .map_or(record.content_revision, |s| s.content_revision),
+                        recording_start_ms: start,
+                        recording_end_ms: start.saturating_add(line.duration_ms()),
+                    });
+                    Some(link)
+                })
                 .collect()
         };
         let mut sections = Vec::new();
-        if !minutes.overview.is_empty() {
+        for (sentence, ids) in overview_points(minutes, &aggregate.spine) {
+            let mut links = sources(&ids);
+            // A live prefix can lag new appends. Only show evidence matched
+            // again on the current transcript, never a cached prefix link.
+            if links.len() != ids.len() {
+                links.clear();
+            }
             sections.push(SummarySection {
                 imported: false,
                 title: "摘要".to_owned(),
-                text: minutes.overview.clone(),
-                sources: vec![],
+                text: overview_label(sentence, links.is_empty()),
+                sources: links,
             });
         }
         sections.extend(minutes.topics.iter().map(|topic| SummarySection {
@@ -570,6 +646,26 @@ impl KoeRuntime {
             text: decision.claim.clone(),
             sources: sources(&decision.citations),
         }));
+        if record.mode == RecordMode::Meeting && !record.is_minutes_stale() {
+            for (title, points) in [("行动", &minutes.actions), ("问题", &minutes.questions)] {
+                sections.extend(points.iter().map(|point| {
+                    SummarySection {
+                        imported: false,
+                        title: title.into(),
+                        text: [
+                            Some(point.claim.as_str()),
+                            point.owner.as_deref(),
+                            point.due.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                        sources: sources(&point.citations),
+                    }
+                }));
+            }
+        }
         sections
     }
 }

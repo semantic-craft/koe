@@ -1130,7 +1130,7 @@ impl KoeRuntime {
             return self.store.voice_note_input_version(id).ok().flatten();
         }
         record
-            .filter(|record| !record.aggregate.bookmarks.is_empty())
+            .filter(|record| record.mode == koe_engine::product::RecordMode::Meeting || !record.aggregate.bookmarks.is_empty())
             .map(|record| record.content_revision)
     }
 
@@ -1173,7 +1173,7 @@ impl KoeRuntime {
         let mut lines: Vec<_> = aggregate
             .spine
             .iter()
-            .map(|line| TranscriptLine::from_reading(line, read))
+            .map(|line| TranscriptLine::from_reading(line, read, record))
             .collect();
         // The note ledger preserves repeated taps. Aggregate bookmarks can be deduplicated.
         let marks = self

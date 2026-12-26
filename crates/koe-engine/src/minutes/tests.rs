@@ -661,3 +661,30 @@ fn acceptance_must_cite_the_immediately_preceding_proposal_and_survive_correctio
         .iter()
         .any(|s| s.contains("我不同意定期复盘")));
 }
+
+#[test]
+fn short_retractions_and_date_changes_keep_both_turns() {
+    let raw = r#"{"title":"分工","overview":"核对","topics":[],"actions":[
+        {"text":"整理卷宗","owner":"甲","due":"周五","sources":["S1"]}]}"#;
+    let mut mistakes = Vec::new();
+    for (reply, withdrawn) in [
+        ("我不做了。", true),
+        ("我不会整理卷宗。", true),
+        ("周五不行，改周一。", true),
+        ("刚才的安排作废。", true),
+        ("取消打印材料。", false),
+    ] {
+        let mut spine = source_spine(&["我周五整理卷宗。", reply]);
+        let ids = [SegmentId::new(1).unwrap(), SegmentId::new(2).unwrap()];
+        for id in ids {
+            spine.set_speaker(id, Some("甲".into()));
+        }
+        let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+        if note.actions.is_empty() != withdrawn {
+            mistakes.push(reply);
+        } else if withdrawn {
+            assert_eq!(note.questions[0].citations, ids);
+        }
+    }
+    assert!(mistakes.is_empty(), "{mistakes:?}");
+}

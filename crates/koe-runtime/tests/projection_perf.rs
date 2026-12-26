@@ -354,8 +354,44 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
 
     let snapshot_with_legacy_fields = |rt: &KoeRuntime| {
         let mut state = snapshot(rt);
+        // Verify additive provenance before comparing the v2 fingerprints.
+        for path in ["/detail/summary", "/workspaces/liveMinutes/liveSections",
+                     "/workspaces/liveMinutes/finalSections"] {
+            let sections = state.pointer_mut(path).unwrap().as_array_mut().unwrap();
+            if sections.is_empty() {
+                continue; // Deleting the selected record clears its summary.
+            }
+            assert_eq!(sections[0]["text"], "待核 · 安排交付");
+            assert_eq!(sections[0]["sources"], json!([]));
+            sections[0]["text"] = json!("安排交付");
+            for section in sections {
+                for link in section["sources"].as_array_mut().unwrap() {
+                    let fields = link.as_object_mut().unwrap();
+                    for (k, value) in [("contentRevision",json!(1)),("revision",json!(1)),
+                        ("recordingStartMs",json!(0)),("recordingEndMs",json!(80_000)),
+                        ("speaker",Value::Null),("originalText",Value::Null)] {
+                        assert_eq!(fields.remove(k), Some(value));
+                    }
+                }
+            }
+        }
+        let verify_revisions = |record: &mut Value| {
+            for line in record["segments"].as_array_mut().unwrap() {
+                let fields = line.as_object_mut().unwrap();
+                assert_eq!(fields.remove("contentRevision"), Some(json!(1)));
+                assert_eq!(fields.remove("revision"), Some(json!(1)));
+            }
+        };
+        for card in state["workspaces"]["quickNote"]["cards"].as_array_mut().unwrap() {
+            verify_revisions(card);
+        }
         let detail = &mut state["detail"];
+        verify_revisions(detail);
         if detail["id"] == "meeting" {
+            let minutes = detail["structuredMinutes"].as_object_mut().unwrap();
+            assert_eq!(minutes.remove("overviewPoints"), Some(json!([
+                {"text":"待核 · 安排交付","citations":[],"owner":null,"due":null}
+            ])));
             // Both views must identify the same source and preserve chronological mark order.
             assert_eq!(detail["inputVersion"], 1);
             let segment = &detail["segments"][0];

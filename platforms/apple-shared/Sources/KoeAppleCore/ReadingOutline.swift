@@ -92,7 +92,9 @@ extension StructuredMinutesSnapshot {
     public func sections(recordTitle: String) -> [Section] {
         let heading = title.isEmpty || title == recordTitle ? "总览" : title
         var result = [Section]()
-        if let text = overview.noteText {
+        if let points = overviewPoints, !points.isEmpty {
+            result.append(Section(id: "overview", heading: heading, body: "", citations: [], points: points))
+        } else if let text = overview.noteText {
             let key = text.sentenceKey
             let repeated = topics.contains { $0.summary.sentenceKey == key || $0.title.sentenceKey == key }
                 || (decisions + actions + questions).contains { $0.text.sentenceKey == key }

@@ -1350,7 +1350,8 @@ fn transact_record_preserves_domain_invariants_summary_items_and_rollbacks() {
     store
         .transact_record("rec-a", |w| {
             w.edit_segment_text(&source("rec-a"), "alpha milestone revised")?;
-            w.append_transcript("rec-a", "gamma follow-up action", 1_000, 2_000, "manual")?;
+            let segment_id = w.append_transcript("rec-a", "我周五提交发版单。", 1_000, 2_000, "manual")?;
+            w.set_segment_speaker(&SourceRef { record_id: "rec-a".into(), segment_id }, Some("我"))?;
             Ok(())
         })
         .unwrap();

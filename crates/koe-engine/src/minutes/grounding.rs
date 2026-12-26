@@ -605,6 +605,10 @@ fn accepts_proposal(
     {
         return false;
     }
+    if super::commitments::accepts_request(&reply.text)
+        && proposal.speaker.is_some() && reply.speaker.is_some() {
+        return true;
+    }
     let answer = reply.text.trim().trim_end_matches(end);
     let Some((yes, plan)) = answer.split_once(['，', ',', '。', '！', '!', '.']) else {
         return false;

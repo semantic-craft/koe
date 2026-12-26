@@ -261,7 +261,12 @@ struct LiveMinutesSplitBody: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                     ForEach(section.sources) { source in
-                        SourceLink(source: source, store: store)
+                        HStack {
+                            if let speaker = source.speaker {
+                                Text(speaker).font(.caption)
+                            }
+                            SourceLink(source: source, store: store)
+                        }
                     }
                 }
                 .padding(AppSpacing.md)

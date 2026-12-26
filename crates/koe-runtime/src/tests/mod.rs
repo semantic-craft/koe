@@ -10,3 +10,4 @@ mod mcp_surface_contract_tests;
 mod navigation_tests;
 mod projection_contract_tests;
 mod voice_notes;
+mod verified_minutes;

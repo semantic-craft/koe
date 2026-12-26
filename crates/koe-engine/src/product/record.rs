@@ -649,7 +649,7 @@ impl ProductWorkspace {
         &mut self,
         key: &RequestKey,
         snapshot: &UtteranceSpine,
-        minutes: MeetingMinutes,
+        mut minutes: MeetingMinutes,
     ) -> Result<(), ProductError> {
         let record = self
             .records
@@ -668,6 +668,7 @@ impl ProductWorkspace {
         }
         validate_minutes_grounding(&minutes, snapshot)
             .map_err(|_| ProductError::InvalidEvidence)?;
+        crate::minutes::review_actions(&mut minutes, snapshot, record.mode == RecordMode::Meeting);
         // Older stores may still contain proposals from an invalidated summary.
         record.retire_stale_note_candidates(&mut self.items);
         record.aggregate.minutes = Some(minutes);
@@ -707,7 +708,7 @@ impl ProductWorkspace {
     pub fn complete_summary(
         &mut self,
         key: &RequestKey,
-        minutes: MeetingMinutes,
+        mut minutes: MeetingMinutes,
     ) -> Result<(), ProductError> {
         let record = self
             .records
@@ -717,6 +718,11 @@ impl ProductWorkspace {
         if record.content_revision != key.input_revision {
             return Err(ProductError::StaleRequest);
         }
+        crate::minutes::review_actions(
+            &mut minutes,
+            &record.aggregate.spine,
+            record.mode == RecordMode::Meeting,
+        );
         if record.completed_request.as_ref() == Some(key)
             && matches!(record.analysis, AnalysisState::Ready { .. })
         {
@@ -749,6 +755,19 @@ impl ProductWorkspace {
             .collect();
         // Older stores may still contain proposals from an invalidated summary.
         record.retire_stale_note_candidates(&mut self.items);
+        // A new model draft can supersede an old draft even at the same
+        // transcript revision. Keep stable IDs for identical proposals.
+        if record.mode == RecordMode::Meeting {
+            self.items.retain(|_, item| {
+                !record.matches_proposal(item)
+                    || minutes.actions.iter().any(|point| {
+                        item.text == point.claim.trim()
+                            && item.due == point.due
+                            && point.citations.iter().copied()
+                                .eq(item.sources.iter().map(|s| s.segment_id))
+                    })
+            });
+        }
         record.aggregate.minutes = Some(minutes);
         record.minutes_revision = Some(key.input_revision);
         record.analysis = AnalysisState::Ready {
@@ -874,10 +893,15 @@ impl ProductRecord {
         }
     }
 
-    /// Whether an unchanged proposal matches a superseded quick-note action or decision.
+    /// Whether an unchanged proposal matches a superseded action or decision.
     pub fn is_stale_note_candidate(&self, item: &SourcedItem) -> bool {
-        if self.mode != RecordMode::QuickNote
-            || !self.is_minutes_stale()
+        self.is_minutes_stale() && self.matches_proposal(item)
+    }
+
+    fn matches_proposal(&self, item: &SourcedItem) -> bool {
+        let eligible = self.mode == RecordMode::QuickNote
+            || (self.mode == RecordMode::Meeting && item.kind == ItemKind::Task);
+        if !eligible
             || item.review != ReviewState::Proposed
             || item
                 .sources
@@ -908,7 +932,7 @@ impl ProductRecord {
     }
 
     fn retire_stale_note_candidates(&self, items: &mut BTreeMap<String, SourcedItem>) {
-        if self.mode == RecordMode::QuickNote && self.is_minutes_stale() {
+        if self.is_minutes_stale() {
             items.retain(|_, item| !self.is_stale_note_candidate(item));
         }
     }
