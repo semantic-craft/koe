@@ -8,11 +8,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.LinearProgressIndicator
 import com.semanticcraft.koe.core.DeviceSnapshot
-import kotlin.math.roundToInt
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -58,16 +56,6 @@ internal fun DeviceFilesSection(device: DeviceSnapshot, store: HostSessionStore,
             }
         }
 
-        if ((device.busy && device.transferPhase == "pulling_offline") || device.files.any { it.downloading }) {
-            val ratio = device.progress.coerceIn(0.0, 1.0).toFloat()
-            Text(
-                text = "${(ratio * 100).roundToInt()}%",
-                color = colors.textSecondary,
-                fontSize = KoeFontSizes.xs,
-                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
-            )
-            DeviceProgress(ratio, "transfer-progress")
-        }
         if (device.files.isEmpty()) {
             Text(
                 text = "设备内暂无待取回的离线文件。",
@@ -127,6 +115,36 @@ internal fun DeviceFilesSection(device: DeviceSnapshot, store: HostSessionStore,
                 }
             }
         }
+    }
+}
+
+internal val DeviceSnapshot.showTransferProgress: Boolean
+    get() = connected && ((busy && transferPhase == "pulling_offline") || files.any { it.downloading })
+
+@Composable
+internal fun DeviceTransferProgress(device: DeviceSnapshot) {
+    val active = device.files.firstOrNull { it.downloading }
+    val ratio = device.progress.coerceIn(0.0, 1.0).toFloat()
+    val duration = active?.durationMs?.takeIf { it > 0 }?.let { " · ${TimeLabel.duration(it)}" }.orEmpty()
+    val colors = KoeTheme.colors
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+                text = "正在取回录音$duration",
+                modifier = Modifier.weight(1f),
+                color = colors.textPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = KoeFontSizes.sm,
+            )
+            Text(
+                text = if (ratio < .01f) "不足 1%" else "${(ratio * 100).toInt()}%",
+                color = colors.textPrimary,
+                fontSize = KoeFontSizes.sm,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+            )
+        }
+        DeviceProgress(ratio, "transfer-progress")
+        Text("请让录音豆靠近手机。取回后可在「记录」中查看。", color = colors.textSecondary, fontSize = KoeFontSizes.xs)
     }
 }
 

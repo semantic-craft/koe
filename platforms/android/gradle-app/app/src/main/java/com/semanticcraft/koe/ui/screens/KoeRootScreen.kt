@@ -339,7 +339,12 @@ fun KoeRootScreen(
         }
 
         when (activeSheet) {
-            AndroidRootSheet.DEVICE -> DeviceSheet(store, onDismiss = { activeSheet = AndroidRootSheet.NONE }, onOpenRecord = ::openRecord)
+            AndroidRootSheet.DEVICE -> DeviceSheet(
+                store = store,
+                onDismiss = { activeSheet = AndroidRootSheet.NONE },
+                onOpenRecord = ::openRecord,
+                onOpenSettings = { activeSheet = AndroidRootSheet.SETTINGS },
+            )
             AndroidRootSheet.SETTINGS -> SettingsSheet(store = store, onDismiss = { activeSheet = AndroidRootSheet.NONE })
             AndroidRootSheet.CAPTURE_SOURCE -> CaptureSourceSheet(store) { activeSheet = AndroidRootSheet.NONE }
             AndroidRootSheet.NONE -> Unit

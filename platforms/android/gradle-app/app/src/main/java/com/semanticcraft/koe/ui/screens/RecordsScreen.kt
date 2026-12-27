@@ -406,11 +406,20 @@ fun RecordsScreen(
         } else {
             if (filteredRecords.isEmpty()) {
                 item(key = "records-empty") {
-                    KoeEmptyState(
-                        icon = Icons.Outlined.Inbox,
-                        title = "暂无匹配记录",
-                        detail = "切换筛选条件，或在今天页保存文字闪记与录音。",
-                    )
+                    val device by store.device.collectAsStateWithLifecycle()
+                    if (records.isEmpty() && filterCategory == RecordFilterCategory.ALL &&
+                        project == null && device.showTransferProgress
+                    ) {
+                        Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
+                            DeviceTransferProgress(device)
+                        }
+                    } else {
+                        KoeEmptyState(
+                            icon = Icons.Outlined.Inbox,
+                            title = "暂无匹配记录",
+                            detail = "切换筛选条件，或在今天页保存文字闪记与录音。",
+                        )
+                    }
                 }
             } else {
                 items(sortedRecords, key = { "record-" + it.id }) { record ->

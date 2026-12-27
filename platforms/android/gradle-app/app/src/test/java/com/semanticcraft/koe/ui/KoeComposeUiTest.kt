@@ -227,7 +227,7 @@ class KoeComposeUiTest {
         ))
         show(beanAndDji)
         composeRule.setContent { KoeTheme { DeviceStatusPill(store) { pillClicks += 1 } } }
-        composeRule.onNodeWithText("录音豆 85%").assertIsDisplayed()
+        composeRule.onNodeWithText("录音豆已连接 · 电量 85%").assertIsDisplayed()
         composeRule.onNodeWithTag("device-status-pill").performClick()
         composeRule.runOnIdle { assertEquals(1, pillClicks) }
 
@@ -263,7 +263,7 @@ class KoeComposeUiTest {
                 device = fixture.device.copy(connected = false, phase = "disconnected"),
             ))
         }
-        composeRule.onNodeWithText("录音豆").assertIsDisplayed()
+        composeRule.onNodeWithText("连接录音豆").assertIsDisplayed()
         composeRule.onNodeWithTag("bean-connect-pill").assertDoesNotExist()
         composeRule.onNodeWithTag("device-status-pill").performClick()
         composeRule.runOnIdle { assertEquals(3, pillClicks) }
