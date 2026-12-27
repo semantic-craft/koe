@@ -69,10 +69,13 @@ internal fun DeviceStatusPill(
     val label = when {
         dji != null -> if (dji.djiBadge.startsWith("DJI")) dji.djiBadge else "DJI ${dji.djiBadge}"
         isReleased -> "录音豆 已让出"
-        connected && batteryPercent != null -> "录音豆 ${batteryPercent}%"
-        connected -> "录音豆 已连接"
+        connected && batteryPercent != null -> "录音豆已连接 · 电量 ${batteryPercent}%"
+        connected -> "录音豆已连接"
+        phase == "connected" -> "录音豆连接未完成"
+        device.transferPhase == "reconnecting" -> "录音豆重连中"
+        phase == "scanning" -> "正在查找录音豆"
         phase != "disconnected" -> "录音豆 连接中"
-        else -> "录音豆"
+        else -> "连接录音豆"
     }
     val dotColor = when {
         dji != null -> if (dji.djiBadgeTone == "warning") colors.warning else colors.success

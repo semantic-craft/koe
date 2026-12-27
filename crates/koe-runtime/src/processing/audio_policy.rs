@@ -1,9 +1,11 @@
 use super::{is_free_local_speech_engine, StartError};
+use crate::host::platform::HostPlatformKind;
 use crate::{KoeRuntime, SpeechEngine};
 use koe_client_services::product_store::RecordHeader;
 use koe_engine::audio::silence_squeeze::SilenceSqueezePlan;
 use koe_engine::product::{AnalysisStage, MeetingAudioPolicy};
 
+const ANDROID_LOCAL_ONLY: &str = "音频只留本机，云端转写已关闭。如需云端转写，请在设置的「语音识别」中配置服务，并开启「允许将录音音频上传到云端」。";
 const LOCAL_ASR_UNAVAILABLE: &str = "音频只留本机；请在语音设置选择 Apple 或已下载的本机模型。文字纪要与问答仍可使用已配置的文字服务。";
 
 impl KoeRuntime {
@@ -16,6 +18,9 @@ impl KoeRuntime {
         }
         match self.store.state().provider.meeting_audio_policy {
             MeetingAudioPolicy::CloudAllowed => Ok(()),
+            MeetingAudioPolicy::LocalOnly if self.platform.kind == HostPlatformKind::Android => {
+                Err(ANDROID_LOCAL_ONLY.into())
+            }
             MeetingAudioPolicy::LocalOnly => Err(LOCAL_ASR_UNAVAILABLE.into()),
         }
     }

@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
@@ -24,16 +23,17 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -54,12 +54,15 @@ fun DeviceSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     onOpenRecord: (String) -> Unit = {},
+    onOpenSettings: () -> Unit = {},
 ) {
     val device by store.device.collectAsStateWithLifecycle()
     val navigation by store.navigation.collectAsStateWithLifecycle()
     val today by store.today.collectAsStateWithLifecycle()
     val colors = KoeTheme.colors
     val isReleased = today.beanControlState == "released"
+    // A BLE link can exist before the recorder accepts device authentication.
+    val unauthenticated = device.phase == "connected" && !device.connected
 
     KoeModalSheet(onDismissRequest = onDismiss, modifier = modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -89,7 +92,12 @@ fun DeviceSheet(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                     KoeBadge(
-                        text = if (isReleased) "已让出" else device.state,
+                        text = when {
+                            isReleased -> "已让出"
+                            unauthenticated -> "连接未完成"
+                            else -> device.state
+                        },
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         tint = when {
                             isReleased -> colors.textMuted
                             device.connected -> colors.success
@@ -141,128 +149,86 @@ fun DeviceSheet(
                 }
             }
 
-            Text(
-                text = device.statusDetail,
-                color = colors.textSecondary,
-                fontSize = KoeFontSizes.xs,
-            )
-
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Min),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    DeviceTelemetryTile(
-                        label = "录音豆电量",
-                        value = device.batteryPercent?.let {
-                            if (device.charging) "$it% 充电中" else "$it%"
-                        } ?: "-",
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
-                    DeviceTelemetryTile(
-                        label = "充电仓电量",
-                        value = device.boxBatteryPercent?.let {
-                            if (device.boxCharging) "$it% 充电中" else "$it%"
-                        } ?: "-",
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Min),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    DeviceTelemetryTile(
-                        label = "固件版本",
-                        value = device.firmwareVersion.ifBlank { "-" },
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
-                    DeviceTelemetryTile(
-                        label = "设备存储",
-                        value = device.storageLabel,
-                        ratio = device.storageUsedRatio,
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
-                }
-            }
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val guide = device.guide
+            if (unauthenticated && !isReleased) {
                 Text(
-                    text = "蓝牙控制权",
+                    text = device.statusDetail,
                     color = colors.textPrimary,
-                    fontSize = KoeFontSizes.xs,
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = KoeFontSizes.sm,
                 )
-                Surface(
-                    shape = KoeShapes.control,
-                    color = colors.bgSubtle,
-                    border = BorderStroke(0.5.dp, colors.border),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
+            } else if (!device.connected) {
+                val scanGuide = guide?.takeIf { it.mode == "connect_guide" }
+                val searching = device.phase != "disconnected" || device.transferPhase == "reconnecting"
+                val interrupted = device.transferPhase == "suspended"
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "把录音豆放入充电仓，靠近手机。",
+                        color = colors.textPrimary,
+                        fontSize = KoeFontSizes.sm,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "打开蓝牙，允许 Koe 访问「附近的设备」。看到「已连接」后，就能取回录音。",
+                        color = colors.textSecondary,
+                        fontSize = KoeFontSizes.xs,
+                    )
+                    KoePrimaryButton(
+                        title = when {
+                            device.transferPhase == "reconnecting" -> "正在重新连接"
+                            searching -> device.state
+                            isReleased -> "用本机连接"
+                            interrupted -> "重新连接"
+                            else -> scanGuide?.primaryLabel?.takeIf { it.isNotBlank() } ?: "连接录音豆"
+                        },
+                        icon = Icons.AutoMirrored.Outlined.BluetoothSearching,
+                        enabled = !searching && (!device.busy || interrupted),
+                        modifier = Modifier.fillMaxWidth().testTag(
+                            if (scanGuide == null) "device-connect-button" else "device-guide-next",
+                        ),
+                        onClick = {
+                            if (scanGuide == null || isReleased) store.send(HostCommand.DeviceOpenGuide)
+                            store.bridgeActions.requestBleScan()
+                        },
+                    )
+                    Text(
+                        text = "找不到录音豆？短按充电仓下方的按钮。若已连到 Mac，请在 Koe 的「录音豆」菜单选「切回手机」。若连到了其他手机，请在那台手机上点「让出控制权」。",
+                        color = colors.textSecondary,
+                        fontSize = KoeFontSizes.xs,
+                    )
+                }
+            } else {
+                if (device.showTransferProgress) DeviceTransferProgress(device)
+                val settings by store.settings.collectAsStateWithLifecycle()
+                val provider = settings.provider
+                val setupHint = when {
+                    settings.speech.engine == "cloud" && !provider.asrConfigured ->
+                        "云端转写尚未配置，仍可取回录音。"
+                    !provider.configured -> "文字整理尚未配置，仍可取回录音。"
+                    else -> null
+                }
+                if (setupHint != null) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        ControlModeButton(
-                            title = "当前 Android 连接",
-                            active = !isReleased,
-                            enabled = !device.busy,
-                            onClick = {
-                                if (isReleased) {
-                                    store.send(HostCommand.DeviceOpenGuide)
-                                    store.bridgeActions.requestBleScan()
-                                }
-                            },
-                            modifier = Modifier.weight(1f).testTag("device-control-acquire"),
+                        Text(
+                            text = setupHint,
+                            color = colors.textPrimary,
+                            fontSize = KoeFontSizes.xs,
+                            modifier = Modifier.weight(1f),
                         )
-                        ControlModeButton(
-                            title = "让出控制权",
-                            active = isReleased,
-                            enabled = !isReleased && store.canReleaseToPhone,
-                            onClick = {
-                                if (!isReleased) {
-                                    store.send(HostCommand.DeviceRelease)
-                                    store.bridgeActions.flushBleOutbound()
-                                }
-                            },
-                            modifier = Modifier.weight(1f).testTag("device-control-release"),
-                        )
+                        TextButton(onClick = onOpenSettings) { Text("去设置") }
                     }
                 }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
                 Text(
-                    text = "启动时自动连接录音豆",
-                    color = colors.textPrimary,
+                    text = device.statusDetail,
+                    color = colors.textSecondary,
                     fontSize = KoeFontSizes.xs,
-                    fontWeight = FontWeight.Medium,
-                )
-                Switch(
-                    checked = device.autoConnect,
-                    onCheckedChange = { enabled -> store.send(HostCommand.SetBleAutoConnect(enabled)) },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = colors.brand,
-                        uncheckedThumbColor = colors.textMuted,
-                        uncheckedTrackColor = colors.bgSubtle,
-                        uncheckedBorderColor = colors.border,
-                    ),
                 )
             }
 
-            val guide = device.guide
-            if (guide != null) {
+            if (guide?.mode == "onboarding" && device.connected) {
                 KoeCard {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(
@@ -271,9 +237,7 @@ fun DeviceSheet(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = if (guide.mode == "onboarding") {
-                                    "连接引导  ${guide.step + 1} / ${maxOf(guide.totalSteps, 1)}"
-                                } else "连接引导",
+                                text = "连接引导  ${guide.step + 1} / ${maxOf(guide.totalSteps, 1)}",
                                 color = colors.textMuted,
                                 fontSize = KoeFontSizes.xs,
                                 fontWeight = FontWeight.SemiBold,
@@ -301,27 +265,109 @@ fun DeviceSheet(
                                 title = guide.primaryLabel,
                                 modifier = Modifier.testTag("device-guide-next"),
                                 isPrimary = true,
-                                onClick = {
-                                    if (guide.mode == "connect_guide") {
-                                        store.bridgeActions.requestBleScan()
-                                    } else {
-                                        store.send(HostCommand.DeviceOnboardingNext)
-                                    }
-                                },
+                                onClick = { store.send(HostCommand.DeviceOnboardingNext) },
                             )
                         }
                     }
                 }
             }
 
-            DjiImportCard()
-            DeviceFilesSection(device, store) { id ->
-                onDismiss()
-                onOpenRecord(id)
+            if (device.connected) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        DeviceTelemetryTile(
+                            label = "录音豆电量",
+                            value = device.batteryPercent?.let {
+                                if (device.charging) "$it% 充电中" else "$it%"
+                            } ?: "-",
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                        )
+                        DeviceTelemetryTile(
+                            label = "充电仓电量",
+                            value = device.boxBatteryPercent?.let {
+                                if (device.boxCharging) "$it% 充电中" else "$it%"
+                            } ?: "-",
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        DeviceTelemetryTile(
+                            label = "固件版本",
+                            value = device.firmwareVersion.ifBlank { "-" },
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                        )
+                        DeviceTelemetryTile(
+                            label = "设备存储",
+                            value = device.storageLabel,
+                            ratio = device.storageUsedRatio,
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                        )
+                    }
+                }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (device.connected) {
+            if (device.connected || (unauthenticated && !isReleased)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "换设备时让出连接，本机将停止自动重连。",
+                        color = colors.textSecondary,
+                        fontSize = KoeFontSizes.xs,
+                        modifier = Modifier.weight(1f),
+                    )
+                    KoePrimaryButton(
+                        title = "让出控制权",
+                        isPrimary = false,
+                        enabled = store.canReleaseToPhone,
+                        onClick = {
+                            store.send(HostCommand.DeviceRelease)
+                            store.bridgeActions.flushBleOutbound()
+                        },
+                        modifier = Modifier.testTag("device-control-release"),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "启动时自动连接录音豆",
+                    color = colors.textPrimary,
+                    fontSize = KoeFontSizes.xs,
+                    fontWeight = FontWeight.Medium,
+                )
+                Switch(
+                    checked = device.autoConnect,
+                    onCheckedChange = { enabled -> store.send(HostCommand.SetBleAutoConnect(enabled)) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = colors.brand,
+                        uncheckedThumbColor = colors.textMuted,
+                        uncheckedTrackColor = colors.bgSubtle,
+                        uncheckedBorderColor = colors.border,
+                    ),
+                )
+            }
+
+            if (device.connected) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     KoePrimaryButton(
                         title = "刷新状态",
                         icon = Icons.Outlined.Refresh,
@@ -339,28 +385,16 @@ fun DeviceSheet(
                         isPrimary = false,
                         onClick = { store.send(HostCommand.DeviceOpenGuide) },
                     )
-                } else {
-                    KoePrimaryButton(
-                        title = "连接录音豆",
-                        icon = Icons.AutoMirrored.Outlined.BluetoothSearching,
-                        isPrimary = true,
-                        enabled = !device.busy,
-                        modifier = Modifier.testTag("device-connect-button"),
-                        onClick = {
-                            store.send(HostCommand.DeviceOpenGuide)
-                            store.bridgeActions.requestBleScan()
-                        },
-                    )
-                    KoePrimaryButton(
-                        title = "重新扫描",
-                        icon = Icons.Outlined.Refresh,
-                        isPrimary = false,
-                        enabled = !device.busy,
-                        modifier = Modifier.testTag("device-rescan-button"),
-                        onClick = { store.bridgeActions.requestBleScan() },
-                    )
                 }
             }
+            DjiImportCard()
+            if (device.connected || device.files.isNotEmpty()) {
+                DeviceFilesSection(device, store) { id ->
+                    onDismiss()
+                    onOpenRecord(id)
+                }
+            }
+
         }
     }
 }
@@ -399,44 +433,6 @@ private fun DeviceTelemetryTile(
                 overflow = TextOverflow.Ellipsis,
             )
             ratio?.let { DeviceProgress(it.toFloat(), "storage-progress") }
-        }
-    }
-}
-
-@Composable
-private fun ControlModeButton(
-    title: String,
-    active: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = KoeTheme.colors
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .heightIn(min = 44.dp),
-        shape = KoeShapes.control,
-        color = if (active) colors.accent else colors.bgSubtle,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            Text(
-                text = title,
-                color = if (active) colors.onAccent else colors.textSecondary,
-                fontSize = KoeFontSizes.xs,
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center,
-            )
         }
     }
 }
