@@ -72,6 +72,57 @@ class MobileWorkflowTest {
         assertEquals("S1", cmd["segmentId"]?.jsonPrimitive?.content)
     }
 
+    @Test
+    @Config(qualifiers = "w390dp-h860dp-mdpi")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun verifiedOverviewAndSupersededCommitmentOpenTheCitedTurn() {
+        val minutes = HostJson.json.decodeFromString<StructuredMinutesSnapshot>(
+            """{"title":"改期","overview":"我会周五发送通知。方案通过。",
+               "overviewPoints":[{"text":"我会周五发送通知。","citations":["S1"]},{"text":"待核 · 方案通过。","citations":[]}],
+               "chapters":[],"topics":[],"decisions":[],"actions":[],
+               "questions":[{"text":"待核（后文有变更或异议） 发送通知","citations":["S1","S2"]}]}"""
+        )
+        val meeting = detail.copy(mode = "meeting", inputVersion = 42, structuredMinutes = minutes,
+            highlights = emptyList(), segments = listOf(
+                SegmentSnapshot("S1", "我会周五发送通知。", speaker = "甲", startMs = 7204000, endMs = 7206000, contentRevision = 42, revision = 1),
+                SegmentSnapshot("S2", "改到下周一。", speaker = "甲", startMs = 8100000, endMs = 8102000, contentRevision = 42, revision = 2)
+            ))
+        val store = store(fixture.copy(detail = meeting, tasks = emptyList(), memories = emptyList()))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, meeting.id) } }
+        ui.onNodeWithText("•  待核 · 方案通过。").assertIsDisplayed()
+        ui.onNodeWithText("•  待核（后文有变更或异议） 发送通知").assertIsDisplayed()
+        ui.onNodeWithText("行动").assertDoesNotExist()
+        ui.onAllNodesWithText("[S1]").assertCountEquals(2).onFirst().performClick()
+        for (id in listOf("S1", "S2")) {
+            if (id == "S2") {
+                click("纪要")
+                click("[S2]")
+            }
+            val cmd = command("open_voice_source")
+            assertEquals(meeting.id, cmd["recordId"]?.jsonPrimitive?.content)
+            assertEquals(id, cmd["segmentId"]?.jsonPrimitive?.content)
+            assertEquals("42", cmd["inputVersion"]?.jsonPrimitive?.content)
+        }
+        assertTrue(bridge.dispatchedCommands.all { it["type"]?.jsonPrimitive?.content == "open_voice_source" })
+    }
+
+    @Test
+    fun rustQuickNoteEmptyOverviewPointsSuppressesDuplicateOverview() {
+        val minutes = HostJson.json.decodeFromString<StructuredMinutesSnapshot>(
+            """{"title":"随录","overview":"提交发票","overviewPoints":[],"chapters":[],
+               "topics":[{"title":"发票","summary":"提交发票","citations":["S1"],"points":[]}],
+               "decisions":[],"actions":[],"questions":[]}"""
+        )
+        val quickNote = detail.copy(
+            title = "随录", mode = "quick_note", structuredMinutes = minutes, highlights = emptyList(),
+            segments = listOf(SegmentSnapshot("S1", "记得交票。", timed = false)),
+        )
+        val store = store(fixture.copy(detail = quickNote, tasks = emptyList(), memories = emptyList()))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, quickNote.id) } }
+        ui.onAllNodesWithText("提交发票").assertCountEquals(1)
+        ui.onNodeWithText("待核", substring = true).assertDoesNotExist()
+    }
+
     @Test fun joinedReplayChecksCurrentFocusVersionAndPhysicalAsset() {
         val joined = joinedDetail()
         val player = fixture.playback.copy(recordId = "part-b")

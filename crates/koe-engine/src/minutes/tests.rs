@@ -451,6 +451,18 @@ fn note_styles_preserve_json_and_grounding_rules() {
         assert!(prompt.contains("严格约束"));
         assert!(prompt.contains("\"schemaVersion\": 2"));
     }
+    for (locale, verbatim_marker) in [
+        ("zh", "概览每句沿用对应原句"),
+        ("en", "copy its source transcript sentence verbatim"),
+        ("ja", "元の発言文をそのまま転記"),
+    ] {
+        let meeting_prompt =
+            build_meeting_minutes_system_prompt(locale, &[], None, &[], MinutesStyle::Meeting);
+        assert!(meeting_prompt.contains(verbatim_marker), "{locale}");
+        let note_prompt =
+            build_meeting_minutes_system_prompt(locale, &[], None, &[], MinutesStyle::ReadingNote);
+        assert!(!note_prompt.contains(verbatim_marker), "{locale}");
+    }
 }
 
 #[test]
@@ -660,4 +672,106 @@ fn acceptance_must_cite_the_immediately_preceding_proposal_and_survive_correctio
         .review_items
         .iter()
         .any(|s| s.contains("我不同意定期复盘")));
+}
+
+#[test]
+fn short_retractions_and_date_changes_keep_both_turns() {
+    let raw = r#"{"title":"分工","overview":"核对","topics":[],"actions":[
+        {"text":"整理卷宗","owner":"甲","due":"周五","sources":["S1"]}]}"#;
+    let mut mistakes = Vec::new();
+    for (reply, withdrawn) in [
+        ("我不做了。", true),
+        ("我不会整理卷宗。", true),
+        ("周五不行，改周一。", true),
+        ("刚才的安排作废。", true),
+        ("取消这项任务。", true),
+        ("把这项取消。", true),
+        ("取消打印材料。", false),
+        ("取消这项打印任务。", false),
+        ("不同意打印材料。", false),
+        ("打印卷宗取消。", false),
+        ("整理卷宗不会延期。", false),
+        ("整理卷宗没有异议。", false),
+        ("整理完把卷宗交给法官。", false),
+        ("卷宗不要漏页。", false),
+    ] {
+        let mut spine = source_spine(&["我周五整理卷宗。", reply]);
+        let ids = [SegmentId::new(1).unwrap(), SegmentId::new(2).unwrap()];
+        for id in ids {
+            spine.set_speaker(id, Some("甲".into()));
+        }
+        let mut note = parse_meeting_minutes_json(raw, &spine).unwrap();
+        crate::minutes::review_actions(&mut note, &spine);
+        if note.actions.is_empty() != withdrawn {
+            mistakes.push(reply);
+        } else if withdrawn {
+            assert_eq!(note.questions[0].citations, ids);
+        }
+    }
+    assert!(mistakes.is_empty(), "{mistakes:?}");
+}
+
+#[test]
+fn english_commitments_support_clause_final_deadlines_case_folding_and_polarity() {
+    for (utterance, claim, due) in [
+        (
+            "I will send the prototype to Mina tomorrow.",
+            "send the prototype to Mina",
+            Some("tomorrow"),
+        ),
+        (
+            "I will send the prototype to Mina tomorrow.",
+            "Send the prototype to Mina",
+            Some("tomorrow"),
+        ),
+        (
+            "I'll send checklist by Friday.",
+            "Send checklist",
+            Some("Friday"),
+        ),
+    ] {
+        for (follow_up, withdrawn) in [
+            ("Send the prototype to Mina will not be delayed.", false),
+            ("No objection to send the prototype to Mina.", false),
+            ("Send checklist without delay.", false),
+            ("Cancel that.", true),
+        ] {
+            let mut spine = source_spine(&["We approved the schedule.", utterance, follow_up]);
+            spine.set_speaker(SegmentId::new(1).unwrap(), Some("Bob".into()));
+            spine.set_speaker(SegmentId::new(2).unwrap(), Some("Alice".into()));
+            spine.set_speaker(SegmentId::new(3).unwrap(), Some("Bob".into()));
+            let raw = format!(
+                r#"{{"title":"Sync","overview":"We approved the schedule.","topics":[],"actions":[{{"text":"{claim}","owner":"Alice","due":{},"sources":["S2"]}}]}}"#,
+                due.map_or_else(|| "null".to_string(), |d| format!(r#""{d}""#))
+            );
+            let mut note = parse_meeting_minutes_json(&raw, &spine).unwrap();
+            crate::minutes::review_actions(&mut note, &spine);
+            assert_eq!(
+                note.actions.is_empty(),
+                withdrawn,
+                "{utterance} -> {follow_up}"
+            );
+            if withdrawn {
+                assert_eq!(
+                    note.questions[0].citations,
+                    [SegmentId::new(2).unwrap(), SegmentId::new(3).unwrap()]
+                );
+            } else {
+                assert_eq!(note.actions[0].owner.as_deref(), Some("Alice"));
+                assert_eq!(note.actions[0].due.as_deref(), due);
+            }
+        }
+    }
+
+    let mut cross_turn = source_spine(&["Please send checklist.", "Agreed, I'll do it."]);
+    cross_turn.set_speaker(SegmentId::new(1).unwrap(), Some("Bob".into()));
+    cross_turn.set_speaker(SegmentId::new(2).unwrap(), Some("Alice".into()));
+    let mut note = parse_meeting_minutes_json(
+        r#"{"title":"Sync","overview":"Please send checklist.","topics":[],"actions":[{"text":"Send checklist","owner":"Alice","sources":["S1","S2"]}]}"#,
+        &cross_turn,
+    )
+    .unwrap();
+    crate::minutes::review_actions(&mut note, &cross_turn);
+    assert_eq!(note.actions.len(), 1);
+    assert_eq!(note.actions[0].owner.as_deref(), Some("Alice"));
 }

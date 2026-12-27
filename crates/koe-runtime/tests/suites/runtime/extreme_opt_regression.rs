@@ -79,10 +79,16 @@ fn readonly_fast_empty_dir_and_500_record_projection_determinism() {
                         "张伟",
                     )?;
                     if i < 20 {
+                        let segment_id = w.append_transcript(
+                            &id, &format!("我负责跟进任务 {i}。"), 5_000, 9_000, "test",
+                        )?;
+                        w.set_segment_speaker(&koe_engine::product::SourceRef {
+                            record_id: id.clone(), segment_id,
+                        }, Some("发言人 1"))?;
                         let key = w.begin_analysis(&id, AnalysisStage::Summarizing)?;
                         let spine = w.record(&id).unwrap().aggregate.spine.clone();
                         let minutes_json = format!(
-                            r#"{{"schemaVersion":2,"title":"记录 {i:04}","overview":"概览 {i:04}","topics":[{{"text":"主题","summary":"项目讨论","sources":["S1"]}}],"decisions":[{{"text":"推进实施","sources":["S1"]}}],"actions":[{{"text":"跟进任务 {i}","sources":["S1"]}}],"questions":[],"terms":[],"reviewItems":[]}}"#
+                            r#"{{"schemaVersion":2,"title":"记录 {i:04}","overview":"概览 {i:04}","topics":[{{"text":"主题","summary":"项目讨论","sources":["S1"]}}],"decisions":[{{"text":"推进实施","sources":["S1"]}}],"actions":[{{"text":"跟进任务 {i}","sources":["S2"]}}],"questions":[],"terms":[],"reviewItems":[]}}"#
                         );
                         let minutes = parse_meeting_minutes_json(&minutes_json, &spine).unwrap();
                         w.complete_summary(&key, minutes)?;

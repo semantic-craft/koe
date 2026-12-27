@@ -8,6 +8,7 @@ public struct SourceSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let quote: String
     public let startMs: UInt64
     public var marksMs: [UInt64] = []
+    public var speaker: String?
 }
 
 extension SourceSnapshot {
@@ -17,6 +18,7 @@ extension SourceSnapshot {
         segmentId = try c.decode(String.self, forKey: .segmentId)
         title = try c.decode(String.self, forKey: .title)
         quote = try c.decode(String.self, forKey: .quote)
+        speaker = try c.decodeIfPresent(String.self, forKey: .speaker)
         startMs = try c.decode(UInt64.self, forKey: .startMs)
         marksMs = try c.decodeIfPresent([UInt64].self, forKey: .marksMs) ?? []
     }
@@ -54,11 +56,12 @@ public struct SegmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let segmentId: String?
     public let contentRevision: UInt64?
     public let revision: UInt32?
+    public var fileStartMs: UInt64?
     public let marksMs: [UInt64]
 
     private enum CodingKeys: String, CodingKey {
         case id, text, originalText, isEdited, startMs, endMs, timed, speaker
-        case recordId, segmentId, contentRevision, revision, marksMs
+        case recordId, segmentId, contentRevision, revision, marksMs, fileStartMs
     }
 
     public init(id: String, text: String, originalText: String? = nil, isEdited: Bool = false,
@@ -87,6 +90,7 @@ extension SegmentSnapshot {
         segmentId = try c.decodeIfPresent(String.self, forKey: .segmentId)
         contentRevision = try c.decodeIfPresent(UInt64.self, forKey: .contentRevision)
         revision = try c.decodeIfPresent(UInt32.self, forKey: .revision)
+        fileStartMs = try c.decodeIfPresent(UInt64.self, forKey: .fileStartMs)
         marksMs = try c.decodeIfPresent([UInt64].self, forKey: .marksMs) ?? []
     }
 }
@@ -200,6 +204,7 @@ public struct StructuredMinutesSnapshot: Codable, Equatable, Sendable {
     public let decisions: [StructuredPointSnapshot]
     public let actions: [StructuredPointSnapshot]
     public let questions: [StructuredPointSnapshot]
+    public var overviewPoints: [StructuredPointSnapshot]?
 }
 
 public struct SummarySnapshot: Codable, Equatable, Identifiable, Sendable {

@@ -46,13 +46,15 @@ internal fun LazyListScope.structuredOutline(minutes: StructuredMinutesSnapshot,
     }
     val overview = minutes.overview.trim()
     val title = minutes.title.trim().takeIf { it.isNotBlank() && it != recordTitle }
-    val showOverview = overview.isNotEmpty() && overview != recordTitle &&
+    val showLegacyOverview = minutes.overviewPoints.isEmpty() && overview.isNotEmpty() &&
+        overview != recordTitle && overview != title &&
         topics.none { it.title.trim() == overview || it.summary.trim() == overview }
     val showTitle = title != null && topics.none { it.title.trim() == title || it.summary.trim() == title }
-    if (showOverview || showTitle) item(key = "overview") {
+    if (minutes.overviewPoints.isNotEmpty() || showLegacyOverview || showTitle) item(key = "overview") {
         KoeCard {
             if (showTitle) Heading(minutes.title)
-            if (showOverview && overview != title) Body(overview)
+            if (showLegacyOverview) Body(overview)
+            Points(StableList(minutes.overviewPoints), citations)
         }
     }
     itemsIndexed(topics, key = { index, _ -> "topic-$index" }) { index, topic ->

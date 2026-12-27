@@ -73,6 +73,24 @@ class VoiceSourceTest {
         assertNull(detail.copy(inputVersion = null, contentRevision = 3).voiceSource("S2"))
     }
 
+    @Test fun revisionsOnSingleRecordingsDoNotRequirePhysicalAliases() {
+        for (record in listOf("first", "second")) {
+            val single = json.decodeFromString<RecordDetailSnapshot>(
+                """{"id":"$record","title":"改期","inputVersion":17,"segments":[
+                   {"id":"S1","text":"我会周五发送通知。","speaker":"甲","startMs":7204000,"endMs":7206000,"contentRevision":17,"revision":1},
+                   {"id":"S2","text":"改到下周一。","speaker":"甲","startMs":8100000,"endMs":8102000,"contentRevision":17,"revision":2}]}"""
+            )
+            for (segment in single.segments) {
+                val expected = HostCommand.OpenVoiceSource(record, segment.id, 17)
+                assertEquals(expected, single.voiceSource(segment.id)?.open())
+                assertEquals(expected, single.voiceSource(detail.highlights.single().copy(
+                    recordId = record, segmentId = segment.id, startMs = segment.startMs, quote = segment.text
+                ))?.open())
+            }
+            assertNull(single.voiceSource(detail.highlights.single()))
+        }
+    }
+
     @Test fun singleRecordsAndOldSnapshotsKeepTheirOriginalIds() {
         val old = json.decodeFromString<RecordDetailSnapshot>(
             """{"id":"a","title":"改期","segments":[{"id":"S1","text":"周一"}]}"""

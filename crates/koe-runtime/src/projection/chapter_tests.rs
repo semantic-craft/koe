@@ -47,7 +47,7 @@ fn three_topics_five_chapters_keep_uncited_opening_and_final_correction() {
             .unwrap();
     }
     let minutes = summary(&spine, &[5, 2, 4]);
-    let view = StructuredMinutesDto::from_grounded(&minutes, &spine, true);
+    let view = StructuredMinutesDto::from_grounded(&minutes, &spine, true, false);
     assert_eq!(view.topics.len(), 3);
     assert_eq!(view.topics[0].citations, ["S5"]);
     assert_eq!(
@@ -64,7 +64,7 @@ fn three_topics_five_chapters_keep_uncited_opening_and_final_correction() {
         assert_eq!(chapter.start_ms, line.start_ms);
         assert!(!chapter.title.is_empty() && line.text.contains(&chapter.title));
     }
-    let meeting = StructuredMinutesDto::from_grounded(&minutes, &spine, false);
+    let meeting = StructuredMinutesDto::from_grounded(&minutes, &spine, false, true);
     assert_eq!(meeting.chapters.len(), 3);
     assert_eq!(meeting.chapters[0].segment_id, "S2");
     assert_eq!(meeting.chapters[0].title, "主题2");
@@ -80,7 +80,7 @@ fn two_topics_share_one_chapter_across_continuous_slices() {
         .append_segment("周三在北区。", 180_000, 181_000, "zh", "manual")
         .unwrap();
     let minutes = summary(&spine, &[1, 2]);
-    let view = StructuredMinutesDto::from_grounded(&minutes, &spine, true);
+    let view = StructuredMinutesDto::from_grounded(&minutes, &spine, true, false);
     assert_eq!(view.topics.len(), 2);
     assert_eq!(view.chapters.len(), 1);
     assert_eq!(view.chapters[0].segment_id, "S1");
@@ -102,7 +102,7 @@ fn missing_timing_unfinished_sentences_and_answers_do_not_create_boundaries() {
             .unwrap();
     }
     let minutes = summary(&spine, &[3, 5]);
-    let view = StructuredMinutesDto::from_grounded(&minutes, &spine, true);
+    let view = StructuredMinutesDto::from_grounded(&minutes, &spine, true, false);
     assert_eq!(view.chapters.len(), 1);
     assert_eq!(view.chapters[0].segment_id, "S1");
 }

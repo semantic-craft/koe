@@ -93,12 +93,25 @@ fn populate_rich_workspace(store: &mut ProductStore) {
                 }],
             )?;
             let sum_key = w.begin_analysis("rec-fresh", AnalysisStage::Summarizing)?;
-            let minutes = parse_meeting_minutes_json(
+            let minutes = koe_engine::minutes::parse_persisted_meeting_minutes_json(
                 r#"{"schemaVersion":2,"title":"Sprint Planning","overview":"We approved the release schedule with 80% coverage.","topics":[{"text":"Release schedule","summary":"Approved with 80% coverage.","sources":["S1"]}],"decisions":[{"text":"Approved release schedule","sources":["S1"]}],"actions":[{"text":"Send checklist","owner":"Alice","due":"tomorrow","sources":["S2"]}],"questions":[]}"#,
                 &w.record("rec-fresh").unwrap().aggregate.spine,
+                true,
             )
             .unwrap();
-            w.complete_summary(&sum_key, minutes)?;
+            // Restore the legacy fixture verbatim. "Alice will ..." is reported
+            // speech and cannot create a new personal commitment today.
+            let action = &minutes.actions[0];
+            let task = w.propose_item(ItemKind::Task, &action.claim, vec![SourceRef {
+                record_id: "rec-fresh".into(),
+                segment_id: seg2,
+            }])?;
+            w.complete_summary(&sum_key, minutes.clone())?;
+            assert!(w.record("rec-fresh").unwrap().aggregate.minutes.as_ref().unwrap().actions.is_empty());
+            let mut legacy = w.export_state();
+            legacy.items.iter_mut().find(|i| i.id == task).unwrap().due.clone_from(&action.due);
+            legacy.records[0].aggregate.minutes = Some(minutes);
+            *w = ProductWorkspace::restore(legacy)?;
 
             w.insert_record(
                 "rec-stale".into(),
