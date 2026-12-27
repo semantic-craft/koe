@@ -61,6 +61,8 @@ fun DeviceSheet(
     val today by store.today.collectAsStateWithLifecycle()
     val colors = KoeTheme.colors
     val isReleased = today.beanControlState == "released"
+    // A BLE link can exist before the recorder accepts device authentication.
+    val unauthenticated = device.phase == "connected" && !device.connected
 
     KoeModalSheet(onDismissRequest = onDismiss, modifier = modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -90,7 +92,11 @@ fun DeviceSheet(
                         modifier = Modifier.weight(1f, fill = false),
                     )
                     KoeBadge(
-                        text = if (isReleased) "已让出" else device.state,
+                        text = when {
+                            isReleased -> "已让出"
+                            unauthenticated -> "连接未完成"
+                            else -> device.state
+                        },
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         tint = when {
                             isReleased -> colors.textMuted
@@ -144,7 +150,13 @@ fun DeviceSheet(
             }
 
             val guide = device.guide
-            if (!device.connected) {
+            if (unauthenticated && !isReleased) {
+                Text(
+                    text = device.statusDetail,
+                    color = colors.textPrimary,
+                    fontSize = KoeFontSizes.sm,
+                )
+            } else if (!device.connected) {
                 val scanGuide = guide?.takeIf { it.mode == "connect_guide" }
                 val searching = device.phase != "disconnected" || device.transferPhase == "reconnecting"
                 val interrupted = device.transferPhase == "suspended"
@@ -303,7 +315,9 @@ fun DeviceSheet(
                         )
                     }
                 }
+            }
 
+            if (device.connected || (unauthenticated && !isReleased)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,

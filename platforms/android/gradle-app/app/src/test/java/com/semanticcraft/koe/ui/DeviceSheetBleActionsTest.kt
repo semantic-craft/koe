@@ -81,6 +81,22 @@ class DeviceSheetBleActionsTest {
     }
 
     @Test
+    fun unauthenticatedLinkShowsRuntimeReasonInsteadOfSuccessOrAnotherScan() {
+        val device = DeviceSnapshot.empty.copy(
+            connected = false, phase = "connected", state = "已连接", statusDetail = "录音豆未完成设备认证",
+        )
+        val store = HostSessionStore("/tmp/koe-auth", RecordingBridgeClient(
+            HostSnapshot.empty.copy(generation = 1, device = device),
+        ))
+        composeRule.setContent { KoeTheme { KoeRootScreen(store) } }
+        composeRule.onNodeWithText("录音豆连接未完成").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText(device.statusDetail).assertIsDisplayed()
+        composeRule.onNodeWithText("已连接").assertDoesNotExist()
+        composeRule.onNodeWithTag("device-connect-button").assertDoesNotExist()
+        composeRule.onNodeWithTag("device-control-release").assertIsDisplayed()
+    }
+
+    @Test
     fun interruptedDownloadAllowsReconnectButScanningDoesNotStartTwice() {
         val snapshot = HostSnapshot.empty.copy(generation = 1, device = DeviceSnapshot.empty.copy(
             busy = true, transferPhase = "suspended", progress = .35,

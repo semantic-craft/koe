@@ -71,6 +71,7 @@ internal fun DeviceStatusPill(
         isReleased -> "录音豆 已让出"
         connected && batteryPercent != null -> "录音豆已连接 · 电量 ${batteryPercent}%"
         connected -> "录音豆已连接"
+        phase == "connected" -> "录音豆连接未完成"
         device.transferPhase == "reconnecting" -> "录音豆重连中"
         phase == "scanning" -> "正在查找录音豆"
         phase != "disconnected" -> "录音豆 连接中"
