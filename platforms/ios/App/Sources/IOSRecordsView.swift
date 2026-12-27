@@ -160,11 +160,16 @@ struct IOSRecordsView: View {
             } else if filteredRecords.isEmpty {
                 ScrollView {
                     VStack(spacing: 12) {
-                        IOSEmptyState(
-                            icon: "tray",
-                            title: "暂无匹配记录",
-                            detail: "切换筛选条件，或在「今天」录音、取回设备里的录音。"
-                        )
+                        if store.records.isEmpty && query == IOSRecordListQuery() && store.device.showsOfflineTransfer {
+                            IOSOfflineTransferProgress(device: store.device)
+                                .padding(16)
+                        } else {
+                            IOSEmptyState(
+                                icon: "tray",
+                                title: "暂无匹配记录",
+                                detail: "切换筛选条件，或在「今天」录音、取回设备里的录音。"
+                            )
+                        }
                         if store.recordWindow.hasMore {
                             IOSRecordWindowFooter(window: store.recordWindow) {
                                 store.sendAsync(

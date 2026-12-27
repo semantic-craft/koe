@@ -70,31 +70,74 @@ final class IOSBluetoothTests: XCTestCase {
         try await withHost { store, _ in
             let sheet = IOSDeviceSheetView(store: store)
             store.send(.deviceDisconnect)
-            let scan = try XCTUnwrap(sheet.disconnectedScanButton)
-            XCTAssertEqual(scan.title, "扫描录音豆")
-            scan.action()
+            XCTAssertEqual(store.device.beanStatusLabel(released: false), "连接录音豆")
+            try sheet.inspect().find(button: "连接录音豆").tap()
             XCTAssertEqual(store.snapshot.device.phase, "scanning")
-            XCTAssertNil(store.snapshot.device.guide)
+            XCTAssertEqual(store.device.beanStatusLabel(released: false), "正在查找录音豆")
+            XCTAssertEqual(store.snapshot.device.guide?.mode, "connect_guide")
 
             store.send(.deviceRelease)
-            XCTAssertNil(sheet.disconnectedScanButton)
-            XCTAssertTrue(sheet.connectionHint.contains("用本机连接"))
-            store.send(.deviceOpenGuide)
-            let guide = try XCTUnwrap(store.snapshot.device.guide)
-            XCTAssertEqual(guide.mode, "connect_guide")
-            let connect = try XCTUnwrap(sheet.guidePrimaryButton(guide))
-            XCTAssertEqual(connect.title, guide.primaryLabel)
-            connect.action()
+            XCTAssertThrowsError(try sheet.inspect().find(button: "连接录音豆"))
+            try sheet.inspect().find(button: "用本机连接").tap()
             XCTAssertEqual(store.snapshot.device.phase, "scanning")
             XCTAssertEqual(store.snapshot.device.guide?.mode, "connect_guide")
 
             try connectBean(to: store)
-            XCTAssertNil(sheet.disconnectedScanButton)
+            XCTAssertThrowsError(try sheet.inspect().find(button: "连接录音豆"))
             let onboarding = try XCTUnwrap(store.snapshot.device.guide)
             XCTAssertEqual(onboarding.mode, "onboarding")
-            try XCTUnwrap(sheet.guidePrimaryButton(onboarding)).action()
+            try sheet.inspect().find(button: onboarding.primaryLabel).tap()
             XCTAssertEqual(store.snapshot.device.guide?.step, onboarding.step + 1)
             XCTAssertTrue(store.snapshot.device.connected)
+        }
+    }
+
+    func testConnectionGuideHasOneActionAndShowsWhereToRelease() async throws {
+        try await withHost { store, _ in
+            store.send(.deviceDisconnect)
+            let sheet = try IOSDeviceSheetView(store: store).inspect()
+            XCTAssertNoThrow(try sheet.find(text: "把录音豆放入充电仓，靠近手机。"))
+            XCTAssertNoThrow(try sheet.find(text: "找不到录音豆？短按充电仓下方的按钮。若已连到 Mac，请在 Koe 的「录音豆」菜单选「切回手机」。若连到了其他手机，请在那台手机上点「让出控制权」。"))
+            XCTAssertThrowsError(try sheet.find(button: "连接引导"))
+            try sheet.find(button: "连接录音豆").tap()
+            let scanning = try IOSDeviceSheetView(store: store).inspect()
+            XCTAssertTrue(try scanning.find(button: "正在查找录音豆").isDisabled())
+        }
+    }
+
+    func testSuspendedDownloadCanReconnectAndAuthFailureIsNotSuccess() async throws {
+        try await withHost { store, _ in
+            let suspended = #"{"phase":"disconnected","state":"未连接","connected":false,"busy":true,"transferPhase":"suspended"}"#
+            store.device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(suspended.utf8))
+            let sheet = try IOSDeviceSheetView(store: store).inspect()
+            XCTAssertFalse(try sheet.find(button: "重新连接").isDisabled())
+            let linked = #"{"phase":"connected","state":"已连接","connected":false,"busy":false,"statusDetail":"请确认配对"}"#
+            store.device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(linked.utf8))
+            XCTAssertEqual(store.device.beanStatusLabel(released: false), "录音豆连接未完成")
+            let waiting = try IOSDeviceSheetView(store: store).inspect()
+            XCTAssertNoThrow(try waiting.find(text: "连接未完成"))
+            XCTAssertNoThrow(try waiting.find(text: "请确认配对"))
+            XCTAssertThrowsError(try waiting.find(button: "连接录音豆"))
+        }
+    }
+
+    func testFirstDownloadShowsBatteryAndSubPercentProgressWithoutChangingServices() async throws {
+        try await withHost { store, _ in
+            let json = """
+            {"phase":"connected","state":"已连接","connected":true,"batteryPercent":85,"busy":true,
+             "transferPhase":"pulling_offline","progress":0.004,"files":[{"id":1,"title":"朗读","durationMs":3548000,"downloading":true}]}
+            """
+            store.device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(json.utf8))
+            let original = store.settings.provider
+            var opened = false
+            let sheet = try IOSDeviceSheetView(store: store, onOpenSettings: { opened = true }).inspect()
+            XCTAssertEqual(store.device.beanStatusLabel(released: false), "录音豆已连接 · 电量 85%")
+            XCTAssertEqual(store.device.beanStatusLabel(released: true), "录音豆 已让出")
+            XCTAssertNoThrow(try sheet.find(text: "不足 1%"))
+            XCTAssertNoThrow(try IOSRecordsView(store: store, onSelectRecord: { _ in }).inspect().find(text: "不足 1%"))
+            try sheet.find(button: "去设置").tap()
+            XCTAssertTrue(opened)
+            XCTAssertEqual(store.settings.provider, original)
         }
     }
 
@@ -108,6 +151,8 @@ final class IOSBluetoothTests: XCTestCase {
             """
             store.device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(json.utf8))
             let sheet = try IOSDeviceSheetView(store: store).inspect()
+            XCTAssertNoThrow(try sheet.find(text: "正在取回录音 · " + TimeLabel.duration(3600000)))
+            XCTAssertNoThrow(try sheet.find(text: "25%"))
             let pending = try sheet.find(button: "取回")
             XCTAssertFalse(pending.isDisabled())
             XCTAssertTrue(try sheet.find(button: "取回中").isDisabled())
@@ -132,16 +177,15 @@ final class IOSBluetoothTests: XCTestCase {
     func testOfflineRecoveryHidesBothScanActions() async throws {
         try await withHost { store, _ in
             store.send(.deviceOpenGuide)
-            let guide = try XCTUnwrap(store.snapshot.device.guide)
             let recovery = """
             {"state":"正在重新连接","statusDetail":"连接后将继续取回离线录音。","connected":false,
              "busy":true,"transferPhase":"reconnecting","files":[{"id":3,"title":"会议","durationMs":60000,"queued":true}]}
             """
             store.device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(recovery.utf8))
             let recovering = IOSDeviceSheetView(store: store)
-            XCTAssertNil(recovering.disconnectedScanButton)
-            XCTAssertNil(recovering.guidePrimaryButton(guide))
-            XCTAssertTrue(try recovering.inspect().find(button: "连接引导").isDisabled())
+            XCTAssertThrowsError(try recovering.inspect().find(button: "连接录音豆"))
+            XCTAssertThrowsError(try recovering.inspect().find(button: "连接引导"))
+            XCTAssertThrowsError(try recovering.inspect().find(viewWithAccessibilityIdentifier: "device-guide-next"))
             XCTAssertNoThrow(try recovering.inspect().find(viewWithAccessibilityIdentifier: "transfer-progress"))
         }
     }

@@ -1,46 +1,25 @@
 appId: com.semanticcraft.koe.ios
 ---
 - extendedWaitUntil:
-    visible:
-      id: "device-status-pill"
+    visible: {id: "device-status-pill"}
     timeout: 15000
-- tapOn:
-    id: "device-status-pill"
-- scrollUntilVisible:
-    element: {id: "device-guide-open"}
-    direction: DOWN
-- tapOn: {id: "device-guide-open"}
-- scrollUntilVisible:
-    element: {id: "device-guide-next"}
-    direction: DOWN
-- tapOn: {id: "device-guide-next"}
-- assertVisible: "重新扫描"
-- scrollUntilVisible:
-    element: {id: "device-sheet-close"}
-    direction: UP
+- tapOn: {id: "device-status-pill"}
 - assertVisible: "未连接"
+- assertVisible: {id: "device-connect-button"}
+- assertVisible: ".*切回手机.*"
+- assertNotVisible: {id: "device-guide-open"}
+- takeScreenshot: disconnected_before_scan
+- tapOn: {id: "device-connect-button"}
+- assertVisible: "重新扫描"
+- assertVisible: "这台设备不支持蓝牙连接。"
+- assertNotVisible: {id: "device-connect-button"}
 - takeScreenshot: connect_guide_after_scan
-- tapOn:
-    id: "device-sheet-close"
+- tapOn: {id: "device-sheet-close"}
 - assertVisible: "这台设备不支持蓝牙连接。"
 - tapOn: "知道了"
-- tapOn:
-    id: "device-status-pill"
-- scrollUntilVisible:
-    element: {id: "device-guide-close"}
-    direction: DOWN
-- tapOn: {id: "device-guide-close"}
-- scrollUntilVisible:
-    element: "扫描录音豆"
-    direction: UP
-- tapOn: "扫描录音豆"
-- scrollUntilVisible:
-    element: {id: "device-sheet-close"}
-    direction: UP
+- tapOn: {id: "device-status-pill"}
+- tapOn: {id: "device-guide-next"}
 - assertVisible: "未连接"
-- assertNotVisible: "重新扫描"
-- takeScreenshot: disconnected_after_scan
-- tapOn:
-    id: "device-sheet-close"
+- assertVisible: "重新扫描"
 - assertVisible: "这台设备不支持蓝牙连接。"
 - takeScreenshot: simulator_bluetooth_error
