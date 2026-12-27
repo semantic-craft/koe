@@ -1811,11 +1811,19 @@ fn voice_note_detail_maps_duplicate_sentence_ids_and_uses_current_edition() {
     assert!(physical["segments"][0].get("recordId").is_none());
     let mut revised = minutes;
     revised.overview = "先整理表格。再发给同事。".into();
+    revised.topics[0].citations = vec![
+        koe_engine::domain::SegmentId::new(1).unwrap(),
+        koe_engine::domain::SegmentId::new(2).unwrap(),
+    ];
     publish_projected_note(&mut runtime, "head", version, &revised);
     let refreshed = dispatch(&mut runtime, json!({"type":"select_record","recordId":"head"}));
     let detail = &refreshed["detail"];
+    assert_eq!(detail["structuredMinutes"]["overviewPoints"], json!([]));
+    assert_eq!(detail["summary"][0]["title"], "摘要");
+    assert_eq!(detail["summary"][0]["text"], "先整理表格。再发给同事。");
+    assert_eq!(detail["summary"][0]["sources"], json!([]));
     for (index, record, ms) in [(0usize, "head", 0), (1, "tail", 5000)] {
-        let source = &detail["summary"][index]["sources"][0];
+        let source = &detail["summary"][1]["sources"][index];
         assert_eq!(source["recordId"], record);
         assert_eq!(source["segmentId"], "S1");
         assert_eq!(source["recordingStartMs"], 0);

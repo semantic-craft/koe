@@ -22,7 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 const NOW: u64 = 1_800_000_000;
 const TEST_KEY: &str = "local-wire-fixture-key";
 const DECISION: &str = "We decided to keep the daily memory homepage.";
-const ACTION: &str = "I will send the prototype to Mina tomorrow.";
+const ACTION: &str = "Mina will send the prototype tomorrow.";
 
 struct Sandbox(PathBuf, #[allow(dead_code)] TestDir);
 impl Sandbox {
@@ -164,7 +164,7 @@ fn check_import_summary(case: bool) {
         "schemaVersion":2,"title":"Daily memory homepage","overview":DECISION,
         "topics":[{"text":"Daily memory homepage","summary":DECISION,"sources":["S1"]}],
         "decisions":[{"text":DECISION,"sources":["S1"]}],
-        "actions":[{"text":ACTION,"due":"tomorrow","sources":["S2"]}],
+        "actions":[{"text":ACTION,"owner":"Mina","due":"tomorrow","sources":["S2"]}],
         "questions":[],"terms":[],"reviewItems":[]
     })
     .to_string();
@@ -632,7 +632,7 @@ fn cloud_empty_transcript_settles_to_no_speech_without_error_or_summary_and_allo
         "schemaVersion":2,"title":"Daily memory homepage","overview":DECISION,
         "topics":[{"text":"Daily memory homepage","summary":DECISION,"sources":["S1"]}],
         "decisions":[{"text":DECISION,"sources":["S1"]}],
-        "actions":[{"text":ACTION,"due":"tomorrow","sources":["S2"]}],
+        "actions":[{"text":ACTION,"owner":"Mina","due":"tomorrow","sources":["S2"]}],
         "questions":[],"terms":[],"reviewItems":[]
     })
     .to_string();
@@ -971,7 +971,7 @@ fn queued_filetrans_batch_runs_three_in_parallel_starts_fourth_on_completion_and
         "schemaVersion":2,"title":"Daily memory homepage","overview":DECISION,
         "topics":[{"text":"Daily memory homepage","summary":DECISION,"sources":["S1"]}],
         "decisions":[{"text":DECISION,"sources":["S1"]}],
-        "actions":[{"text":ACTION,"due":"tomorrow","sources":["S2"]}],
+        "actions":[{"text":ACTION,"owner":"Mina","due":"tomorrow","sources":["S2"]}],
         "questions":[],"terms":[],"reviewItems":[]
     })
     .to_string();

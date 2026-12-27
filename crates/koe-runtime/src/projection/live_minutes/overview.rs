@@ -3,9 +3,21 @@
 use koe_engine::domain::{MeetingMinutes, SegmentId, UtteranceSpine};
 use std::collections::HashMap;
 
+fn split_ascii_period(mut text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    while let Some(pos) = text.find(". ") {
+        if let Some(head) = text.get(..=pos) {
+            parts.push(head);
+        }
+        text = text.get(pos + 2..).unwrap_or("");
+    }
+    parts.push(text);
+    parts
+}
+
 fn sentences(text: &str) -> impl Iterator<Item = &str> {
     text.split_inclusive(['。', '！', '？', '!', '?', '；', ';', '\n'])
-        .flat_map(|s| s.split(". "))
+        .flat_map(split_ascii_period)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }

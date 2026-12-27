@@ -451,3 +451,98 @@ fn split_responses_and_replacement_drafts() {
     w.complete_summary(&key, replacement).unwrap();
     assert!(w.items().is_empty());
 }
+
+#[test]
+fn non_meeting_modes_omit_overview_points_and_english_meeting_verifies_commitments() {
+    let dir = Sandbox::new("mode-scoped-overview-and-en-meeting");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.commit(|w| {
+        w.insert_record(
+            "short-note".into(),
+            "购物".into(),
+            RecordOrigin::Microphone,
+            0,
+            NOW,
+            3_000,
+        )?;
+        w.set_record_mode("short-note", RecordMode::QuickNote)?;
+        w.append_transcript("short-note", "订书。", 0, 2_000, "synthetic")?;
+        let key = w.begin_analysis("short-note", AnalysisStage::Summarizing)?;
+        let note_minutes = parse_meeting_minutes_json(
+            r#"{"schemaVersion":2,"title":"购物","overview":"订书","topics":[],"decisions":[],"actions":[{"text":"联系书店","owner":"我","due":"明天","sources":["S1"]}],"questions":[]}"#,
+            &w.record("short-note").unwrap().aggregate.spine,
+        )
+        .unwrap();
+        w.complete_summary(&key, note_minutes)?;
+
+        w.insert_record(
+            "day-slice".into(),
+            "全天".into(),
+            RecordOrigin::Bean,
+            1,
+            NOW,
+            60_000,
+        )?;
+        w.set_record_mode("day-slice", RecordMode::AllDay)?;
+        w.append_transcript("day-slice", "上午完成接口联调。", 0, 5_000, "synthetic")?;
+        let day_key = w.begin_analysis("day-slice", AnalysisStage::Summarizing)?;
+        let day_minutes = parse_meeting_minutes_json(
+            r#"{"schemaVersion":2,"title":"全天记录","overview":"归纳上午联调进展","topics":[{"text":"联调","summary":"上午完成接口联调","sources":["S1"]}],"decisions":[],"actions":[],"questions":[]}"#,
+            &w.record("day-slice").unwrap().aggregate.spine,
+        )
+        .unwrap();
+        w.complete_summary(&day_key, day_minutes)?;
+
+        meeting(
+            w,
+            "en-meeting",
+            &[
+                ("Bob", "We approved the release schedule."),
+                ("Alice", "I will send the prototype to Mina tomorrow."),
+                ("Bob", "Send the prototype to Mina will not be delayed."),
+            ],
+        );
+        let en_key = w.begin_analysis("en-meeting", AnalysisStage::Summarizing)?;
+        let en_minutes = parse_meeting_minutes_json(
+            r#"{"schemaVersion":2,"title":"Release Sync","overview":"We approved the release schedule. I will send the prototype to Mina tomorrow.","topics":[{"text":"Schedule","summary":"We approved the release schedule.","sources":["S1"]}],"decisions":[{"text":"We approved the release schedule","sources":["S1"]}],"actions":[{"text":"Send the prototype to Mina","owner":"Alice","due":"tomorrow","sources":["S2"]}],"questions":[]}"#,
+            &w.record("en-meeting").unwrap().aggregate.spine,
+        )
+        .unwrap();
+        w.complete_summary(&en_key, en_minutes)?;
+        Ok(())
+    })
+    .unwrap();
+
+    for (id, expected_overview) in [("short-note", "订书"), ("day-slice", "归纳上午联调进展")]
+    {
+        let detail = rt.record_detail_json(id).unwrap();
+        assert_eq!(detail["structuredMinutes"]["overviewPoints"], json!([]));
+        assert_eq!(detail["summary"][0]["title"], "摘要");
+        assert_eq!(detail["summary"][0]["text"], expected_overview);
+        assert!(!detail["summary"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("待核"));
+    }
+    let short_detail = rt.record_detail_json("short-note").unwrap();
+    assert_eq!(
+        short_detail["structuredMinutes"]["actions"][0]["owner"],
+        "我"
+    );
+
+    let en_detail = rt.record_detail_json("en-meeting").unwrap();
+    assert_eq!(
+        en_detail["structuredMinutes"]["overviewPoints"],
+        json!([
+            {"text":"We approved the release schedule.","owner":null,"due":null,"citations":["S1"]},
+            {"text":"I will send the prototype to Mina tomorrow.","owner":null,"due":null,"citations":["S2"]}
+        ])
+    );
+    assert_eq!(
+        en_detail["structuredMinutes"]["actions"],
+        json!([
+            {"text":"Send the prototype to Mina","owner":"Alice","due":"tomorrow","citations":["S2"]}
+        ])
+    );
+    assert_eq!(en_detail["structuredMinutes"]["questions"], json!([]));
+}

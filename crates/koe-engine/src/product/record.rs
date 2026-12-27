@@ -668,7 +668,9 @@ impl ProductWorkspace {
         }
         validate_minutes_grounding(&minutes, snapshot)
             .map_err(|_| ProductError::InvalidEvidence)?;
-        crate::minutes::review_actions(&mut minutes, snapshot, record.mode == RecordMode::Meeting);
+        if record.mode == RecordMode::Meeting {
+            crate::minutes::review_actions(&mut minutes, snapshot);
+        }
         // Older stores may still contain proposals from an invalidated summary.
         record.retire_stale_note_candidates(&mut self.items);
         record.aggregate.minutes = Some(minutes);
@@ -718,11 +720,9 @@ impl ProductWorkspace {
         if record.content_revision != key.input_revision {
             return Err(ProductError::StaleRequest);
         }
-        crate::minutes::review_actions(
-            &mut minutes,
-            &record.aggregate.spine,
-            record.mode == RecordMode::Meeting,
-        );
+        if record.mode == RecordMode::Meeting {
+            crate::minutes::review_actions(&mut minutes, &record.aggregate.spine);
+        }
         if record.completed_request.as_ref() == Some(key)
             && matches!(record.analysis, AnalysisState::Ready { .. })
         {

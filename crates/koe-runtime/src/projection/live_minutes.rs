@@ -103,19 +103,28 @@ impl StructuredMinutesDto {
                     record.origin,
                     RecordOrigin::Microphone | RecordOrigin::Bean | RecordOrigin::ImportedAudio
                 ));
-        Ok(Self::from_grounded(minutes, spine, voice_note))
+        let meeting_overview = !whole_voice_note && record.mode == RecordMode::Meeting;
+        Ok(Self::from_grounded(
+            minutes,
+            spine,
+            voice_note,
+            meeting_overview,
+        ))
     }
 
-    fn from_grounded(minutes: &MeetingMinutes, spine: &UtteranceSpine, voice_note: bool) -> Self {
+    fn from_grounded(
+        minutes: &MeetingMinutes,
+        spine: &UtteranceSpine,
+        voice_note: bool,
+        meeting_overview: bool,
+    ) -> Self {
         let chapters = if voice_note {
             spine.transcript_chapters()
         } else {
             minutes.derive_chapters(spine)
         };
-        Self {
-            title: minutes.title.clone(),
-            overview: minutes.overview.clone(),
-            overview_points: overview_points(minutes, spine)
+        let overview_points = if meeting_overview {
+            overview_points(minutes, spine)
                 .into_iter()
                 .map(|(sentence, ids)| StructuredPointDto {
                     text: overview_label(sentence, ids.is_empty()),
@@ -123,7 +132,14 @@ impl StructuredMinutesDto {
                     due: None,
                     citations: citation_ids(&ids),
                 })
-                .collect(),
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            title: minutes.title.clone(),
+            overview: minutes.overview.clone(),
+            overview_points,
             chapters: chapters.into_iter().map(Into::into).collect(),
             topics: minutes.topics.iter().map(Into::into).collect(),
             decisions: structured_points(&minutes.decisions),
@@ -620,18 +636,27 @@ impl KoeRuntime {
                 .collect()
         };
         let mut sections = Vec::new();
-        for (sentence, ids) in overview_points(minutes, &aggregate.spine) {
-            let mut links = sources(&ids);
-            // A live prefix can lag new appends. Only show evidence matched
-            // again on the current transcript, never a cached prefix link.
-            if links.len() != ids.len() {
-                links.clear();
+        if read.is_none() && record.mode == RecordMode::Meeting {
+            for (sentence, ids) in overview_points(minutes, &aggregate.spine) {
+                let mut links = sources(&ids);
+                // A live prefix can lag new appends. Only show evidence matched
+                // again on the current transcript, never a cached prefix link.
+                if links.len() != ids.len() {
+                    links.clear();
+                }
+                sections.push(SummarySection {
+                    imported: false,
+                    title: "摘要".to_owned(),
+                    text: overview_label(sentence, links.is_empty()),
+                    sources: links,
+                });
             }
+        } else if !minutes.overview.is_empty() {
             sections.push(SummarySection {
                 imported: false,
                 title: "摘要".to_owned(),
-                text: overview_label(sentence, links.is_empty()),
-                sources: links,
+                text: minutes.overview.clone(),
+                sources: Vec::new(),
             });
         }
         sections.extend(minutes.topics.iter().map(|topic| SummarySection {

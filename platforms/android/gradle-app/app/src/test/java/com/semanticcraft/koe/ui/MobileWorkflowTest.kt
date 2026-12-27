@@ -106,6 +106,23 @@ class MobileWorkflowTest {
         assertTrue(bridge.dispatchedCommands.all { it["type"]?.jsonPrimitive?.content == "open_voice_source" })
     }
 
+    @Test
+    fun rustQuickNoteEmptyOverviewPointsSuppressesDuplicateOverview() {
+        val minutes = HostJson.json.decodeFromString<StructuredMinutesSnapshot>(
+            """{"title":"随录","overview":"提交发票","overviewPoints":[],"chapters":[],
+               "topics":[{"title":"发票","summary":"提交发票","citations":["S1"],"points":[]}],
+               "decisions":[],"actions":[],"questions":[]}"""
+        )
+        val quickNote = detail.copy(
+            title = "随录", mode = "quick_note", structuredMinutes = minutes, highlights = emptyList(),
+            segments = listOf(SegmentSnapshot("S1", "记得交票。", timed = false)),
+        )
+        val store = store(fixture.copy(detail = quickNote, tasks = emptyList(), memories = emptyList()))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, quickNote.id) } }
+        ui.onAllNodesWithText("提交发票").assertCountEquals(1)
+        ui.onNodeWithText("待核", substring = true).assertDoesNotExist()
+    }
+
     @Test fun joinedReplayChecksCurrentFocusVersionAndPhysicalAsset() {
         val joined = joinedDetail()
         val player = fixture.playback.copy(recordId = "part-b")

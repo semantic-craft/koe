@@ -39,18 +39,29 @@ import Testing
     }
     #expect(detail.excerpt(claim: "无据", citations: ["S2", "S99"]) == nil)
     #expect(detail.excerpt(claim: "无据", citations: []) == nil)
-    if let path = ProcessInfo.processInfo.environment["KOE_MINUTES_PREVIEW"] {
-        let view = VStack {
-            ReadingOutline(minutes: minutes, detail: detail) { _, _ in }
-        }.padding().frame(width: 620).background(.white).environment(\.colorScheme, .light)
-        let host = NSHostingView(rootView: view)
-        host.frame.size = host.fittingSize
-        host.layoutSubtreeIfNeeded()
-        host.displayIfNeeded()
-        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-        host.cacheDisplay(in: host.bounds, to: bitmap)
-        let png = try #require(bitmap.representation(using: .png, properties: [:]))
-        try png.write(to: URL(fileURLWithPath: path))
-    }
+    let host = NSHostingView(rootView: ReadingOutline(minutes: minutes, detail: detail) { _, _ in }.frame(width: 620))
+    host.frame.size = host.fittingSize
+    host.layoutSubtreeIfNeeded()
+    #expect(host.fittingSize.height > 0)
+}
+
+@Test func rustQuickNoteEmptyOverviewPointsPreservesShortOriginalAndSuppressesDuplicates() throws {
+    let shortMinutes = try JSONDecoder().decode(StructuredMinutesSnapshot.self, from: Data("""
+        {"title":"购物","overview":"订书","overviewPoints":[],"chapters":[],"topics":[],"decisions":[],"actions":[],"questions":[]}
+        """.utf8))
+    var shortNote = RecordDetailSnapshot(
+        id: "r1", title: "购物", createdAtEpochSec: 0, durationMs: 0, source: "导入", status: "完成",
+        mode: "quick_note",
+        segments: [SegmentSnapshot(id: "S1", text: "订书。", startMs: 0, endMs: 0, timed: false)],
+        summary: [], highlights: []
+    )
+    shortNote.structuredMinutes = shortMinutes
+    #expect(shortNote.shortOriginal == "订书。")
+
+    let actionMinutes = try JSONDecoder().decode(StructuredMinutesSnapshot.self, from: Data("""
+        {"title":"购物","overview":"订书","overviewPoints":[],"chapters":[],"topics":[],"decisions":[],
+         "actions":[{"text":"订书","citations":["S1"]}],"questions":[]}
+        """.utf8))
+    #expect(actionMinutes.sections(recordTitle: "购物").map(\.heading) == ["行动"])
 }
 #endif
