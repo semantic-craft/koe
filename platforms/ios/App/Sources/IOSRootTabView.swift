@@ -25,6 +25,7 @@ struct IOSRootTabView: View {
     @State private var dismissedNotice: String?
     @State private var showingDeviceSheet = false
     @State private var showingSettingsSheet = false
+    @State private var openSettingsAfterDevice = false
     @State private var pendingDiagnosticsExport = false
 
     private var tabSelection: Binding<IOSAppTab> {
@@ -110,9 +111,16 @@ struct IOSRootTabView: View {
         }
         .onChange(of: store.navigation.notice) { dismissedNotice = nil }
         .tint(IOSColors.brand)
-        .sheet(isPresented: $showingDeviceSheet) {
-            IOSDeviceSheetView(store: store, onOpenRecord: openRecordInCurrentTab)
-                .tint(IOSColors.brand)
+        .sheet(isPresented: $showingDeviceSheet, onDismiss: {
+            if openSettingsAfterDevice {
+                openSettingsAfterDevice = false
+                showingSettingsSheet = true
+            }
+        }) {
+            IOSDeviceSheetView(store: store, onOpenRecord: openRecordInCurrentTab, onOpenSettings: {
+                openSettingsAfterDevice = true
+            })
+            .tint(IOSColors.brand)
         }
         .sheet(isPresented: $showingSettingsSheet, onDismiss: {
             if pendingDiagnosticsExport {
@@ -168,14 +176,7 @@ struct IOSRootTabView: View {
     private var deviceStatusPill: some View {
         let device = store.device
         let isReleased = store.today.beanControlState == "released"
-        let pillLabel: String = {
-            if isReleased { return "录音豆 已让出" }
-            if device.connected, let battery = device.batteryPercent {
-                return "录音豆 \(battery)%"
-            }
-            if device.connected { return "录音豆 已连接" }
-            return "录音豆"
-        }()
+        let pillLabel = device.beanStatusLabel(released: isReleased)
         let dotColor: Color = {
             if isReleased { return IOSColors.textMuted }
             if device.connected { return IOSColors.success }
@@ -198,11 +199,17 @@ struct IOSRootTabView: View {
             Circle()
                 .fill(dotColor)
                 .frame(width: 7, height: 7)
-            Text(label)
-                .font(IOSFonts.captionSemibold)
-                .foregroundStyle(IOSColors.textPrimary)
-                .monospacedDigit()
-                .lineLimit(1)
+            ViewThatFits(in: .horizontal) {
+                Text(label).fixedSize()
+                if store.device.connected && store.today.beanControlState != "released" {
+                    Text("录音豆已连接").fixedSize()
+                }
+                Text(label).minimumScaleFactor(0.75)
+            }
+            .font(IOSFonts.captionSemibold)
+            .foregroundStyle(IOSColors.textPrimary)
+            .monospacedDigit()
+            .lineLimit(1)
         }
         if #available(iOS 26, *) {
             content
