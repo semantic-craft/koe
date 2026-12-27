@@ -94,6 +94,27 @@ fn file_upload_is_blocked(automatic: bool) {
 }
 
 #[test]
+fn android_local_only_explains_cloud_consent_without_offering_apple() {
+    let (dir, mut runtime, listener) = setup();
+    let metadata = dispatch(
+        &mut runtime,
+        json!({"type":"sync_app_metadata","version":"2.9.0","build":"101","platform":"android"}),
+    );
+    assert_eq!(metadata["platform"]["id"], "android");
+    policy(&mut runtime, "local_only");
+    let id = imported(&mut runtime, &dir.0);
+    runtime.processing.test_auto_transcribe_insert(id);
+    runtime.drive_analysis_queue();
+    let state = runtime.snapshot(NOW);
+    let error = state["error"].as_str().unwrap();
+    assert!(!error.contains("Apple"), "{error}");
+    assert!(error.contains("音频只留本机"));
+    assert!(error.contains("语音识别"));
+    assert!(error.contains("允许将录音音频上传到云端"));
+    assert_no_connection(&listener);
+}
+
+#[test]
 fn local_only_blocks_manual_file_upload() {
     file_upload_is_blocked(false);
 }
