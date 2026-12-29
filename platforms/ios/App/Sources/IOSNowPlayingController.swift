@@ -72,7 +72,7 @@ final class IOSNowPlayingController {
         var rate: Double
         var isPlaying: Bool { rate > 0 }
 
-        init?(_ snapshot: HostSnapshot, speed: PlaybackSpeed) {
+        init?(_ snapshot: HostSnapshot) {
             let playback = snapshot.playback
             guard let id = playback.recordId else { return nil }
             let detail = snapshot.detail.flatMap { $0.id == id ? $0 : nil }
@@ -87,7 +87,7 @@ final class IOSNowPlayingController {
                 durationSeconds = Double(durationMs) / 1000
             }
             positionMs = playback.positionMs
-            rate = playback.isPlaying ? Double(speed.rawValue) : 0
+            rate = playback.isPlaying ? Double(PlaybackSpeed.nearest(playback.rate).rawValue) : 0
         }
 
         var dictionary: [String: Any] {
@@ -99,29 +99,19 @@ final class IOSNowPlayingController {
     }
 
     private let center: any IOSMediaCenter
-    private let preferences: PlaybackPreferences
-    private var speedObserver: NotificationToken?
     private let refreshPosition: () -> Void
     private let send: (HostCommand) -> Void
     private var targets: [IOSRemoteCommand: Any] = [:]
     private var info: Info?
     private var isShutdown = false
 
-    init(center: any IOSMediaCenter, preferences: PlaybackPreferences = .shared,
+    init(center: any IOSMediaCenter,
          refreshPosition: @escaping () -> Void = {},
          send: @escaping (HostCommand) -> Void) {
         self.center = center
-        self.preferences = preferences
         self.refreshPosition = refreshPosition
         self.send = send
         center.nowPlayingInfo = nil
-        speedObserver = preferences.observeSpeed { [weak self] in
-            guard let self, info?.isPlaying == true else { return }
-            let rate = Double(self.preferences.speed.rawValue)
-            guard info?.rate != rate else { return }
-            info?.rate = rate
-            self.center.nowPlayingInfo = info?.dictionary
-        }
         for command in IOSRemoteCommand.allCases {
             center.setEnabled(false, for: command)
             targets[command] = center.addTarget(for: command) { [weak self] seconds in
@@ -132,7 +122,7 @@ final class IOSNowPlayingController {
 
     func sync(_ snapshot: HostSnapshot) {
         guard !isShutdown else { return }
-        let next = Info(snapshot, speed: preferences.speed)
+        let next = Info(snapshot)
         guard next != info else { return }
         if (next == nil) != (info == nil) {
             for command in IOSRemoteCommand.allCases { center.setEnabled(next != nil, for: command) }
@@ -165,7 +155,6 @@ final class IOSNowPlayingController {
     func shutdown() {
         guard !isShutdown else { return }
         isShutdown = true
-        speedObserver = nil
         info = nil
         center.nowPlayingInfo = nil
         for (command, token) in targets {

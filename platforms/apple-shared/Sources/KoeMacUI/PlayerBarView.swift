@@ -115,8 +115,13 @@ public struct PlayerBarView: View {
                     .monospacedDigit()
                     .foregroundStyle(AppColors.textSecondary)
 
-                Button { preferences.cycleSpeed() } label: {
-                    Text(preferences.speed.label)
+                let currentSpeed = PlaybackSpeed.nearest(playback.rate)
+                Button {
+                    let next = currentSpeed.next
+                    preferences.speed = next
+                    store.send(.setPlaybackRate(rate: next.rawValue))
+                } label: {
+                    Text(currentSpeed.label)
                         .font(.system(size: AppFontSizes.xs, weight: .medium))
                         .frame(width: 44, height: 24)
                         .background(AppColors.bgSubtle, in: Capsule())
@@ -132,6 +137,7 @@ public struct PlayerBarView: View {
             .overlay(alignment: .top) { Rectangle().fill(AppColors.border).frame(height: 1) }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(KoeAccessibilityID.Player.bar)
+            .onAppear { preferences.restoreIfNeeded(to: store) }
             .onDisappear { scrubbingMs = nil }
         }
     }

@@ -37,10 +37,6 @@ struct PlaybackSpeedTests {
 
     @Test func readyPlayerTracksSpeedWithoutRestartingPausedAudio() async throws {
         let suite = UUID().uuidString
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let preferences = PlaybackPreferences(defaults: defaults)
-        preferences.speed = .x15
         let root = URL.temporaryDirectory.appendingPathComponent(suite)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -58,11 +54,13 @@ struct PlaybackSpeedTests {
         let store = HostSessionStore(workspacePath: root.path)
         defer { store.shutdown() }
         store.send(.importFile(path: url.path))
+        store.send(.setPlaybackRate(rate: 1.5))
         store.send(.playback(isPlaying: true))
         try #require(store.playback.isPlaying)
+        #expect(store.playback.rate == 1.5)
         let player = AVPlayer()
         player.isMuted = true
-        let playback = NativePlayback(player: player, preferences: preferences)
+        let playback = NativePlayback(player: player)
         playback.store = store
         defer { playback.stop() }
         playback.tick()
@@ -73,11 +71,13 @@ struct PlaybackSpeedTests {
         }
         try #require(player.currentItem?.status == .readyToPlay)
         #expect(player.rate == 1.5)
-        preferences.cycleSpeed()
+        store.send(.setPlaybackRate(rate: 2.0))
+        playback.tick()
         #expect(player.rate == 2)
         store.send(.playback(isPlaying: false))
         playback.tick()
-        preferences.cycleSpeed()
+        store.send(.setPlaybackRate(rate: 1.0))
+        playback.tick()
         #expect(player.rate == 0)
     }
 }

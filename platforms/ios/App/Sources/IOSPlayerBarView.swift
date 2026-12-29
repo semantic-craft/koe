@@ -68,8 +68,13 @@ struct IOSPlayerBarView: View {
                         }
                     }
 
-                    Button { preferences.cycleSpeed() } label: {
-                        Text(preferences.speed.label)
+                    let currentSpeed = PlaybackSpeed.nearest(playback.rate)
+                    Button {
+                        let next = currentSpeed.next
+                        preferences.speed = next
+                        store.send(.setPlaybackRate(rate: next.rawValue))
+                    } label: {
+                        Text(currentSpeed.label)
                             .font(IOSFonts.captionSemibold)
                             .foregroundStyle(IOSColors.brand)
                             .frame(minWidth: 52, minHeight: 28)
@@ -112,6 +117,7 @@ struct IOSPlayerBarView: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("ios-player-bar")
+            .onAppear { preferences.restoreIfNeeded(to: store) }
             .onDisappear { scrubbingMs = nil }
         }
     }

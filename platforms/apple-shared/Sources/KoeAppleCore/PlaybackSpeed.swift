@@ -32,13 +32,11 @@ public final class PlaybackPreferences {
     public static let shared = PlaybackPreferences()
     private let defaults: UserDefaults
     private let key: String
-    private let changes = NotificationCenter()
-    private let speedChanged = Notification.Name("koe.playback.speedChanged")
+    private var didRestore = false
 
     public var speed: PlaybackSpeed {
         didSet {
             defaults.set(speed.rawValue, forKey: key)
-            if speed != oldValue { changes.post(name: speedChanged, object: nil) }
         }
     }
 
@@ -50,11 +48,12 @@ public final class PlaybackPreferences {
 
     public func cycleSpeed() { speed = speed.next }
 
-    public func observeSpeed(_ action: @escaping @MainActor @Sendable () -> Void) -> NotificationToken {
-        let token = changes.addObserver(forName: speedChanged, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { action() }
+    public func restoreIfNeeded(to store: HostSessionStore) {
+        guard !didRestore else { return }
+        didRestore = true
+        if speed != .x1, PlaybackSpeed.nearest(store.playback.rate) == .x1 {
+            store.send(.setPlaybackRate(rate: speed.rawValue))
         }
-        return NotificationToken(center: changes, token: token)
     }
 
     public nonisolated static func clampedSeek(positionMs: UInt64, deltaMs: Int64, durationMs: UInt64) -> UInt64 {
