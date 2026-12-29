@@ -20,6 +20,108 @@ final class IOSDetailWorkflowTests: XCTestCase {
         try? FileManager.default.removeItem(at: directory)
     }
 
+    private func loadMeeting(phase: String = "recording", stale: Bool = false) throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ios-rich-snapshot", withExtension: "json"))
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        var capture = try XCTUnwrap(json["activeCapture"] as? [String: Any])
+        capture["phase"] = phase
+        json["activeCapture"] = capture
+        var detail = try XCTUnwrap(json["detail"] as? [String: Any])
+        detail["minutesStale"] = stale
+        json["detail"] = detail
+        let data = try JSONSerialization.data(withJSONObject: json)
+        XCTAssertTrue(store.loadDebugSnapshotFixtureJSON(String(decoding: data, as: UTF8.self)))
+    }
+
+    func testGlobalMarkOnlyWhileRecording() throws {
+        let actions = IOSCaptureActionButtons(store: store, mode: .meeting)
+        let mark = "capture-action-mark"
+        try loadMeeting()
+        XCTAssertNoThrow(try actions.inspect().find(viewWithAccessibilityIdentifier: mark))
+        try loadMeeting(phase: "paused")
+        XCTAssertEqual(store.activeCapture?.phase, "paused")
+        XCTAssertThrowsError(try actions.inspect().find(viewWithAccessibilityIdentifier: mark))
+    }
+
+    func testCopyAvailableForCitedSummaryAndPointOnlyWhileCurrent() throws {
+        try loadMeeting()
+        let view = IOSRecordDetailView(store: store, recordId: "rec-meeting-1")
+        let summary = "copy-quoted-point-topic-0"
+        let point = "copy-quoted-point-topic-0.0"
+        XCTAssertNoThrow(try view.inspect().find(viewWithAccessibilityIdentifier: summary))
+        XCTAssertNoThrow(try view.inspect().find(viewWithAccessibilityIdentifier: point))
+        XCTAssertThrowsError(try view.inspect().find(viewWithAccessibilityIdentifier: "copy-quoted-point-overview"))
+        try loadMeeting(stale: true)
+        XCTAssertTrue(try XCTUnwrap(store.recordDetail.detail).minutesStale)
+        XCTAssertThrowsError(try view.inspect().find(viewWithAccessibilityIdentifier: point))
+    }
+
+    func testExcerptButtonIsSeparateFromSourceJump() throws {
+        try loadMeeting()
+        var opened: [String] = []
+        let ask = IOSAskView(store: store) { opened.append($0.segmentId) }
+        try ask.inspect().find(viewWithAccessibilityIdentifier: "ask-source-excerpt-1").button().tap()
+        XCTAssertTrue(opened.isEmpty)
+        try ask.inspect().find(viewWithAccessibilityIdentifier: "ask-source-chip-1").button().tap()
+        XCTAssertEqual(opened, ["seg-1"])
+    }
+
+    func testRestoreOfficialDefaultsResetsCustomEndpointsAndModelPair() throws {
+        var draft = ModelSettingsDraft()
+        draft.applyPreset("deepseek-full")
+        draft.customAsrEndpoint = "https://example.invalid/asr"
+        draft.customChatEndpoint = "https://example.invalid/chat"
+        let presets = IOSModelPresets(store: store, draft: Binding(get: { draft }, set: { draft = $0 }))
+        try presets.inspect().find(viewWithAccessibilityIdentifier: "settings-restore-official-defaults").button().tap()
+        XCTAssertEqual(draft.matchedPreset(speechEngine: store.settings.speech.engine,
+                                           catalog: store.settings.provider.effectiveCatalog), "hybrid")
+        XCTAssertEqual(draft.customAsrEndpoint, "")
+        XCTAssertEqual(draft.customChatEndpoint, "")
+    }
+
+    func testSpeakerChoicesExcludeCurrentAndOnlyApplyToSpeakerEdits() throws {
+        try loadMeeting()
+        let detail = try XCTUnwrap(store.recordDetail.detail)
+        let segment = try XCTUnwrap(detail.segments.first)
+        let names = detail.speakers.map(\.name) + [" ", "周宁"]
+        let single = IOSRecordEdit.speaker(detail.id, segment)
+        let merge = IOSRecordEdit.renameSpeaker(detail.id, "林序")
+        XCTAssertEqual(single.speakerChoices(names), ["周宁"])
+        XCTAssertEqual(merge.speakerChoices(names), ["周宁"])
+        XCTAssertEqual(IOSRecordEdit.text(detail.id, segment).speakerChoices(names), [])
+        XCTAssertEqual(IOSRecordEdit.title(detail).speakerChoices(names), [])
+    }
+
+    func testQuickPickAppliesAndMergesWithoutAdditionalSave() throws {
+        store.send(.createNote(title: "会谈", text: "开场"))
+        let detail = try XCTUnwrap(store.recordDetail.detail)
+        let segment = try XCTUnwrap(detail.segments.first)
+        let pick = IOSRecordEditorSheet(store: store, edit: .speaker(detail.id, segment), existingSpeakers: ["甲", "乙"])
+        try pick.inspect().find(button: "甲").tap()
+        XCTAssertEqual(store.recordDetail.detail?.segments.first?.speaker, "甲")
+        let merge = IOSRecordEditorSheet(store: store, edit: .renameSpeaker(detail.id, "甲"), existingSpeakers: ["甲", "乙"])
+        try merge.inspect().find(button: "合并到 乙").tap()
+        XCTAssertEqual(store.recordDetail.detail?.segments.first?.speaker, "乙")
+    }
+
+    func testSelectAllUsesVisibleProjectThenClears() throws {
+        try loadMeeting()
+        var query = IOSRecordListQuery()
+        query.project = .project("Koe iOS")
+        let visible = query.results(in: store.records)
+        let row = IOSRecordCardRow(record: try XCTUnwrap(visible.first))
+        XCTAssertNoThrow(try row.inspect().find(text: "Koe iOS"))
+        var ids: Set<String> = ["rec-note-1"]
+        let selection = Binding(get: { ids }, set: { ids = $0 })
+        let button = IOSRecordSelectAllButton(records: visible, selectedIDs: selection)
+        try button.inspect().find(button: "全选").tap()
+        XCTAssertEqual(ids, ["rec-meeting-1"])
+        try button.inspect().find(button: "取消全选").tap()
+        XCTAssertTrue(ids.isEmpty)
+        let empty = IOSRecordSelectAllButton(records: [], selectedIDs: selection)
+        XCTAssertTrue(try empty.inspect().find(ViewType.Button.self).isDisabled())
+    }
+
     private func timedHighlight() throws -> SourceSnapshot {
         store.send(.localAsrReadiness(state: "ready", message: "就绪"))
         store.send(.configureSpeech(engine: "apple_speech", modelId: nil))

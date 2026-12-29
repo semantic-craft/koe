@@ -34,6 +34,15 @@ enum IOSRecordEdit: Identifiable {
         }
     }
 
+    func speakerChoices(_ names: [String]) -> [String] {
+        switch self {
+        case .title, .text: return []
+        case .speaker, .renameSpeaker:
+            var seen: Set<String> = [initialText]
+            return names.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && seen.insert($0).inserted }
+        }
+    }
+
     func command(_ value: String) -> HostCommand {
         switch self {
         case .title(let detail): .renameRecord(recordId: detail.id, title: value)
@@ -47,20 +56,33 @@ enum IOSRecordEdit: Identifiable {
 struct IOSRecordEditorSheet: View {
     let store: HostSessionStore
     let edit: IOSRecordEdit
+    let existingSpeakers: [String]
     @Environment(\.dismiss) private var dismiss
     @State private var text: String
 
-    init(store: HostSessionStore, edit: IOSRecordEdit) {
+    init(store: HostSessionStore, edit: IOSRecordEdit, existingSpeakers: [String]) {
         self.store = store
         self.edit = edit
+        self.existingSpeakers = edit.speakerChoices(existingSpeakers)
         _text = State(initialValue: edit.initialText)
     }
 
     var body: some View {
-        IOSEditForm(title: edit.label, text: $text, store: store, allowsEmpty: allowsEmpty) {
+        IOSEditForm(title: edit.label, text: $text, store: store, allowsEmpty: editsSegmentSpeaker) {
             if case .renameSpeaker = edit {
                 Text("修改整条记录中该说话人的名称。使用已有名称可合并两位说话人。")
                     .foregroundStyle(.secondary)
+            }
+            if !existingSpeakers.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(existingSpeakers, id: \.self) { name in
+                            Button(editsSegmentSpeaker ? name : "合并到 \(name)") { save(name) }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                }
             }
         } save: { save($0) }
     }
@@ -69,7 +91,7 @@ struct IOSRecordEditorSheet: View {
         if store.sendReturningError(edit.command(value)) == nil { dismiss() }
     }
 
-    private var allowsEmpty: Bool {
+    private var editsSegmentSpeaker: Bool {
         if case .speaker = edit { return true }
         return false
     }

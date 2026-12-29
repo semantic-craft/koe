@@ -85,6 +85,12 @@ struct IOSCaptureActionButtons: View {
     var body: some View {
         if store.activeCaptureMode == mode {
             HStack(spacing: 6) {
+                if store.activeCapture?.phase == "recording" {
+                    IOSPrimaryButton("标记重点", isPrimary: false, minimumHeight: 34) {
+                        store.send(.markActiveCapture)
+                    }
+                    .accessibilityIdentifier("\(identifierPrefix)-mark")
+                }
                 ForEach(store.activeCaptureActions, id: \.self) { action in
                     IOSPrimaryButton(action.iosTitle, isPrimary: action == .end, minimumHeight: 34) {
                         store.performCaptureAction(action)

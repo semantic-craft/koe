@@ -271,16 +271,6 @@ struct IOSRecordsView: View {
                         selecting = false
                     }
                     .accessibilityIdentifier("records-cancel-selection")
-                    Button("导出所选记录", systemImage: "square.and.arrow.up") {
-                        files.exportRecords(selectedRecordIDs)
-                    }
-                    .labelStyle(.iconOnly)
-                    .disabled(selectedRecordIDs.isEmpty)
-                    .accessibilityIdentifier("records-export-button")
-                    IOSRecordBatchMenu(store: store, selected: selectedRecords, projects: projects) {
-                        selectedIDs.removeAll()
-                        selecting = false
-                    }
                 } else {
                     Button("导入", systemImage: "square.and.arrow.down") {
                         importing = true
@@ -301,6 +291,22 @@ struct IOSRecordsView: View {
                     }
                     .tint(IOSColors.textPrimary)
                     .accessibilityIdentifier("records-menu")
+                }
+            }
+            if selecting {
+                ToolbarItemGroup(placement: .bottomBar) {
+                    IOSRecordSelectAllButton(records: filteredRecords, selectedIDs: $selectedIDs)
+                    Spacer()
+                    Button("导出所选记录", systemImage: "square.and.arrow.up") {
+                        files.exportRecords(selectedRecordIDs)
+                    }
+                    .labelStyle(.iconOnly)
+                    .disabled(selectedRecordIDs.isEmpty)
+                    .accessibilityIdentifier("records-export-button")
+                    IOSRecordBatchMenu(store: store, selected: selectedRecords, projects: projects) {
+                        selectedIDs.removeAll()
+                        selecting = false
+                    }
                 }
             }
         }
@@ -342,6 +348,21 @@ struct IOSRecordsView: View {
         let items = filtered.filter { ids.contains($0.id) }
         selectedRecords = items
         selectedRecordIDs = items.map(\.id)
+    }
+}
+
+struct IOSRecordSelectAllButton: View {
+    let records: [RecordSnapshot]
+    @Binding var selectedIDs: Set<String>
+
+    var body: some View {
+        let visible = Set(records.map(\.id))
+        let allSelected = !visible.isEmpty && visible.isSubset(of: selectedIDs)
+        Button(allSelected ? "取消全选" : "全选") {
+            selectedIDs = allSelected ? [] : visible
+        }
+        .disabled(visible.isEmpty)
+        .accessibilityIdentifier("records-batch-select-all")
     }
 }
 

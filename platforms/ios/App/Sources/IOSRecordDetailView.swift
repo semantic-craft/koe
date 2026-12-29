@@ -133,6 +133,9 @@ struct IOSRecordDetailView: View {
                             case .summary:
                                 summarySection(detail, slice: slice)
                             case .transcript:
+                                if !detail.speakers.isEmpty {
+                                    speakerStrip(detail)
+                                }
                                 let chapters = detail.visibleChapters
                                 if !chapters.isEmpty {
                                     IOSCard {
@@ -209,7 +212,7 @@ struct IOSRecordDetailView: View {
             IOSPlayerBarView(store: store, recordId: recordId)
         }
         .sheet(item: $edit) {
-            IOSRecordEditorSheet(store: store, edit: $0)
+            IOSRecordEditorSheet(store: store, edit: $0, existingSpeakers: detail?.speakers.map(\.name) ?? [])
                 .tint(IOSColors.brand)
         }
         .navigationTitle(detail?.title ?? fallbackRecord?.title ?? "记录详情")
@@ -334,12 +337,12 @@ struct IOSRecordDetailView: View {
                         if !section.body.isEmpty {
                             Text(section.body).lineSpacing(5).textSelection(.enabled)
                         }
-                        citations(section.citations, detail: detail)
+                        citations(section.citations, claim: section.body, key: section.id, detail: detail)
                         ForEach(section.points.indices, id: \.self) { index in
                             let point = section.points[index]
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("•  \(point.label)").lineSpacing(4).textSelection(.enabled)
-                                citations(point.citations, detail: detail)
+                                citations(point.citations, claim: point.label, key: "\(section.id).\(index)", detail: detail)
                             }
                             .padding(.leading, 8)
                         }
@@ -402,10 +405,19 @@ struct IOSRecordDetailView: View {
         }
     }
 
-    @ViewBuilder private func citations(_ ids: [String], detail: RecordDetailSnapshot) -> some View {
+    @ViewBuilder private func citations(_ ids: [String], claim: String, key: String, detail: RecordDetailSnapshot) -> some View {
         if !ids.isEmpty {
             ScrollView(.horizontal) {
                 HStack {
+                    if !claim.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let excerpt = detail.excerpt(claim: claim, citations: ids) {
+                        Button("复制带引文的观点", systemImage: "doc.on.doc") {
+                            UIPasteboard.general.string = excerpt
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("copy-quoted-point-\(key)")
+                    }
                     ForEach(ids.indices, id: \.self) { index in
                         if let segment = detail.segments.first(where: { $0.id == ids[index] }) {
                             Button("[\(segment.id)]") { openSource(detail.source(for: segment), in: detail) }
@@ -453,6 +465,23 @@ struct IOSRecordDetailView: View {
         }
         selectedTab = .transcript
         sourceJumpGeneration &+= 1
+    }
+
+    private func speakerStrip(_ detail: RecordDetailSnapshot) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(detail.speakers) { speaker in
+                    Button("\(speaker.name) · \(speaker.segmentCount)") {
+                        guard let source = detail.transcriptSource(speaker.firstSegmentId) else { return }
+                        openSource(source, in: detail)
+                    }
+                    .accessibilityIdentifier("speaker-jump-\(speaker.firstSegmentId)")
+                }
+            }
+            .font(IOSFonts.footnoteMedium)
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+        }
     }
 
     @ViewBuilder

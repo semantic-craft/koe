@@ -6,6 +6,8 @@ struct IOSDeviceSheetView: View {
     var onOpenRecord: (String) -> Void = { _ in }
     var onOpenSettings: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
+    @Environment(DjiStagedVolumeImporter.self) private var importer: DjiStagedVolumeImporter?
+    @State private var djiExpanded: Bool? = false
 
     private var isReleased: Bool { store.today.beanControlState == "released" }
 
@@ -199,6 +201,11 @@ struct IOSDeviceSheetView: View {
                             }
                         }
                     }
+                }
+
+                if let importer {
+                    Divider()
+                    IOSDjiImportCard(importer: importer, expanded: $djiExpanded)
                 }
             }
             .padding(.horizontal, 20)
