@@ -153,25 +153,31 @@ struct IOSAskView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(indexedSources) { item in
-                                Button {
-                                    onOpenSource(item.source)
-                                } label: {
-                                    Text("[S\(item.rank)]")
-                                        .font(IOSFonts.captionSemibold)
-                                        .foregroundStyle(IOSColors.brand)
-                                        .padding(.horizontal, 10)
-                                        .frame(minHeight: 30)
-                                        .background(IOSColors.brandSoft, in: Capsule())
-                                        .overlay(Capsule().stroke(IOSColors.brand.opacity(0.28), lineWidth: 1))
-                                        .frame(minWidth: 44, minHeight: 44)
-                                        .contentShape(Rectangle())
+                                HStack(spacing: 0) {
+                                    Button {
+                                        onOpenSource(item.source)
+                                    } label: {
+                                        Text("[S\(item.rank)]")
+                                            .frame(minWidth: 44, minHeight: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .accessibilityIdentifier("ask-source-chip-\(item.rank)")
+                                    Divider().frame(height: 16)
+                                    Button {
+                                        inspectedSource = item.source
+                                    } label: {
+                                        Text("摘录")
+                                            .frame(minWidth: 44, minHeight: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .accessibilityIdentifier("ask-source-excerpt-\(item.rank)")
                                 }
                                 .buttonStyle(.plain)
-                                .contextMenu {
-                                    Button("查看来源摘录") { inspectedSource = item.source }
+                                .font(IOSFonts.captionSemibold)
+                                .foregroundStyle(IOSColors.brand)
+                                .background {
+                                    Capsule().fill(IOSColors.brandSoft).padding(.vertical, 5)
                                 }
-                                .accessibilityIdentifier("ask-source-chip-\(item.rank)")
-                                .accessibilityLabel("[S\(item.rank)]")
                             }
                         }
                     }

@@ -25,6 +25,10 @@ final class IOSDjiImportAndLaneTests: XCTestCase {
         let today = IOSTodayView(store: store, onOpenDevice: {}, onOpenWorkspace: { _ in }).environment(importer)
         let initial = try today.inspect().find(IOSDjiImportCard.self)
         let toggle = "dji-case-card-toggle"
+        let sheet = IOSDeviceSheetView(store: store).environment(importer)
+        let secondary = try sheet.inspect().find(IOSDjiImportCard.self)
+        XCTAssertNoThrow(try secondary.find(viewWithAccessibilityIdentifier: toggle))
+        XCTAssertThrowsError(try secondary.find(viewWithAccessibilityIdentifier: "dji-import-select"))
         XCTAssertNoThrow(try initial.find(viewWithAccessibilityIdentifier: toggle))
         XCTAssertThrowsError(try initial.find(viewWithAccessibilityIdentifier: "dji-import-select"))
         var expanded: Bool?

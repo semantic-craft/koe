@@ -142,6 +142,13 @@ struct IOSRecordCardRow: View {
                     IOSBadge(record.modeLabel, tint: IOSColors.textSecondary)
                 }
 
+                if let project = record.project?.trimmingCharacters(in: .whitespacesAndNewlines), !project.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        IOSBadge(project, tint: IOSColors.brand)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                }
+
                 if let preview = record.listPreview {
                     Text(preview)
                         .font(IOSFonts.footnote)
