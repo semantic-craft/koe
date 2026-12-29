@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -58,62 +59,111 @@ fun AndroidActiveCaptureBar(
         color = if (isLive) colors.brandSoft else colors.bgSubtle,
         border = BorderStroke(0.5.dp, if (isLive) colors.brand.copy(alpha = 0.35f) else colors.border),
     ) {
-        Row(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (isLive) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(KoeShapes.pill)
-                        .background(colors.brandLive),
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.Outlined.GraphicEq,
-                    contentDescription = null,
-                    tint = colors.textSecondary,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(1.dp),
-            ) {
-                Text(
-                    text = "${capturePhaseLabel(active.phase)} · ${active.mode.title}",
-                    color = colors.textPrimary,
-                    fontSize = KoeFontSizes.xs,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = active.error ?: "${TimeLabel.duration(active.durationMs)} · ${active.sourceLabel}",
-                    color = if (active.error != null) colors.danger else colors.textSecondary,
-                    fontSize = KoeFontSizes.xs,
-                    style = TextStyle(fontFeatureSettings = KoeTabularDigits),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (isLive) MarkHighlightButton(store, "capture-action-mark")
-                active.actions.forEach { action ->
-                    KoePrimaryButton(
-                        title = captureActionTitle(action),
-                        isPrimary = action == CaptureAction.END,
-                        onClick = { store.performCaptureAction(action) },
-                        modifier = Modifier.testTag("capture-action-${action.name.lowercase()}"),
+            val stacked = maxWidth < 480.dp
+            if (stacked) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ActiveCaptureStatusRow(active = active, isLive = isLive, modifier = Modifier.fillMaxWidth())
+                    ActiveCaptureActionRow(
+                        store = store,
+                        active = active,
+                        isLive = isLive,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                     )
                 }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ActiveCaptureStatusRow(active = active, isLive = isLive, modifier = Modifier.weight(1f))
+                    ActiveCaptureActionRow(store = store, active = active, isLive = isLive)
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun ActiveCaptureStatusRow(
+    active: com.semanticcraft.koe.core.ActiveCaptureSnapshot,
+    isLive: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KoeTheme.colors
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (isLive) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(KoeShapes.pill)
+                    .background(colors.brandLive),
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Outlined.GraphicEq,
+                contentDescription = null,
+                tint = colors.textSecondary,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = "${capturePhaseLabel(active.phase)} · ${active.mode.title}",
+                color = colors.textPrimary,
+                fontSize = KoeFontSizes.xs,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = active.error ?: "${TimeLabel.duration(active.durationMs)} · ${active.sourceLabel}",
+                color = if (active.error != null) colors.danger else colors.textSecondary,
+                fontSize = KoeFontSizes.xs,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ActiveCaptureActionRow(
+    store: HostSessionStore,
+    active: com.semanticcraft.koe.core.ActiveCaptureSnapshot,
+    isLive: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (isLive) MarkHighlightButton(store, "capture-action-mark")
+        active.actions.forEach { action ->
+            KoePrimaryButton(
+                title = captureActionTitle(action),
+                isPrimary = action == CaptureAction.END,
+                onClick = { store.performCaptureAction(action) },
+                modifier = Modifier.testTag("capture-action-${action.name.lowercase()}"),
+            )
         }
     }
 }

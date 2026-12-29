@@ -58,7 +58,7 @@ class MobileWorkflowTest {
 
     @Test fun bothCaptureSurfacesMarkOnlyWhileRecording() {
         val active = ActiveCaptureSnapshot(CaptureMode.MEETING, "recording", "麦克风",
-            actions = listOf(CaptureAction.PAUSE, CaptureAction.END))
+            actions = listOf(CaptureAction.PAUSE, CaptureAction.END, CaptureAction.CANCEL))
         bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture.copy(activeCapture = active)) { current, _ ->
             current.copy(generation = current.generation + 1,
                 activeCapture = if (bridge.dispatchedCommands.size == 2) active.copy(phase = "paused") else active)
@@ -67,11 +67,12 @@ class MobileWorkflowTest {
         ui.setContent {
             KoeTheme {
                 androidx.compose.foundation.layout.Column {
-                    AndroidActiveCaptureBar(store, Modifier.width(336.dp))
+                    AndroidActiveCaptureBar(store, Modifier.width(320.dp))
                     WorkspaceCaptureActions(store, active.mode)
                 }
             }
         }
+        ui.onNodeWithText("正在记录 · 实时纪要").assertIsDisplayed()
         val tags = listOf("capture-action-mark", "workspace-capture-mark")
         tags.forEach { ui.onNodeWithTag(it).assertTextEquals("标记重点").assertIsDisplayed().performClick() }
         assertEquals(listOf("mark_active_capture", "mark_active_capture"),
