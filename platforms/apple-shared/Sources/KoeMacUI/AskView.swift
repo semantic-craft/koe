@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct AskView: View {
@@ -10,6 +11,7 @@ struct AskView: View {
     var body: some View {
         let ask = store.ask
         let records = store.recordsSlice.records
+        let scopeRecord = records.first { $0.id == ask.recordId }
         let selectedRecordId = store.navigation.selectedRecordId
         let providerConfigured = store.settings.provider.configured
         HStack(spacing: 0) {
@@ -18,8 +20,21 @@ struct AskView: View {
                     PageHeading(title: "问 AI")
                     HStack(spacing: AppSpacing.sm) {
                         scopeButton("all", title: "所有记录", ask: ask)
-                        if let recordId = ask.recordId,
-                           let record = records.first(where: { $0.id == recordId }) {
+                        Menu(ask.scope == "record" ? scopeRecord?.title ?? "选择记录" : "选择记录") {
+                            ForEach(records) { record in scopeRecordItem(record) }
+                            if store.recordWindow.hasMore {
+                                Divider()
+                                Button("加载更早记录") {
+                                    let days = RecordWindowSnapshot.nextWindowDays(after: store.recordWindow.windowDays)
+                                    store.sendAsync(.setRecordWindow(windowDays: days))
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                        .lineLimit(1)
+                        .disabled((records.isEmpty && !store.recordWindow.hasMore) || ask.phase == "pending")
+                        .accessibilityIdentifier(KoeAccessibilityID.Ask.scopeRecordPicker)
+                        if let record = scopeRecord {
                             scopeButton("record", title: record.title, recordId: record.id, ask: ask)
                         }
                         if let recordId = selectedRecordId,
@@ -135,6 +150,12 @@ struct AskView: View {
         .accessibilityIdentifier(KoeAccessibilityID.Ask.page)
     }
 
+    func scopeRecordItem(_ record: RecordSnapshot) -> some View {
+        Button(record.title) {
+            store.send(.setAskScope(scope: "record", recordId: record.id))
+        }
+    }
+
     private func scopeButton(_ scope: String, title: String, recordId: String? = nil, ask: AskSnapshot) -> some View {
         let isSelected = ask.scope == scope
             && (scope != "record" || ask.recordId == recordId)
@@ -185,6 +206,10 @@ struct AskView: View {
                 if !isUser, message.mode == "retrieval" {
                     KoeBadge("原文检索", tint: AppColors.textMuted)
                 }
+                if !isUser {
+                    Spacer()
+                    copyMessageButton(message)
+                }
             }
             Text(message.text)
                 .font(.system(size: AppFontSizes.sm))
@@ -209,6 +234,15 @@ struct AskView: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Ask.message(message.id))
+    }
+
+    func copyMessageButton(_ message: AskMessageSnapshot, pasteboard: NSPasteboard = .general) -> some View {
+        Button("复制", systemImage: "doc.on.doc") {
+            pasteboard.clearContents()
+            pasteboard.setString(message.text, forType: .string)
+        }
+        .controlSize(.small)
+        .accessibilityIdentifier(KoeAccessibilityID.Ask.copyMessageButton(message.id))
     }
 
     private func submit() {
