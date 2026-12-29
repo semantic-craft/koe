@@ -522,7 +522,21 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         .find(|row| row["id"] == "meeting")
         .unwrap();
     assert_eq!(meeting["summaryPreview"], "安排交付");
+    assert!(state["memories"].as_array().unwrap().iter().any(|row| {
+        row["text"] == "核对交付时间" && row["relatedHint"]["relation"] == "possible_duplicate"
+    }));
     let strip_post_v2_additions = |mut snap: Value, previous_digest: &str| -> Value {
+        fn strip_related_hint(value: &mut Value) {
+            match value {
+                Value::Array(items) => items.iter_mut().for_each(strip_related_hint),
+                Value::Object(map) => {
+                    map.remove("relatedHint");
+                    map.values_mut().for_each(strip_related_hint);
+                }
+                _ => {}
+            }
+        }
+        strip_related_hint(&mut snap);
         // Only the disconnected guidance changed. Preserve the historical snapshot comparison.
         assert_eq!(
             snap["device"]["statusDetail"],
@@ -690,17 +704,17 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         (
             "initial",
             digest_initial.as_str(),
-            "1302191b20e430bd1eae05b6c9afdf26e0f7a06f0ca5d87b0bd88d1bc735cbf6",
+            "894a91fb42a71966cd126f00bd7d0ebea4fda16b289f1d4772591d5386c4ba60",
         ),
         (
             "after_trash",
             digest_after_trash.as_str(),
-            "05a38098a3b232a7a717b035a472ab41ac1dbe90f341e55a9c8e18d9a3df90c3",
+            "41acc1abd0c836a55030a6cfcfa12f5c0b0c03dd6ad00098e115a5336bd1ec1c",
         ),
         (
             "error_state",
             digest_error.as_str(),
-            "80e2908222f43fd52e705c43d4886a7b145a7acfd912ddfb5f85c8b2a6eb88f8",
+            "716bbd38af732fc2e511e9ece7778059c27023db527fc15e9bb7bcd10e211ff0",
         ),
     ]
     .into_iter()
