@@ -1,13 +1,20 @@
 package com.semanticcraft.koe.ui.leaves
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.progressSemantics
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -28,9 +35,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -39,7 +50,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.TimeLabel
+import com.semanticcraft.koe.platform.playback.PlaybackSpeed
+import com.semanticcraft.koe.platform.playback.PlaybackSpeedStore
 import com.semanticcraft.koe.ui.components.KoeBadge
+import com.semanticcraft.koe.ui.components.StableList
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
 import com.semanticcraft.koe.ui.theme.KoeTabularDigits
@@ -53,10 +67,12 @@ fun AndroidPlayerBar(
 ) {
     val playback by store.playback.collectAsStateWithLifecycle()
     val nav by store.navigation.collectAsStateWithLifecycle()
-    if (playback.asset == null || playback.recordId != nav.detailId) return
+    val asset = playback.asset ?: return
+    if (playback.recordId != nav.detailId) return
+    val speed = PlaybackSpeed.fromRate(playback.rate)
 
     val colors = KoeTheme.colors
-    val durationMs = nav.detailDurationMs.coerceAtLeast(1L)
+    val durationMs = (asset.durationNs / 1_000_000L).takeIf { it > 0L } ?: nav.detailDurationMs.coerceAtLeast(1L)
     var dragPosition by remember(playback.recordId, playback.lane) { mutableStateOf<Long?>(null) }
     val position = dragPosition ?: playback.positionMs
     var laneMenuExpanded by remember { mutableStateOf(false) }
@@ -76,6 +92,55 @@ fun AndroidPlayerBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                val seekModifier = Modifier.weight(1f).testTag("player-seek")
+                    .semantics { contentDescription = "播放进度" }
+                val finishSeek = {
+                    dragPosition?.let { store.send(HostCommand.Seek(it)) }
+                    dragPosition = null
+                }
+                if (asset.waveformPeaks.isEmpty()) {
+                    Slider(
+                        value = position.coerceIn(0L, durationMs).toFloat(),
+                        onValueChange = { dragPosition = it.toLong() },
+                        onValueChangeFinished = finishSeek,
+                        valueRange = 0f..durationMs.toFloat(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = colors.brand,
+                            activeTrackColor = colors.brand,
+                            inactiveTrackColor = colors.surfaceContainerHigh,
+                        ),
+                        modifier = seekModifier,
+                    )
+                } else {
+                    WaveformSeek(
+                        peaks = StableList(asset.waveformPeaks),
+                        position = position,
+                        duration = durationMs,
+                        onPreview = { dragPosition = it },
+                        onFinish = finishSeek,
+                        modifier = seekModifier,
+                    )
+                }
+
+                Text(
+                    text = "${TimeLabel.duration(position)} / ${TimeLabel.duration(durationMs)}",
+                    color = colors.textMuted,
+                    fontSize = KoeFontSizes.xs,
+                    fontWeight = FontWeight.Medium,
+                    style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                    modifier = Modifier.testTag("player-position-label"),
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                fun skip(delta: Long) {
+                    store.send(HostCommand.Seek(PlaybackSpeedStore.clampedSeekMs(playback.positionMs, delta, durationMs)))
+                }
+                IconButton(onClick = { skip(-15_000L) }, modifier = Modifier.testTag("player-skip-backward")) {
+                    Text("−15", Modifier.semantics { contentDescription = "后退15秒" }, color = colors.textPrimary)
+                }
                 Surface(
                     onClick = { store.send(HostCommand.Playback(isPlaying = !playback.isPlaying)) },
                     modifier = Modifier
@@ -97,34 +162,24 @@ fun AndroidPlayerBar(
                         )
                     }
                 }
-
-                Slider(
-                    value = position.coerceIn(0L, durationMs).toFloat(),
-                    onValueChange = { dragPosition = it.toLong() },
-                    onValueChangeFinished = {
-                        dragPosition?.let { store.send(HostCommand.Seek(it)) }
-                        dragPosition = null
+                IconButton(onClick = { skip(15_000L) }, modifier = Modifier.testTag("player-skip-forward")) {
+                    Text("+15", Modifier.semantics { contentDescription = "前进15秒" }, color = colors.textPrimary)
+                }
+                Spacer(Modifier.weight(1f))
+                Surface(
+                    onClick = {
+                        val next = speed.next()
+                        PlaybackSpeedStore.save(next)
+                        store.send(HostCommand.SetPlaybackRate(next.rate))
                     },
-                    valueRange = 0f..durationMs.toFloat(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = colors.brand,
-                        activeTrackColor = colors.brand,
-                        inactiveTrackColor = colors.surfaceContainerHigh,
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("player-seek")
-                        .semantics { contentDescription = "播放进度" },
-                )
-
-                Text(
-                    text = "${TimeLabel.duration(position)} / ${TimeLabel.duration(nav.detailDurationMs)}",
-                    color = colors.textMuted,
-                    fontSize = KoeFontSizes.xs,
-                    fontWeight = FontWeight.Medium,
-                    style = TextStyle(fontFeatureSettings = KoeTabularDigits),
-                    modifier = Modifier.testTag("player-position-label"),
-                )
+                    modifier = Modifier.minimumInteractiveComponentSize().width(64.dp).testTag("player-speed-button"),
+                    shape = KoeShapes.pill,
+                    color = colors.brandSoft,
+                ) {
+                    Box(Modifier.padding(vertical = 6.dp), contentAlignment = Alignment.Center) {
+                        Text(speed.label, color = colors.brand, fontSize = KoeFontSizes.sm, fontWeight = FontWeight.Medium)
+                    }
+                }
 
                 if (playback.lanes.size > 1) {
                     Box {
@@ -156,6 +211,70 @@ fun AndroidPlayerBar(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WaveformSeek(
+    peaks: StableList<Int>,
+    position: Long,
+    duration: Long,
+    onPreview: (Long?) -> Unit,
+    onFinish: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KoeTheme.colors
+    val maximum = remember(peaks) { (peaks.items.maxOrNull() ?: 1).coerceAtLeast(1) }
+    val progress = position.coerceIn(0L, duration).toFloat()
+    Canvas(
+        modifier = modifier.height(48.dp)
+            .progressSemantics(progress, 0f..duration.toFloat())
+            .semantics {
+                setProgress {
+                    onPreview(it.toLong().coerceIn(0L, duration))
+                    onFinish()
+                    true
+                }
+            }
+            .pointerInput(duration, peaks, onPreview, onFinish) {
+                awaitEachGesture {
+                    var change = awaitFirstDown()
+                    try {
+                        while (!change.isConsumed) {
+                            val fraction = (change.position.x / size.width).coerceIn(0f, 1f)
+                            onPreview((duration * fraction.toDouble()).toLong())
+                            change.consume()
+                            if (!change.pressed) {
+                                onFinish()
+                                break
+                            }
+                            val id = change.id
+                            change = awaitPointerEvent().changes.firstOrNull { it.id == id } ?: break
+                        }
+                    } finally {
+                        onPreview(null)
+                    }
+                }
+            },
+    ) {
+        val count = minOf(peaks.items.size, (size.width / 4.dp.toPx()).toInt().coerceAtLeast(1))
+        val step = size.width / count
+        val stroke = minOf(3.dp.toPx(), step * 0.7f)
+        val played = progress / duration * count
+        for (i in 0 until count) {
+            val start = i * peaks.items.size / count
+            val end = (i + 1) * peaks.items.size / count
+            val peak = (start until end).maxOf { peaks.items[it] }
+            val half = maxOf(1.dp.toPx(), size.height * 0.35f * peak / maximum)
+            val x = (i + 0.5f) * step
+            drawLine(
+                if (i < played) colors.brand else colors.surfaceContainerHigh,
+                Offset(x, center.y - half),
+                Offset(x, center.y + half),
+                stroke,
+                StrokeCap.Round,
+            )
         }
     }
 }
