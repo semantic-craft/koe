@@ -16,6 +16,7 @@ interface AudioPlaybackSink : AutoCloseable {
     val isPlaying: Boolean
     val isCompleted: Boolean
     val failureMessage: String?
+    fun setPlaybackSpeed(speed: Float) {}
     fun seekToMs(positionMs: Long)
     fun play()
     fun pause()
@@ -46,6 +47,9 @@ class AndroidAudioTrackSink(
     private var pendingSeekFrame: Long? = 0L
     private var writtenFramesSinceBase = 0L
     private var playStartElapsedNs = 0L
+    private var playbackSpeed = 1f
+    private var requestedSpeed = 1f
+    private var mediaOffsetNs = 0L
     private var headBaseline = -1L
     private var headMoved = false
     private var lastKnownHwDelta = 0L
@@ -84,7 +88,7 @@ class AndroidAudioTrackSink(
             throw IllegalStateException("Unsupported AudioTrack configuration: rate=$sampleRate channels=$channelCount")
         }
         val frameBytes = channelCount * BYTES_PER_SAMPLE
-        val bufferBytes = maxOf(minBufferBytes, chunkFrames * frameBytes * 3)
+        val bufferBytes = maxOf(minBufferBytes * 2, chunkFrames * frameBytes * 3)
         val created = try {
             val attributes = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
@@ -106,6 +110,30 @@ class AndroidAudioTrackSink(
         }
         track = created
     }
+
+    override fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(1f, 2f)
+        val error = synchronized(trackControlLock) {
+            if (requestedSpeed == clamped || synchronized(stateLock) { closed }) return
+            runCatching {
+                track.playbackParams = track.playbackParams.setSpeed(clamped)
+                requestedSpeed = clamped
+                synchronized(stateLock) {
+                    // Keep time already played at the previous rate when changing speed mid-stream.
+                    if (playStartElapsedNs != 0L) {
+                        val now = SystemClock.elapsedRealtimeNanos()
+                        mediaOffsetNs = elapsedMediaNsLocked(now)
+                        playStartElapsedNs = now
+                    }
+                    playbackSpeed = clamped
+                }
+            }.exceptionOrNull()
+        }
+        logTrackError("set_playback_speed", error)
+    }
+
+    private fun elapsedMediaNsLocked(nowNs: Long): Long =
+        mediaOffsetNs + ((nowNs - playStartElapsedNs).coerceAtLeast(0L) * playbackSpeed.toDouble()).toLong()
 
     override fun seekToMs(positionMs: Long) {
         val targetFrame = TimelineWavReader.msToFrames(positionMs.coerceAtLeast(0L), sampleRate)
@@ -224,6 +252,7 @@ class AndroidAudioTrackSink(
     private fun resetClockLocked() {
         writtenFramesSinceBase = 0L
         playStartElapsedNs = 0L
+        mediaOffsetNs = 0L
         headBaseline = -1L
         headMoved = false
         lastKnownHwDelta = 0L
@@ -356,11 +385,11 @@ class AndroidAudioTrackSink(
             val nowNs = SystemClock.elapsedRealtimeNanos()
             updateHardwareHeadLocked()
             val writtenNs = TimelineWavReader.framesToNs(writtenFramesSinceBase, sampleRate)
-            val elapsedNs = (nowNs - playStartElapsedNs).coerceAtLeast(0L)
+            val elapsedNs = elapsedMediaNsLocked(nowNs)
             val aheadMs = (writtenNs - elapsedNs) / 1_000_000L
             val thresholdMs = if (headMoved) HW_PACE_AHEAD_MS else STUB_PACE_AHEAD_MS
             if (aheadMs > thresholdMs) {
-                val waitMs = (aheadMs - thresholdMs).coerceIn(1L, MAX_PACE_WAIT_MS)
+                val waitMs = ((aheadMs - thresholdMs) / playbackSpeed).toLong().coerceIn(1L, MAX_PACE_WAIT_MS)
                 try {
                     stateLock.wait(waitMs)
                 } catch (_: InterruptedException) {
@@ -387,7 +416,7 @@ class AndroidAudioTrackSink(
                 }
                 val nowNs = SystemClock.elapsedRealtimeNanos()
                 val playedDelta = computeDeltaFramesLocked(nowNs)
-                val elapsedNs = (nowNs - playStartElapsedNs).coerceAtLeast(0L)
+                val elapsedNs = elapsedMediaNsLocked(nowNs)
                 val expectedNs = TimelineWavReader.framesToNs(written, sampleRate)
                 val drained = playedDelta >= written ||
                     (headMoved && elapsedNs >= expectedNs + DRAIN_GRACE_NS)
@@ -448,7 +477,7 @@ class AndroidAudioTrackSink(
         if (headMoved) {
             return (hwDelta ?: lastKnownHwDelta).coerceIn(0L, writtenFramesSinceBase)
         }
-        val elapsedNs = (nowNs - playStartElapsedNs).coerceAtLeast(0L)
+        val elapsedNs = elapsedMediaNsLocked(nowNs)
         if (elapsedNs < STUB_HAL_FALLBACK_NS) return 0L
         return TimelineWavReader.nsToFrames(elapsedNs, sampleRate).coerceIn(0L, writtenFramesSinceBase)
     }

@@ -56,6 +56,8 @@ class AndroidPlaybackCoordinatorTest {
         override var failureMessage: String? = null
 
         val seekHistory = mutableListOf<Long>()
+        var rate = 0f
+        override fun setPlaybackSpeed(speed: Float) { rate = speed }
         var playCount = 0
         var pauseCount = 0
         var closed = false
@@ -151,6 +153,27 @@ class AndroidPlaybackCoordinatorTest {
         hostCoordinator.registerAdapter(playbackCoordinator)
         hostCoordinator.bind(store)
         return harness
+    }
+
+    @Test fun appliesCurrentRateOnOpenAndChangesItWithoutRestartingPlayback() {
+        val h = createHarness()
+        try {
+            h.store.send(HostCommand.SetPlaybackRate(1.25f))
+            h.store.send(HostCommand.SelectRecord("rec-1"))
+            val sink = h.openedSinks.single()
+            assertEquals(1.25f, sink.rate, 0f)
+            h.store.send(HostCommand.Playback(true))
+            h.store.send(HostCommand.SetPlaybackRate(1.5f))
+            h.hostCoordinator.tickOnce()
+            assertEquals(1.5f, sink.rate, 0f)
+            assertEquals(1, sink.playCount)
+            assertEquals(0, sink.pauseCount)
+            assertTrue(sink.seekHistory.isEmpty())
+            h.store.send(HostCommand.SelectPlaybackLane("system"))
+            assertEquals(1.5f, h.openedSinks.last().rate, 0f)
+        } finally {
+            h.hostCoordinator.shutdown()
+        }
     }
 
     @Test

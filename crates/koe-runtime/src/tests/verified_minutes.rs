@@ -630,3 +630,56 @@ fn adopt_minute_term_corrects_transcript_and_persists_glossary() {
     let detail_after = reopened.record_detail_json("glossary-sync").unwrap();
     assert_eq!(detail_after["contentRevision"].as_u64().unwrap(), rev_before);
 }
+
+#[test]
+fn sourced_item_projection_attaches_non_destructive_related_hints() {
+    let dir = Sandbox::new("related-hints");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.commit(|w| {
+        meeting(
+            w,
+            "week-1",
+            &[
+                ("甲", "我来周五提交季度报告。"),
+                ("乙", "我会周六提交季度报告。"),
+                ("丙", "我来联系张三签合同。"),
+            ],
+        );
+        let key = w.begin_analysis("week-1", AnalysisStage::Summarizing)?;
+        let minutes = parse_meeting_minutes_json(
+            r#"{"schemaVersion":2,"title":"周会","overview":"讨论报告与合同。","topics":[],"decisions":[],"actions":[{"text":"周五提交季度报告","due":"周五","sources":["S1"]},{"text":"周六提交季度报告","due":"周六","sources":["S2"]},{"text":"联系张三签合同","sources":["S3"]}],"questions":[]}"#,
+            &w.record("week-1").unwrap().aggregate.spine,
+        )
+        .unwrap();
+        w.complete_summary(&key, minutes)?;
+        let accepted_id = w
+            .items()
+            .values()
+            .find(|item| item.text == "周五提交季度报告")
+            .unwrap()
+            .id
+            .clone();
+        w.review_item(&accepted_id, ReviewDecision::Accept)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let (tasks, _) = rt.tasks_and_memories_json();
+    let rescheduled = tasks
+        .iter()
+        .find(|t| t["text"] == "周六提交季度报告")
+        .unwrap();
+    assert_eq!(
+        rescheduled["relatedHint"]["relation"],
+        json!("possible_update")
+    );
+    assert_eq!(
+        rescheduled["relatedHint"]["existingText"],
+        json!("周五提交季度报告")
+    );
+    let unrelated = tasks
+        .iter()
+        .find(|t| t["text"] == "联系张三签合同")
+        .unwrap();
+    assert!(unrelated.get("relatedHint").is_none());
+}

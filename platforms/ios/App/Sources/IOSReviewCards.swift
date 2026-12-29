@@ -32,6 +32,12 @@ struct IOSTaskCard: View {
                             .font(IOSFonts.subheadlineMedium)
                             .foregroundStyle(IOSColors.textPrimary)
                             .strikethrough(task.completed)
+                        if let hint = task.relatedHint {
+                            Text(hint.label)
+                                .font(IOSFonts.caption)
+                                .foregroundStyle(IOSColors.warning)
+                                .lineLimit(2)
+                        }
                         HStack(spacing: 8) {
                             IOSBadge(
                                 task.state == "dismissed" ? "已忽略" : (task.state == "proposed" ? "待确认" : "已采纳"),
@@ -109,6 +115,13 @@ struct IOSMemoryCard: View {
                         memory.state == "dismissed" ? "已忽略" : (memory.state == "proposed" ? "待确认" : "已记住"),
                         tint: memory.state == "proposed" ? IOSColors.warning : IOSColors.success
                     )
+                }
+
+                if let hint = memory.relatedHint {
+                    Text(hint.label)
+                        .font(IOSFonts.caption)
+                        .foregroundStyle(IOSColors.warning)
+                        .lineLimit(2)
                 }
 
                 if memory.state == "proposed" {

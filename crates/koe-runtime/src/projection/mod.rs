@@ -182,6 +182,17 @@ impl ProviderCatalogDto {
     }
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RelatedItemHintDto {
+    existing_item_id: String,
+    existing_text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    existing_due: Option<String>,
+    relation: &'static str,
+    score_milli: u16,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SourcedItemRowDto<'a> {
@@ -191,6 +202,8 @@ struct SourcedItemRowDto<'a> {
     completed: bool,
     due: Option<&'a str>,
     sources: Vec<SourceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    related_hint: Option<RelatedItemHintDto>,
 }
 
 #[derive(Clone, Serialize)]
@@ -688,21 +701,47 @@ impl KoeRuntime {
     }
 
     fn sourced_items(&self) -> SourcedItems<'_> {
-        let mut projected = SourcedItems::default();
-        for item in self.store.state().items.values() {
-            let sources: Vec<_> = item
-                .sources
+        let visible: Vec<_> = self
+            .store
+            .state()
+            .items
+            .values()
+            .filter_map(|item| {
+                let sources: Vec<_> = item
+                    .sources
+                    .iter()
+                    .filter_map(|s| self.source_view(&s.record_id, s.segment_id))
+                    .collect();
+                (!sources.is_empty()).then_some((item, sources))
+            })
+            .collect();
+        let mut hints = if std::env::var_os("KOE_NO_ITEM_DEDUP_HINTS").is_none()
+            && visible
                 .iter()
-                .filter_map(|s| self.source_view(&s.record_id, s.segment_id))
-                .collect();
-            if sources.is_empty() {
-                continue;
-            }
+                .any(|(i, _)| i.review == ReviewState::Proposed && !i.completed)
+        {
+            let snapshot: Vec<_> = visible.iter().map(|(i, _)| (*i).clone()).collect();
+            koe_engine::product::build_related_item_hints(&snapshot)
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let mut projected = SourcedItems::default();
+        for (item, sources) in visible {
             let state = match item.review {
                 ReviewState::Proposed => "proposed",
                 ReviewState::Accepted => "accepted",
                 ReviewState::Dismissed => "dismissed",
             };
+            let related_hint = hints.remove(&item.id).map(|h| RelatedItemHintDto {
+                existing_item_id: h.existing_item_id,
+                existing_text: h.existing_text,
+                existing_due: h.existing_due,
+                relation: match h.relation {
+                    koe_engine::product::ItemRelation::PossibleDuplicate => "possible_duplicate",
+                    koe_engine::product::ItemRelation::PossibleUpdate => "possible_update",
+                },
+                score_milli: h.score_milli,
+            });
             let row = Shared::new(SourcedItemRowDto {
                 id: &item.id,
                 text: &item.text,
@@ -710,6 +749,7 @@ impl KoeRuntime {
                 completed: item.completed,
                 due: item.due.as_deref(),
                 sources,
+                related_hint,
             });
             let (rows, kind) = match item.kind {
                 ItemKind::Task => (&mut projected.tasks, "task"),
