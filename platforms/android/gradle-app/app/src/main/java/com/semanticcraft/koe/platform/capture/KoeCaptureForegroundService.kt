@@ -26,6 +26,10 @@ open class KoeCaptureForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_MARK_HIGHLIGHT -> {
+                (application as? KoeApplication)?.performNotificationMarkHighlight()
+                return START_NOT_STICKY
+            }
             ACTION_PAUSE -> {
                 (application as? KoeApplication)?.performNotificationCaptureAction(CaptureAction.PAUSE)
                 return START_NOT_STICKY
@@ -112,6 +116,11 @@ open class KoeCaptureForegroundService : Service() {
                 servicePendingIntent(ACTION_END, REQ_END),
             ).build()
             builder.addAction(toggleAction).addAction(endAction)
+            if (!paused) {
+                builder.addAction(Notification.Action.Builder(
+                    null, "标记重点", servicePendingIntent(ACTION_MARK_HIGHLIGHT, REQ_MARK),
+                ).build())
+            }
         }
         return builder.build()
     }
@@ -176,6 +185,7 @@ open class KoeCaptureForegroundService : Service() {
         const val ACTION_PAUSE = "com.semanticcraft.koe.capture.PAUSE"
         const val ACTION_RESUME = "com.semanticcraft.koe.capture.RESUME"
         const val ACTION_END = "com.semanticcraft.koe.capture.END"
+        const val ACTION_MARK_HIGHLIGHT = "com.semanticcraft.koe.capture.MARK_HIGHLIGHT"
         const val EXTRA_BEAN_CAPTURE = "extra_bean_capture"
         const val EXTRA_PAUSED = "extra_paused"
         const val EXTRA_MODE_TITLE = "extra_mode_title"
@@ -186,6 +196,7 @@ open class KoeCaptureForegroundService : Service() {
         private const val REQ_OPEN_APP = 100
         private const val REQ_TOGGLE = 101
         private const val REQ_END = 102
+        private const val REQ_MARK = 103
 
         fun sync(
             context: Context,

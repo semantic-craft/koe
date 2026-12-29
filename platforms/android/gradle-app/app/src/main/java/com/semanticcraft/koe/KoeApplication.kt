@@ -8,6 +8,7 @@ import com.semanticcraft.koe.core.CaptureAction
 import com.semanticcraft.koe.core.HostAdapterEvent
 import com.semanticcraft.koe.core.HostBridgeActions
 import com.semanticcraft.koe.core.HostBridgeClient
+import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.JniHostBridgeClient
 import com.semanticcraft.koe.core.KoeLogger
@@ -179,6 +180,11 @@ open class KoeApplication : Application() {
     fun performNotificationCaptureAction(action: CaptureAction) {
         val store = synchronized(sessionLock) { currentStore } ?: return
         store.performCaptureAction(action)
+    }
+
+    fun performNotificationMarkHighlight() {
+        val store = synchronized(sessionLock) { currentStore } ?: return
+        store.send(HostCommand.MarkActiveCapture)
     }
 
     internal fun resetSessionForTests() {

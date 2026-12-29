@@ -241,6 +241,17 @@ fun RecordDetailScreen(
             }
         }
 
+        if (selectedTab == DetailTab.TRANSCRIPT && detail != null && detail.speakers.isNotEmpty()) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                detail.speakers.forEach { speaker ->
+                    KoeFilterChip("${speaker.name} · ${speaker.segmentCount}", false, { jumpTo(speaker.firstSegmentId) })
+                }
+            }
+        }
+
         LazyColumn(
             state = listState,
             modifier = Modifier.weight(1f),
@@ -265,8 +276,8 @@ fun RecordDetailScreen(
                             }
                         }
                         if (minutes != null) {
-                            structuredOutline(minutes, detail.title) { ids ->
-                                Citations(ids, ::jumpTo) { id ->
+                            structuredOutline(minutes, detail.title) { claim, ids ->
+                                Citations(detail, claim, ids, ::jumpTo) { id ->
                                     val segment = detail.segments.firstOrNull { it.id == id }
                                     if (segment != null && segment.marksMs.isNotEmpty()) {
                                         val line = detail.voiceSource(id)

@@ -68,7 +68,8 @@ class KoeCaptureForegroundServiceTest {
             val notification = Shadows.shadowOf(service).lastForegroundNotification
             assertEquals(if (paused) "录音豆已暂停" else "正在用录音豆录音",
                 notification.extras.getCharSequence(Notification.EXTRA_TEXT))
-            assertEquals(listOf(if (paused) "继续" else "暂停", "结束"), notification.actions.map { it.title })
+            val expectedActions = if (paused) listOf("继续", "结束") else listOf("暂停", "结束", "标记重点")
+            assertEquals(expectedActions, notification.actions.map { it.title })
         }
     }
 

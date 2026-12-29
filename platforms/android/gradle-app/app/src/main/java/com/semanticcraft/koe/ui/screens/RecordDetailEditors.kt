@@ -23,7 +23,10 @@ import com.semanticcraft.koe.core.voiceSource
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.RecordDetailSnapshot
 import com.semanticcraft.koe.core.SegmentSnapshot
+import com.semanticcraft.koe.core.SpeakerSummarySnapshot
+import com.semanticcraft.koe.ui.components.KoeFilterChip
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
+import com.semanticcraft.koe.ui.components.StableList
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
@@ -40,16 +43,17 @@ internal fun TextEditorDialog(
     allowEmpty: Boolean = false,
     saveLabel: String = "保存",
     onSaveAll: (suspend (String) -> Boolean)? = null,
+    speakers: StableList<SpeakerSummarySnapshot> = StableList(emptyList()),
 ) {
     var value by rememberSaveable(initial) { mutableStateOf(initial) }
     var saving by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    fun submit(action: suspend (String) -> Boolean) {
+    fun submit(action: suspend (String) -> Boolean, input: String = value) {
         if (saving) return
         saving = true
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                if (action(value.trim())) onDismiss()
+                if (action(input.trim())) onDismiss()
             } finally {
                 saving = false
             }
@@ -63,6 +67,20 @@ internal fun TextEditorDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value, { value = it }, singleLine = singleLine, maxLines = if (singleLine) 1 else 5,
                     label = { Text(title) }, modifier = Modifier.testTag("editor-value"))
+                if (speakers.items.isNotEmpty()) {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        speakers.items.forEach { speaker ->
+                            KoeFilterChip(speaker.name, value == speaker.name, { value = speaker.name })
+                        }
+                    }
+                    if (onSaveAll != null && speakers.items.any { it.name != initial }) {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            speakers.items.filter { it.name != initial }.forEach { other ->
+                                KoeFilterChip("合并到 ${other.name}", false, { submit(onSaveAll, other.name) })
+                            }
+                        }
+                    }
+                }
                 if (due != null) OutlinedTextField(due, onDueChange, singleLine = true,
                     label = { Text("截止日期") }, modifier = Modifier.testTag("editor-due"))
             }
@@ -109,6 +127,7 @@ internal fun TranscriptEditors(store: HostSessionStore, detail: RecordDetailSnap
             TextEditorDialog("说话人姓名", from.orEmpty(), { editor = null }, { name ->
                 store.sendReturningErrorAsync(HostCommand.SetSegmentSpeaker(source.recordId, source.segmentId, name.ifBlank { null })) == null
             }, singleLine = true, allowEmpty = true, saveLabel = "仅此段",
+                speakers = StableList(detail.speakers),
                 onSaveAll = if (from.isNullOrBlank() || segment.recordId != null) null else { name ->
                     store.sendReturningErrorAsync(HostCommand.RenameSpeaker(source.recordId, from, name)) == null
                 })

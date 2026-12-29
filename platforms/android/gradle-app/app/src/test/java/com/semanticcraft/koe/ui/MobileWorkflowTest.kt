@@ -18,6 +18,9 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
 import com.semanticcraft.koe.BuildConfig
 import com.semanticcraft.koe.core.*
+import com.semanticcraft.koe.platform.capture.KoeCaptureForegroundService
+import com.semanticcraft.koe.ui.leaves.AndroidActiveCaptureBar
+import com.semanticcraft.koe.ui.leaves.WorkspaceCaptureActions
 import com.semanticcraft.koe.ui.screens.*
 import com.semanticcraft.koe.ui.theme.KoeTheme
 import java.util.concurrent.CountDownLatch
@@ -52,6 +55,109 @@ class MobileWorkflowTest {
     private fun tap(tag: String) = ui.onNodeWithTag(tag).performSemanticsAction(SemanticsActions.OnClick)
     private fun command(type: String) = bridge.dispatchedCommands.last { it["type"]?.jsonPrimitive?.content == type }
     private fun input(value: String) = ui.onNodeWithTag("editor-value").performTextReplacement(value)
+
+    @Test fun bothCaptureSurfacesMarkOnlyWhileRecording() {
+        val active = ActiveCaptureSnapshot(CaptureMode.MEETING, "recording", "麦克风",
+            actions = listOf(CaptureAction.PAUSE, CaptureAction.END, CaptureAction.CANCEL))
+        bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture.copy(activeCapture = active)) { current, _ ->
+            current.copy(generation = current.generation + 1,
+                activeCapture = if (bridge.dispatchedCommands.size == 2) active.copy(phase = "paused") else active)
+        }
+        val store = HostSessionStore("/tmp/koe-mobile-workflow", bridge = bridge)
+        ui.setContent {
+            KoeTheme {
+                androidx.compose.foundation.layout.Column {
+                    AndroidActiveCaptureBar(store, Modifier.width(320.dp))
+                    WorkspaceCaptureActions(store, active.mode)
+                }
+            }
+        }
+        ui.onNodeWithText("正在记录 · 实时纪要").assertIsDisplayed()
+        val tags = listOf("capture-action-mark", "workspace-capture-mark")
+        tags.forEach { ui.onNodeWithTag(it).assertTextEquals("标记重点").assertIsDisplayed().performClick() }
+        assertEquals(listOf("mark_active_capture", "mark_active_capture"),
+            bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
+        tags.forEach { ui.onNodeWithTag(it).assertDoesNotExist() }
+    }
+
+    @Test fun notificationOffersMarkForLiveMicrophoneAndBeanOnly() {
+        val service = org.robolectric.Robolectric.buildService(KoeCaptureForegroundService::class.java).create().get()
+        with(KoeCaptureForegroundService) {
+            for (bean in listOf(false, true)) for (paused in listOf(false, true)) {
+                val flags = if (bean) FGS_FLAG_CONNECTED_DEVICE else FGS_FLAG_MICROPHONE
+                val intent = Intent(ACTION_SYNC).putExtra(EXTRA_FGS_TYPES, flags)
+                    .putExtra(EXTRA_BEAN_CAPTURE, bean).putExtra(EXTRA_PAUSED, paused)
+                service.onStartCommand(intent, 0, 1)
+                val actions = shadowOf(service).lastForegroundNotification.actions
+                val marks = actions.filter { it.title == "标记重点" }
+                if (paused) assertTrue(marks.isEmpty()) else {
+                    assertEquals("com.semanticcraft.koe.capture.MARK_HIGHLIGHT",
+                        shadowOf(marks.single().actionIntent).savedIntent.action)
+                }
+            }
+        }
+    }
+
+    @Test fun copyGroundedPointIncludesOnlyItsCitedTranscript() {
+        val minutes = StructuredMinutesSnapshot("", "", emptyList(), emptyList(), emptyList(), emptyList(),
+            emptyList(), listOf(
+                StructuredPointSnapshot("提交", "甲", "周五", listOf("S2")),
+                StructuredPointSnapshot("无引文", citations = emptyList()),
+                StructuredPointSnapshot("缺段", citations = listOf("S2", "S3")),
+            ))
+        val meeting = detail.copy(structuredMinutes = minutes, highlights = emptyList(), segments = listOf(
+            SegmentSnapshot("S1", "不应复制"), SegmentSnapshot("S2", "周五提交。", originalText = "周四提交。")))
+        val store = store(fixture.copy(detail = meeting))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, meeting.id) } }
+        click("复制带引文的观点")
+        val clipboard = ui.activity.getSystemService(ClipboardManager::class.java)
+        assertEquals("纪要归纳（非原话）\n提交 · 甲 · 周五\n\n${meeting.id}#S2 · 未知发言人 · 未计时\n原始识别「周四提交。」\n修订文本「周五提交。」",
+            clipboard.primaryClip!!.getItemAt(0).text.toString())
+    }
+
+    @Test fun speakerSummaryJumpsAndEditorReusesExistingSpeaker() {
+        val meeting = detail.copy(highlights = emptyList(), canEditTranscript = true, inputVersion = 42,
+            speakers = listOf(SpeakerSummarySnapshot("甲", 1, "S1"), SpeakerSummarySnapshot("乙", 1, "S2")),
+            segments = listOf(SegmentSnapshot("S1", "第一句", speaker = "甲"), SegmentSnapshot("S2", "第二句", speaker = "乙")))
+        val store = store(fixture.copy(detail = meeting))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, meeting.id) } }
+        click("原文")
+        click("乙 · 1")
+        assertEquals("S2", command("open_voice_source")["segmentId"]!!.jsonPrimitive.content)
+        ui.onNodeWithTag("segment-speaker-S2").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        ui.onNode(hasText("甲") and hasAnyAncestor(isDialog())).performSemanticsAction(SemanticsActions.OnClick)
+        click("仅此段")
+        assertEquals("甲", command("set_segment_speaker")["speaker"]!!.jsonPrimitive.content)
+        ui.onNodeWithTag("segment-speaker-S2").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        click("合并到 甲")
+        val merge = command("rename_speaker")
+        assertEquals("乙", merge["fromSpeaker"]!!.jsonPrimitive.content)
+        assertEquals("甲", merge["toSpeaker"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun projectBadgeAndSelectAllFollowVisibleFilter() {
+        val rows = listOf(RecordSnapshot("a", "项目记录", project = "测试项目"),
+            RecordSnapshot("b", "第二条"), RecordSnapshot("c", "第三条", project = " "))
+        val store = store(fixture.copy(records = rows))
+        var exported = emptyList<String>()
+        store.bridgeActions = HostBridgeActions(requestExportRecords = { exported = it })
+        ui.setContent { KoeTheme { RecordsScreen(store, {}) } }
+        ui.onNodeWithTag("records-row-a").assert(hasText("测试项目"))
+        ui.onNodeWithTag("records-row-c").assert(!hasText(" "))
+        val toggle = ui.onNodeWithTag("records-batch-select-all")
+        toggle.assertDoesNotExist()
+        click("全部项目")
+        click("未归类")
+        click("多选")
+        click("第二条")
+        toggle.assertTextEquals("全选").performClick()
+        ui.onNodeWithText("已选 2").assertExists()
+        tap("records-export-batch-button")
+        assertEquals(setOf("b", "c"), exported.toSet())
+        toggle.assertTextEquals("取消全选").performClick()
+        ui.onNodeWithText("已选 0").assertExists()
+        ui.onNodeWithTag("records-export-batch-button").assertIsNotEnabled()
+    }
 
     private fun joinedDetail(): RecordDetailSnapshot {
         val first = detail.segments.first().copy(recordId = detail.id, segmentId = "S1")

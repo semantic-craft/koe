@@ -1,6 +1,7 @@
 package com.semanticcraft.koe.ui
 
 import android.content.Context
+import android.content.Intent
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithTag
@@ -25,6 +26,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -110,6 +112,35 @@ class InboxRetentionSettingsUiTest {
     }
 
     @Test
+    fun syncNowPollsConfiguredInboxAndRestoreSavesCloudHybridDefaults() {
+        val fixture = loadRichFixture()
+        val bridge = settingsInboxBridge(fixture.copy(
+            speech = fixture.speech.copy(engine = "native"),
+            provider = fixture.provider.copy(asrProvider = "doubao", qwenWorkspaceId = "custom", enableThinking = true),
+        ))
+        val store = HostSessionStore("/tmp/koe-settings-inbox-ui", bridge = bridge)
+        composeRule.setContent { KoeTheme { SettingsSheet(store, {}) } }
+        fun tap(tag: String) {
+            composeRule.onNodeWithTag(tag).performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.waitForIdle()
+        }
+        tap("settings-inbox-sync-now")
+        tap("settings-restore-official-defaults")
+        assertEquals(listOf("poll_inbox_sync", "configure_speech", "configure_provider"),
+            bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
+        assertEquals("cloud", bridge.dispatchedCommands[1]["engine"]!!.jsonPrimitive.content)
+        val saved = bridge.dispatchedCommands.last()
+        assertEquals("qwen", saved["asrProvider"]!!.jsonPrimitive.content)
+        assertEquals("deepseek", saved["llmProvider"]!!.jsonPrimitive.content)
+        assertEquals(fixture.provider.effectiveCatalog.defaultQwenAsrModel, saved["asrModel"]!!.jsonPrimitive.content)
+        assertEquals(fixture.provider.effectiveCatalog.defaultDeepseekLlmModel, saved["model"]!!.jsonPrimitive.content)
+        assertEquals("", saved["qwenWorkspaceId"]!!.jsonPrimitive.content)
+        assertEquals(false, saved["enableThinking"]!!.jsonPrimitive.boolean)
+        tap("settings-inbox-sync-toggle")
+        composeRule.onNodeWithTag("settings-inbox-sync-now").assertDoesNotExist()
+    }
+
+    @Test
     fun unconfiguredInboxShowsMacBleFallbackNoteAndLastError() {
         val appContext = RuntimeEnvironment.getApplication()
         appContext.getSharedPreferences(TextInboxSyncBridge.PREFS_NAME, Context.MODE_PRIVATE)
@@ -146,9 +177,10 @@ class InboxRetentionSettingsUiTest {
             .performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
 
-        val toggleCmd = bridge.dispatchedCommands.single {
+        assertTrue(bridge.dispatchedCommands.none {
             it["type"]?.jsonPrimitive?.content == "configure_inbox_sync"
-        }
-        assertEquals(true, toggleCmd["enabled"]?.jsonPrimitive?.boolean)
+        })
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT_TREE, shadowOf(composeRule.activity).nextStartedActivity.action)
+        composeRule.onNodeWithTag("settings-inbox-sync-now").assertDoesNotExist()
     }
 }
