@@ -163,8 +163,8 @@ struct RustAppUpdateContractTests {
         let baseNow: UInt64 = 1_800_200_000
         store.send(
             .syncAppMetadata(
-                version: "2.9.1",
-                build: "25",
+                version: "2.10.0",
+                build: "26",
                 updateEndpoint: availableServer.endpointURL,
                 supportsSelfUpdate: true
             ),
@@ -212,8 +212,8 @@ struct RustAppUpdateContractTests {
         defer { failedServer.close() }
         store.send(
             .syncAppMetadata(
-                version: "2.9.1",
-                build: "25",
+                version: "2.10.0",
+                build: "26",
                 updateEndpoint: failedServer.endpointURL,
                 supportsSelfUpdate: true
             ),
