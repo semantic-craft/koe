@@ -445,6 +445,9 @@ pub(crate) enum HostIntent {
     SelectPlaybackLane {
         lane: String,
     },
+    SetPlaybackRate {
+        rate: f32,
+    },
     DeviceOpenGuide,
     DeviceOnboardingNext,
     DeviceCloseGuide,
@@ -654,6 +657,13 @@ pub(crate) struct Playback {
     pub request_id: u64,
     pub position_ms: u64,
     pub playing: bool,
+    pub rate: Option<f32>,
+}
+
+impl Playback {
+    pub(crate) fn effective_rate(&self) -> f32 {
+        self.rate.unwrap_or(1.0)
+    }
 }
 
 pub(crate) fn source_ref(

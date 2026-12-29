@@ -72,6 +72,7 @@ sealed interface HostCommand {
             is Summarize -> "summarize"
             is Playback -> "playback"
             is SelectPlaybackLane -> "select_playback_lane"
+            is SetPlaybackRate -> "set_playback_rate"
             is Seek -> "seek"
             is StartCaptureMode -> "start_capture_mode"
             is CaptureActionCommand -> "capture_action"
@@ -220,6 +221,7 @@ sealed interface HostCommand {
 
     @Serializable @SerialName("playback") data class Playback(val isPlaying: Boolean) : HostCommand
     @Serializable @SerialName("select_playback_lane") data class SelectPlaybackLane(val lane: String) : HostCommand
+    @Serializable @SerialName("set_playback_rate") data class SetPlaybackRate(val rate: Float) : HostCommand
     @Serializable @SerialName("seek") data class Seek(val positionMs: Long) : HostCommand
 
     @Serializable @SerialName("start_capture_mode")
