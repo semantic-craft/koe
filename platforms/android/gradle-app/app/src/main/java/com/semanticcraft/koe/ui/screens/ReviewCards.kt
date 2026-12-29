@@ -77,6 +77,13 @@ internal fun TaskItemCard(
                         fontWeight = FontWeight.Medium,
                         textDecoration = if (task.completed) TextDecoration.LineThrough else TextDecoration.None,
                     )
+                    task.relatedHint?.let { hint ->
+                        Text(
+                            text = hint.label,
+                            color = colors.warning,
+                            fontSize = KoeFontSizes.xs,
+                        )
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -122,6 +129,14 @@ internal fun MemoryItemCard(
                     modifier = Modifier.weight(1f),
                 )
                 ReviewStateBadge(memory.state, "已记住")
+            }
+
+            memory.relatedHint?.let { hint ->
+                Text(
+                    text = hint.label,
+                    color = colors.warning,
+                    fontSize = KoeFontSizes.xs,
+                )
             }
 
             ReviewControls(store, memory.id, memory.text, memory.state, null)
