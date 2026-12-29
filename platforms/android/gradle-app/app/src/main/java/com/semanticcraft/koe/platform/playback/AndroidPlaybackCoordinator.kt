@@ -145,6 +145,7 @@ class AndroidPlaybackCoordinator(
             return
         }
 
+        sink.setPlaybackSpeed(PlaybackSpeedStore.speed.value.rate)
         var currentMs = sink.currentPositionMs
         if (appliedRequestId != desired.requestId) {
             appliedRequestId = desired.requestId

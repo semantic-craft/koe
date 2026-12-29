@@ -89,6 +89,40 @@ class AndroidSystemUxTest {
         }
     }
 
+    @Test fun speedCyclesAndSkipButtonsSeekFromPlaybackPosition() {
+        val store = store()
+        ui.setContent { KoeTheme { AndroidPlayerBar(store) } }
+        val speed = ui.onNodeWithTag("player-speed-button")
+        for (label in listOf("1x", "1.25x", "1.5x", "2x")) {
+            speed.assertIsDisplayed().assertTextEquals(label).performClick()
+        }
+        speed.assertTextEquals("1x")
+        ui.onNodeWithTag("player-skip-backward").assertIsDisplayed().performClick()
+        ui.onNodeWithTag("player-skip-forward").assertIsDisplayed().performClick()
+        assertEquals(listOf("0", "27000"), commands("seek").map { it["positionMs"]!!.jsonPrimitive.content })
+    }
+
+    @Test fun waveformTapsAndDragsSeekAcrossTheFullWidth() {
+        val base = fixture
+        val peaks = List(80) { (it * 23) % 97 }
+        val playback = base.playback.copy(asset = base.playback.asset!!.copy(waveformPeaks = peaks))
+        val store = store(base.copy(playback = playback))
+        ui.setContent { KoeTheme { AndroidPlayerBar(store) } }
+        val waveform = ui.onNodeWithTag("player-seek").assertIsDisplayed()
+        waveform.performTouchInput { click(Offset(width * 0.25f, centerY)) }
+        assertEquals("10500", commands("seek").single()["positionMs"]!!.jsonPrimitive.content)
+        waveform.performTouchInput {
+            down(center)
+            moveTo(Offset(width * 0.75f, centerY))
+        }
+        ui.onNodeWithTag("player-position-label").assertTextEquals("00:31 / 00:42")
+        assertEquals(1, commands("seek").size)
+        waveform.performTouchInput { up() }
+        assertEquals(listOf("10500", "31500"), commands("seek").map { it["positionMs"]!!.jsonPrimitive.content })
+        waveform.performSemanticsAction(SemanticsActions.SetProgress) { it(19_000f) }
+        assertEquals("19000", commands("seek").last()["positionMs"]!!.jsonPrimitive.content)
+    }
+
     @Test fun draggingPreviewsBeforeDispatchingOneSeekOnRelease() {
         val store = store()
         ui.setContent { KoeTheme { AndroidPlayerBar(store) } }

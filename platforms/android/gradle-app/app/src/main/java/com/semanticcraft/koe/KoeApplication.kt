@@ -28,7 +28,9 @@ import com.semanticcraft.koe.platform.capture.SystemAudioFocusController
 import com.semanticcraft.koe.platform.dji.AndroidDjiVolumeAdapter
 import com.semanticcraft.koe.platform.files.AndroidFileActions
 import com.semanticcraft.koe.platform.playback.AndroidAudioTrackSink
+import com.semanticcraft.koe.platform.playback.AndroidMediaSessionController
 import com.semanticcraft.koe.platform.playback.AndroidPlaybackCoordinator
+import com.semanticcraft.koe.platform.playback.PlaybackSpeedStore
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
@@ -104,9 +106,11 @@ open class KoeApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        PlaybackSpeedStore.attach(getSharedPreferences("playback", MODE_PRIVATE))
         hostCoordinator.registerAdapter(audioInputMonitor)
         hostCoordinator.registerAdapter(captureCoordinator)
         hostCoordinator.registerAdapter(playbackCoordinator)
+        hostCoordinator.registerAdapter(AndroidMediaSessionController(this))
         hostCoordinator.registerAdapter(bleCoordinator)
         hostCoordinator.registerAdapter(djiVolumes)
         hostCoordinator.registerAdapter(fileActions)
