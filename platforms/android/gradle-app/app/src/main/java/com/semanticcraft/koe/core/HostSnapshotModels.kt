@@ -376,6 +376,21 @@ data class UndoTrashSnapshot(
 }
 
 @Serializable
+data class RelatedItemHintSnapshot(
+    val existingItemId: String,
+    val existingText: String,
+    val existingDue: String? = null,
+    val relation: String,
+    val scoreMilli: Int = 0,
+) {
+    val label: String
+        get() {
+            val prefix = if (relation == "possible_update") "疑似改期/修订" else "疑似重复"
+            return if (!existingDue.isNullOrBlank()) "$prefix：$existingText（$existingDue）" else "$prefix：$existingText"
+        }
+}
+
+@Serializable
 data class TaskSnapshot(
     val id: String,
     val text: String,
@@ -383,6 +398,7 @@ data class TaskSnapshot(
     val completed: Boolean = false,
     val due: String? = null,
     val sources: List<SourceSnapshot> = emptyList(),
+    val relatedHint: RelatedItemHintSnapshot? = null,
 )
 
 @Serializable
@@ -391,6 +407,7 @@ data class MemorySnapshot(
     val text: String,
     val state: String,
     val sources: List<SourceSnapshot> = emptyList(),
+    val relatedHint: RelatedItemHintSnapshot? = null,
 )
 
 @Serializable

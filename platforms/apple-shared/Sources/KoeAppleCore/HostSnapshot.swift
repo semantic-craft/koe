@@ -366,6 +366,22 @@ public struct UndoTrashSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+public struct RelatedItemHintSnapshot: Codable, Equatable, Sendable {
+    public let existingItemId: String
+    public let existingText: String
+    public var existingDue: String?
+    public let relation: String
+    public let scoreMilli: UInt16
+
+    public var label: String {
+        let prefix = relation == "possible_update" ? "疑似改期/修订" : "疑似重复"
+        if let existingDue, !existingDue.isEmpty {
+            return "\(prefix)：\(existingText)（\(existingDue)）"
+        }
+        return "\(prefix)：\(existingText)"
+    }
+}
+
 public struct TaskSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let text: String
@@ -373,6 +389,7 @@ public struct TaskSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let completed: Bool
     public let due: String?
     public let sources: [SourceSnapshot]
+    public var relatedHint: RelatedItemHintSnapshot?
 }
 
 public struct MemorySnapshot: Codable, Equatable, Identifiable, Sendable {
@@ -380,6 +397,7 @@ public struct MemorySnapshot: Codable, Equatable, Identifiable, Sendable {
     public let text: String
     public let state: String
     public let sources: [SourceSnapshot]
+    public var relatedHint: RelatedItemHintSnapshot?
 }
 
 public struct AskMessageSnapshot: Codable, Equatable, Identifiable, Sendable {

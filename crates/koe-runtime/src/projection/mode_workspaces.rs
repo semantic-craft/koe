@@ -170,6 +170,7 @@ impl KoeRuntime {
                     kind: step.kind,
                     row: super::Shared::new(super::SourcedItemRowDto {
                         sources,
+                        related_hint: step.row.0.related_hint.clone(),
                         ..*step.row.0
                     }),
                 })

@@ -123,6 +123,12 @@ struct TaskRow: View {
                     .strikethrough(item.completed)
                     .foregroundStyle(item.completed ? AppColors.textMuted : AppColors.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let hint = item.relatedHint {
+                    Text(hint.label)
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.warning)
+                        .lineLimit(1)
+                }
                 HStack(spacing: AppSpacing.sm) {
                     if let due = item.due {
                         Text(due)
@@ -228,6 +234,12 @@ struct MemoryRow: View {
                     .foregroundStyle(AppColors.textPrimary)
                     .lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
+                if let hint = item.relatedHint {
+                    Text(hint.label)
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.warning)
+                        .lineLimit(1)
+                }
                 if let source = item.sources.first { SourceLink(source: source, store: store) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

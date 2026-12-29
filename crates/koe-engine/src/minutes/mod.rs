@@ -10,6 +10,7 @@ mod assembly;
 mod codec;
 mod grounding;
 mod json;
+mod multi_day_rollup;
 mod note_blocks;
 mod prompt;
 #[cfg(test)]
@@ -25,6 +26,12 @@ pub use grounding::{
     validate_minutes_citations, validate_minutes_grounding, MinutesValidationError,
 };
 pub use json::{extract_json_object, JsonValue};
+pub use multi_day_rollup::{
+    build_multi_day_rollup_plan, parse_and_validate_multi_day_rollup, MultiDayCitation,
+    MultiDayOpenQuestion, MultiDayRollup, MultiDayRollupError, MultiDayRollupGrounding,
+    MultiDayRollupPlan, MultiDayTheme, RollupRecordInput, DEFAULT_ROLLUP_MAX_PROMPT_CHARS,
+    MAX_ROLLUP_OPEN_QUESTIONS, MAX_ROLLUP_THEMES, MULTI_DAY_ROLLUP_PROMPT_VERSION,
+};
 pub use note_blocks::{note_blocks, NoteBlock, NoteLine, NotePart};
 pub use prompt::{
     build_meeting_minutes_prompt, build_meeting_minutes_system_prompt,
