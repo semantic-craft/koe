@@ -445,6 +445,7 @@ public enum KoeAccessibilityID {
     public enum Ask {
         public static let page = "koe.ask.page"
         public static let scopeAllButton = "koe.ask.scope.all"
+        public static let scopeRecordPicker = "koe.ask.scope.picker"
         public static let inputField = "koe.ask.input-field"
         public static let sendButton = "koe.ask.send"
         public static let pendingIndicator = "koe.ask.pending"
@@ -456,6 +457,10 @@ public enum KoeAccessibilityID {
 
         public static func message(_ messageId: String) -> String {
             "koe.ask.message.\(messageId)"
+        }
+
+        public static func copyMessageButton(_ messageId: String) -> String {
+            "koe.ask.copy.\(token(messageId))"
         }
     }
 
@@ -834,6 +839,7 @@ public enum KoeAccessibilityID {
         Player.seekSlider,
         Ask.page,
         Ask.scopeAllButton,
+        Ask.scopeRecordPicker,
         Ask.inputField,
         Ask.sendButton,
         Ask.pendingIndicator,

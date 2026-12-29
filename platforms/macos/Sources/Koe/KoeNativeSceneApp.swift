@@ -84,6 +84,34 @@ private struct KoeWorkspaceSceneHost: View {
     }
 }
 
+enum KoeCommandShortcutActions {
+    static let navigation: [(key: KeyEquivalent, title: String, command: HostCommand)] =
+        zip("12345", HostSection.menuSections).map { key, section in
+            (KeyEquivalent(key), section.title, .navigate(section: section.rawValue))
+        }
+
+    static func mark(phase: String?) -> HostCommand? {
+        phase == "recording" ? .markActiveCapture : nil
+    }
+
+    enum Playback {
+        case toggle, backward, forward
+
+        func command(playable: Bool, isPlaying: Bool, positionMs: UInt64, durationMs: UInt64) -> HostCommand? {
+            guard playable else { return nil }
+            switch self {
+            case .toggle:
+                return .playback(isPlaying: !isPlaying)
+            case .backward:
+                return .seek(positionMs: min(positionMs - min(15_000, positionMs), durationMs))
+            case .forward:
+                let position = min(positionMs, durationMs)
+                return .seek(positionMs: position + min(15_000, durationMs - position))
+            }
+        }
+    }
+}
+
 struct KoeNativeSceneApp: App {
     @NSApplicationDelegateAdaptor(KoeAppDelegate.self) private var appDelegate
 
@@ -97,6 +125,35 @@ struct KoeNativeSceneApp: App {
                 Button("手动导入…") { appDelegate.files.importFile() }
                     .keyboardShortcut("o", modifiers: .command)
             }
+            CommandMenu("导航") {
+                ForEach(KoeCommandShortcutActions.navigation, id: \.key.character) { item in
+                    Button(item.title) { appDelegate.sessionHolder.store?.send(item.command) }
+                        .keyboardShortcut(item.key, modifiers: .command)
+                        .disabled(appDelegate.sessionHolder.store == nil)
+                }
+            }
+            CommandMenu("录音与回放") {
+                let store = appDelegate.sessionHolder.store
+                Button("标记重点") {
+                    if let command = KoeCommandShortcutActions.mark(phase: store?.activeCapture?.phase) {
+                        store?.send(command)
+                    }
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .disabled(KoeCommandShortcutActions.mark(phase: store?.activeCapture?.phase) == nil)
+
+                Divider()
+
+                Group {
+                    Button("播放 / 暂停") { playback(.toggle) }
+                        .keyboardShortcut("p", modifiers: [.command, .option])
+                    Button("后退 15 秒") { playback(.backward) }
+                        .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                    Button("快进 15 秒") { playback(.forward) }
+                        .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                }
+                .disabled(store?.navigation.hasPlayableDetailAsset != true)
+            }
             CommandGroup(replacing: .appInfo) {
                 Button("关于 Koe") {
                     appDelegate.showAboutPanel()
@@ -106,6 +163,21 @@ struct KoeNativeSceneApp: App {
                     appDelegate.checkForUpdatesFromMenu()
                 }
             }
+        }
+    }
+
+    @MainActor
+    private func playback(_ action: KoeCommandShortcutActions.Playback) {
+        guard let store = appDelegate.sessionHolder.store else { return }
+        let navigation = store.navigation
+        let playback = store.playback
+        if let command = action.command(
+            playable: navigation.hasPlayableDetailAsset,
+            isPlaying: playback.isPlaying,
+            positionMs: playback.positionMs,
+            durationMs: navigation.detailDurationMs
+        ) {
+            store.send(command)
         }
     }
 }
