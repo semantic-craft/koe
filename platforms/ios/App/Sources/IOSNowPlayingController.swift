@@ -69,9 +69,10 @@ final class IOSNowPlayingController {
         let durationSeconds: Double
         let durationMs: UInt64
         let positionMs: UInt64
-        let isPlaying: Bool
+        var rate: Double
+        var isPlaying: Bool { rate > 0 }
 
-        init?(_ snapshot: HostSnapshot) {
+        init?(_ snapshot: HostSnapshot, speed: PlaybackSpeed) {
             let playback = snapshot.playback
             guard let id = playback.recordId else { return nil }
             let detail = snapshot.detail.flatMap { $0.id == id ? $0 : nil }
@@ -86,30 +87,41 @@ final class IOSNowPlayingController {
                 durationSeconds = Double(durationMs) / 1000
             }
             positionMs = playback.positionMs
-            isPlaying = playback.isPlaying
+            rate = playback.isPlaying ? Double(speed.rawValue) : 0
         }
 
         var dictionary: [String: Any] {
             [MPMediaItemPropertyTitle: title, MPMediaItemPropertyArtist: "Koe",
              MPMediaItemPropertyPlaybackDuration: durationSeconds,
              MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(positionMs) / 1000,
-             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0]
+             MPNowPlayingInfoPropertyPlaybackRate: rate]
         }
     }
 
     private let center: any IOSMediaCenter
+    private let preferences: PlaybackPreferences
+    private var speedObserver: NotificationToken?
     private let refreshPosition: () -> Void
     private let send: (HostCommand) -> Void
     private var targets: [IOSRemoteCommand: Any] = [:]
     private var info: Info?
     private var isShutdown = false
 
-    init(center: any IOSMediaCenter, refreshPosition: @escaping () -> Void = {},
+    init(center: any IOSMediaCenter, preferences: PlaybackPreferences = .shared,
+         refreshPosition: @escaping () -> Void = {},
          send: @escaping (HostCommand) -> Void) {
         self.center = center
+        self.preferences = preferences
         self.refreshPosition = refreshPosition
         self.send = send
         center.nowPlayingInfo = nil
+        speedObserver = preferences.observeSpeed { [weak self] in
+            guard let self, info?.isPlaying == true else { return }
+            let rate = Double(self.preferences.speed.rawValue)
+            guard info?.rate != rate else { return }
+            info?.rate = rate
+            self.center.nowPlayingInfo = info?.dictionary
+        }
         for command in IOSRemoteCommand.allCases {
             center.setEnabled(false, for: command)
             targets[command] = center.addTarget(for: command) { [weak self] seconds in
@@ -120,7 +132,7 @@ final class IOSNowPlayingController {
 
     func sync(_ snapshot: HostSnapshot) {
         guard !isShutdown else { return }
-        let next = Info(snapshot)
+        let next = Info(snapshot, speed: preferences.speed)
         guard next != info else { return }
         if (next == nil) != (info == nil) {
             for command in IOSRemoteCommand.allCases { center.setEnabled(next != nil, for: command) }
@@ -142,12 +154,10 @@ final class IOSNowPlayingController {
             guard let seconds, seconds.isFinite else { return .commandFailed }
             let millis = max(0, seconds) * 1000
             send(.seek(positionMs: millis >= Double(info.durationMs) ? info.durationMs : UInt64(millis)))
-        case .skipBackward:
-            let target = info.positionMs - min(15_000, info.positionMs)
-            send(.seek(positionMs: min(target, info.durationMs)))
-        case .skipForward:
-            let position = min(info.positionMs, info.durationMs)
-            send(.seek(positionMs: position + min(15_000, info.durationMs - position)))
+        case .skipBackward, .skipForward:
+            send(.seek(positionMs: PlaybackPreferences.clampedSeek(
+                positionMs: info.positionMs, deltaMs: command == .skipForward ? 15_000 : -15_000,
+                durationMs: info.durationMs)))
         }
         return .success
     }
@@ -155,6 +165,7 @@ final class IOSNowPlayingController {
     func shutdown() {
         guard !isShutdown else { return }
         isShutdown = true
+        speedObserver = nil
         info = nil
         center.nowPlayingInfo = nil
         for (command, token) in targets {

@@ -4,7 +4,23 @@ import SwiftUI
 struct IOSPlayerBarView: View {
     let store: HostSessionStore
     let recordId: String
+    var preferences: PlaybackPreferences = .shared
     @State private var scrubbingMs: Double?
+
+    private func skipButton(forward: Bool) -> some View {
+        Button {
+            store.send(.seek(positionMs: PlaybackPreferences.clampedSeek(
+                positionMs: store.playback.positionMs, deltaMs: forward ? 15_000 : -15_000,
+                durationMs: store.navigation.detailDurationMs)))
+        } label: {
+            Image(systemName: forward ? "goforward.15" : "gobackward.15")
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(forward ? "快进 15 秒" : "后退 15 秒")
+        .accessibilityIdentifier(forward ? "player-skip-forward" : "player-skip-backward")
+    }
 
     var body: some View {
         let playback = store.playback
@@ -18,8 +34,6 @@ struct IOSPlayerBarView: View {
             }
             VStack(spacing: 8) {
                 HStack(spacing: 12) {
-                    IOSPlaybackToggle(store: store)
-
                     VStack(alignment: .leading, spacing: 2) {
                         Text(joined ? "当前片段回放" : (nav.detailTitle ?? "录音回放"))
                             .font(IOSFonts.footnoteSemibold)
@@ -53,16 +67,40 @@ struct IOSPlayerBarView: View {
                             )
                         }
                     }
+
+                    Button { preferences.cycleSpeed() } label: {
+                        Text(preferences.speed.label)
+                            .font(IOSFonts.captionSemibold)
+                            .foregroundStyle(IOSColors.brand)
+                            .frame(minWidth: 52, minHeight: 28)
+                            .background(IOSColors.brandSoft, in: Capsule())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("player-speed-button")
                 }
 
-                Slider(
-                    value: scrubber.value,
-                    in: 0...Double(max(nav.detailDurationMs, 1)),
-                    onEditingChanged: scrubber.editingChanged
-                )
-                .tint(IOSColors.brand)
-                .accessibilityLabel("播放进度")
-                .accessibilityIdentifier("player-seek")
+                HStack(spacing: 4) {
+                    skipButton(forward: false)
+                    IOSPlaybackToggle(store: store)
+                    skipButton(forward: true)
+                    Group {
+                        if let peaks = playback.asset?.waveformPeaks, !peaks.isEmpty {
+                            WaveformScrubberView(peaks: peaks, positionMs: playback.positionMs,
+                                                 durationMs: nav.detailDurationMs, draft: $scrubbingMs,
+                                                 played: IOSColors.brand, unplayed: IOSColors.border,
+                                                 seek: scrubber.seek)
+                                .frame(height: 44)
+                        } else {
+                            Slider(value: scrubber.value, in: 0...Double(max(nav.detailDurationMs, 1)),
+                                   onEditingChanged: scrubber.editingChanged)
+                                .tint(IOSColors.brand)
+                        }
+                    }
+                    .accessibilityLabel("播放进度")
+                    .accessibilityIdentifier("player-seek")
+                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)

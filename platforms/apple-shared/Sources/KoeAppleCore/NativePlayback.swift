@@ -36,6 +36,8 @@ public final class NativePlayback {
         return true
     }
     private let player: AVPlayer
+    private let preferences: PlaybackPreferences
+    private var speedObserver: NotificationToken?
     private let logger: Logger
     private let setSessionActive: (Bool) throws -> Void
     private let makeItem: (PlaybackAssetSnapshot) async throws -> AVPlayerItem
@@ -52,13 +54,19 @@ public final class NativePlayback {
     private var isSyncingPlayback = false
 
     public init(player: AVPlayer = AVPlayer(),
+                preferences: PlaybackPreferences = .shared,
                 logger: Logger = Logger(subsystem: "com.semanticcraft.koe", category: "playback"),
                 setSessionActive: @escaping (Bool) throws -> Void = { _ in },
                 makeItem: @escaping (PlaybackAssetSnapshot) async throws -> AVPlayerItem = NativePlaybackItem.make) {
         self.player = player
+        self.preferences = preferences
         self.logger = logger
         self.setSessionActive = setSessionActive
         self.makeItem = makeItem
+        speedObserver = preferences.observeSpeed { [weak self] in
+            guard let self, self.player.rate != 0, selected?.isPlaying == true else { return }
+            tick()
+        }
     }
 
     private var selected: PlaybackSnapshot? {
@@ -120,7 +128,8 @@ public final class NativePlayback {
                     return
                 }
                 try updateSession(true)
-                if player.rate == 0 { player.play() }
+                let targetRate = preferences.speed.rawValue
+                if player.rate != targetRate { player.rate = targetRate }
             }
             if currentMs != lastReportedPosition { report(desired, currentMs, playing: desired.isPlaying) }
         } catch {

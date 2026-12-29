@@ -46,7 +46,11 @@ final class IOSLockScreenIntegrationTests: XCTestCase {
 
     func testMetadataUsesMatchingRecordAndPublishesOnlyChangedValues() throws {
         let center = TestMediaCenter()
-        let controller = IOSNowPlayingController(center: center) { _ in }
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = PlaybackPreferences(defaults: defaults)
+        let controller = IOSNowPlayingController(center: center, preferences: preferences) { _ in }
         defer { controller.shutdown() }
         let first = try snapshot()
         controller.sync(first)
@@ -59,12 +63,19 @@ final class IOSLockScreenIntegrationTests: XCTestCase {
         let writes = center.writes
         controller.sync(first)
         XCTAssertEqual(center.writes, writes)
+        preferences.speed = .x15
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1.5)
+        controller.sync(first)
+        XCTAssertEqual(center.writes, writes + 1)
         controller.sync(try snapshot(id: "rec-note-1", position: 900, playing: false, asset: false))
         XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "录音豆低功耗设计笔记")
         XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyPlaybackDuration] as? Double, 15)
         XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 0.9)
         XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0)
+        preferences.cycleSpeed()
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0)
         controller.sync(try snapshot(id: "unknown", asset: false))
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 2)
         XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "Koe 录音")
         XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyPlaybackDuration] as? Double, 0)
     }
