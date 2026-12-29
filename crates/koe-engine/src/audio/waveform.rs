@@ -13,6 +13,7 @@ pub const FULL_SCAN_MAX_PCM_BYTES: u64 = 4 * 1024 * 1024;
 pub const STRIDED_WINDOW_FRAMES: usize = 256;
 /// Inclusive upper bound for a quiet bucket on the quantized scale.
 pub const SILENCE_PEAK_THRESHOLD: u8 = 8;
+const MAX_STRIDED_READ_BYTES: usize = 64 * 1024 - 1;
 
 /// A peak envelope with quiet runs indexed by bucket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +106,9 @@ fn wave_data(reader: &mut (impl Read + Seek)) -> io::Result<WaveData> {
     let mut frame_bytes = None;
     let mut data = None;
     while offset + 8 <= end {
+        if header_bytes + 8 > MAX_STRIDED_READ_BYTES {
+            return Err(invalid("Too many WAV chunk headers for waveform sampling"));
+        }
         reader.seek(SeekFrom::Start(offset))?;
         let mut chunk = [0; 8];
         reader.read_exact(&mut chunk)?;
@@ -115,6 +119,9 @@ fn wave_data(reader: &mut (impl Read + Seek)) -> io::Result<WaveData> {
             b"fmt " => {
                 if len < 16 || start + len > end || frame_bytes.is_some() {
                     return Err(invalid("Invalid WAV format chunk"));
+                }
+                if header_bytes + 16 > MAX_STRIDED_READ_BYTES {
+                    return Err(invalid("Too many WAV chunk headers for waveform sampling"));
                 }
                 let mut fmt = [0; 16];
                 reader.read_exact(&mut fmt)?;
@@ -178,7 +185,7 @@ pub fn extract_wav_waveform<R: Read + Seek>(
         }
         Ok(summarize(peaks))
     } else {
-        let budget = (64 * 1024 - 1usize).saturating_sub(data.header_bytes);
+        let budget = MAX_STRIDED_READ_BYTES.saturating_sub(data.header_bytes);
         let frames = STRIDED_WINDOW_FRAMES.min(budget / (count * width));
         if frames == 0 {
             return Err(invalid("Too many WAV chunk headers for waveform sampling"));
@@ -415,5 +422,16 @@ mod tests {
         assert_eq!(wav.windows.len(), 256);
         assert!(wav.windows.iter().all(|(pos, n)| pos % 4 == 0 && n % 4 == 0));
         Ok(())
+    }
+
+    #[test]
+    fn excessive_ancillary_chunks_abort_before_exceeding_read_budget() {
+        let mut wav = b"RIFF\0\0\0\0WAVE".to_vec();
+        for _ in 0..9_000 {
+            wav.extend_from_slice(b"JUNK\0\0\0\0");
+        }
+        let size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        assert!(extract_wav_waveform(&mut Cursor::new(wav), DEFAULT_WAVEFORM_BUCKETS).is_err());
     }
 }
