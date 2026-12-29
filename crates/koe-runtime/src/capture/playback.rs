@@ -117,6 +117,10 @@ fn waveform_timeline_is_contiguous(
     seg_ns.abs_diff(u128::from(duration_ns)) <= 50_000_000
 }
 
+fn is_default_playback_rate(rate: &f32) -> bool {
+    (*rate - 1.0).abs() < f32::EPSILON
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlaybackSnapshotDto {
@@ -125,6 +129,7 @@ pub(crate) struct PlaybackSnapshotDto {
     lane: Option<String>,
     position_ms: u64,
     is_playing: bool,
+    #[serde(skip_serializing_if = "is_default_playback_rate")]
     rate: f32,
     lanes: Vec<PlaybackLaneDto>,
     asset: Option<PlaybackAssetDto>,
@@ -516,7 +521,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut rt = KoeRuntime::open(&dir).expect("open runtime");
         let before: serde_json::Value = serde_json::from_str(&rt.snapshot_json(100)).expect("snap");
-        assert_eq!(before["playback"]["rate"], 1.0);
+        assert!(before["playback"].get("rate").is_none());
         let req_before = before["playback"]["requestId"].as_u64().expect("req");
 
         let after: serde_json::Value = serde_json::from_str(
@@ -525,6 +530,13 @@ mod tests {
         .expect("dispatch");
         assert_eq!(after["playback"]["rate"], 1.5);
         assert_eq!(after["playback"]["requestId"].as_u64(), Some(req_before));
+
+        let reset: serde_json::Value = serde_json::from_str(
+            &rt.dispatch_json(r#"{"type":"set_playback_rate","rate":1.0}"#, 102),
+        )
+        .expect("reset");
+        assert!(reset["playback"].get("rate").is_none());
+        assert_eq!(reset["playback"]["requestId"].as_u64(), Some(req_before));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
