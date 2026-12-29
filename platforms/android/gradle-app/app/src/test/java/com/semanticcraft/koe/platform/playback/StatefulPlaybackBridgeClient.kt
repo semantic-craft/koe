@@ -60,6 +60,7 @@ internal class StatefulPlaybackBridgeClient(
                         positionMs = 0L,
                         isPlaying = false,
                         requestId = snapshot.playback.requestId + 1L,
+                        rate = snapshot.playback.rate,
                         lane = defaultLane,
                         lanes = listOf(
                             PlaybackLaneSnapshot("microphone", available = assetsByKey.containsKey(recordId to "microphone")),
@@ -101,6 +102,13 @@ internal class StatefulPlaybackBridgeClient(
                         asset = asset,
                         requestId = snapshot.playback.requestId + 1L,
                     ),
+                )
+            }
+            "set_playback_rate" -> {
+                val rate = PlaybackSpeed.fromRate(obj["rate"]?.jsonPrimitive?.content?.toFloatOrNull() ?: 1f).rate
+                snapshot = snapshot.copy(
+                    generation = snapshot.generation + 1L,
+                    playback = snapshot.playback.copy(rate = rate),
                 )
             }
             "trash_record" -> {

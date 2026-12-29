@@ -50,6 +50,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.TimeLabel
+import com.semanticcraft.koe.platform.playback.PlaybackSpeed
 import com.semanticcraft.koe.platform.playback.PlaybackSpeedStore
 import com.semanticcraft.koe.ui.components.KoeBadge
 import com.semanticcraft.koe.ui.components.StableList
@@ -68,7 +69,7 @@ fun AndroidPlayerBar(
     val nav by store.navigation.collectAsStateWithLifecycle()
     val asset = playback.asset ?: return
     if (playback.recordId != nav.detailId) return
-    val speed by PlaybackSpeedStore.speed.collectAsStateWithLifecycle()
+    val speed = PlaybackSpeed.fromRate(playback.rate)
 
     val colors = KoeTheme.colors
     val durationMs = (asset.durationNs / 1_000_000L).takeIf { it > 0L } ?: nav.detailDurationMs.coerceAtLeast(1L)
@@ -166,7 +167,11 @@ fun AndroidPlayerBar(
                 }
                 Spacer(Modifier.weight(1f))
                 Surface(
-                    onClick = PlaybackSpeedStore::cycle,
+                    onClick = {
+                        val next = speed.next()
+                        PlaybackSpeedStore.save(next)
+                        store.send(HostCommand.SetPlaybackRate(next.rate))
+                    },
                     modifier = Modifier.minimumInteractiveComponentSize().width(64.dp).testTag("player-speed-button"),
                     shape = KoeShapes.pill,
                     color = colors.brandSoft,

@@ -4,20 +4,18 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class PlaybackSpeedStoreTest {
-    @Test fun cyclesAndRestoresOnlyKnownRates() {
-        PlaybackSpeedStore.set(PlaybackSpeed.X1)
-        try {
-            for (rate in listOf(1f, 1.25f, 1.5f, 2f)) {
-                assertEquals(PlaybackSpeed.fromRate(rate), PlaybackSpeedStore.speed.value)
-                assertEquals(rate, PlaybackSpeedStore.speed.value.rate, 0f)
-                PlaybackSpeedStore.cycle()
-            }
-            assertEquals(PlaybackSpeed.X1, PlaybackSpeedStore.speed.value)
-            assertEquals(PlaybackSpeed.X1, PlaybackSpeed.fromRate(Float.NaN))
-            assertEquals(PlaybackSpeed.X1, PlaybackSpeed.fromRate(1.75f))
-        } finally {
-            PlaybackSpeedStore.set(PlaybackSpeed.X1)
+    @Test fun cyclesAndSnapsRatesConsistentlyWithRust() {
+        var speed = PlaybackSpeed.X1
+        for (rate in listOf(1f, 1.25f, 1.5f, 2f)) {
+            assertEquals(PlaybackSpeed.fromRate(rate), speed)
+            assertEquals(rate, speed.rate, 0f)
+            speed = speed.next()
         }
+        assertEquals(PlaybackSpeed.X1, speed)
+        assertEquals(PlaybackSpeed.X1, PlaybackSpeed.fromRate(Float.NaN))
+        assertEquals(PlaybackSpeed.X1, PlaybackSpeed.fromRate(-1f))
+        assertEquals(PlaybackSpeed.X15, PlaybackSpeed.fromRate(1.45f))
+        assertEquals(PlaybackSpeed.X2, PlaybackSpeed.fromRate(3f))
     }
 
     @Test fun clampsSeeksWithoutOverflow() {

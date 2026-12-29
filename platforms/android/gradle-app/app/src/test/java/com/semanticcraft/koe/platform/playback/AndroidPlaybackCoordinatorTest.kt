@@ -158,12 +158,12 @@ class AndroidPlaybackCoordinatorTest {
     @Test fun appliesCurrentRateOnOpenAndChangesItWithoutRestartingPlayback() {
         val h = createHarness()
         try {
-            PlaybackSpeedStore.set(PlaybackSpeed.X125)
+            h.store.send(HostCommand.SetPlaybackRate(1.25f))
             h.store.send(HostCommand.SelectRecord("rec-1"))
             val sink = h.openedSinks.single()
             assertEquals(1.25f, sink.rate, 0f)
             h.store.send(HostCommand.Playback(true))
-            PlaybackSpeedStore.cycle()
+            h.store.send(HostCommand.SetPlaybackRate(1.5f))
             h.hostCoordinator.tickOnce()
             assertEquals(1.5f, sink.rate, 0f)
             assertEquals(1, sink.playCount)
@@ -173,7 +173,6 @@ class AndroidPlaybackCoordinatorTest {
             assertEquals(1.5f, h.openedSinks.last().rate, 0f)
         } finally {
             h.hostCoordinator.shutdown()
-            PlaybackSpeedStore.set(PlaybackSpeed.X1)
         }
     }
 

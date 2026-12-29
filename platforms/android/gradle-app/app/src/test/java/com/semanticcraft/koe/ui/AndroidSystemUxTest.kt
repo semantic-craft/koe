@@ -90,13 +90,22 @@ class AndroidSystemUxTest {
     }
 
     @Test fun speedCyclesAndSkipButtonsSeekFromPlaybackPosition() {
-        val store = store()
+        bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture) { current, cmd ->
+            if (cmd["type"]?.jsonPrimitive?.content == "set_playback_rate") {
+                val rate = cmd["rate"]?.jsonPrimitive?.content?.toFloatOrNull() ?: 1f
+                current.copy(generation = current.generation + 1L, playback = current.playback.copy(rate = rate))
+            } else {
+                current
+            }
+        }
+        val store = HostSessionStore("/tmp/koe-system-ux", bridge = bridge)
         ui.setContent { KoeTheme { AndroidPlayerBar(store) } }
         val speed = ui.onNodeWithTag("player-speed-button")
         for (label in listOf("1x", "1.25x", "1.5x", "2x")) {
             speed.assertIsDisplayed().assertTextEquals(label).performClick()
         }
         speed.assertTextEquals("1x")
+        assertEquals(listOf("1.25", "1.5", "2.0", "1.0"), commands("set_playback_rate").map { it["rate"]!!.jsonPrimitive.content })
         ui.onNodeWithTag("player-skip-backward").assertIsDisplayed().performClick()
         ui.onNodeWithTag("player-skip-forward").assertIsDisplayed().performClick()
         assertEquals(listOf("0", "27000"), commands("seek").map { it["positionMs"]!!.jsonPrimitive.content })
