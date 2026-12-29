@@ -181,6 +181,9 @@ fn validate_edit(spine: &UtteranceSpine, edit: &SegmentTermEdit) -> Result<(), P
 
 impl ProductWorkspace {
     /// Accepts a minutes term and corrects its cited transcript segments.
+    ///
+    /// Matches entries by exact trimmed spelling and merges repeated non-dismissed entries
+    /// (which can arise across multi-block assembled minutes) so every cited segment is updated.
     pub fn adopt_minute_term(
         &mut self,
         record_id: &str,
@@ -188,21 +191,61 @@ impl ProductWorkspace {
     ) -> Result<TermAdoptionReceipt, ProductError> {
         let record = self.record(record_id).ok_or(ProductError::UnknownRecord)?;
         record.ensure_transcript_editable()?;
-        let name = term_name.trim().to_lowercase();
-        let (index, term) = record
+        let target = term_name.trim();
+        let active: Vec<(usize, &MinuteTerm)> = record
             .aggregate
             .minutes
             .iter()
             .flat_map(|minutes| minutes.terms.iter())
             .enumerate()
-            .find(|(_, term)| term.term.trim().to_lowercase() == name)
-            .ok_or_else(|| ProductError::InvalidInput("未找到该纪要术语".into()))?;
+            .filter(|(_, term)| term.adoption != MinuteTermAdoption::Dismissed)
+            .collect();
+        let exact: Vec<(usize, &MinuteTerm)> = active
+            .iter()
+            .copied()
+            .filter(|(_, term)| term.term.trim() == target)
+            .collect();
+        let matches = if !exact.is_empty() {
+            exact
+        } else {
+            let lower = target.to_lowercase();
+            active
+                .into_iter()
+                .filter(|(_, term)| term.term.trim().to_lowercase() == lower)
+                .collect()
+        };
+        if matches.is_empty() {
+            return Err(ProductError::InvalidInput("未找到该纪要术语".into()));
+        }
+        let indices: Vec<usize> = matches.iter().map(|(i, _)| *i).collect();
+        let adopt = matches
+            .iter()
+            .any(|(_, term)| term.adoption != MinuteTermAdoption::Adopted);
+        let mut merged_heard = Vec::new();
+        let mut merged_citations = Vec::new();
+        for (_, term) in &matches {
+            if term.adoption == MinuteTermAdoption::Adopted {
+                continue;
+            }
+            merged_heard.extend(term.heard.iter().cloned());
+            merged_citations.extend(term.citations.iter().copied());
+        }
+        let merged = MinuteTerm {
+            term: matches[0].1.term.clone(),
+            definition: matches[0].1.definition.clone(),
+            heard: merged_heard,
+            adoption: if adopt {
+                MinuteTermAdoption::Suggested
+            } else {
+                MinuteTermAdoption::Adopted
+            },
+            citations: merged_citations,
+        };
         let vocabulary = &self.provider_configuration.minutes_vocabulary;
-        let plan = plan_minute_term_adoption(&record.aggregate.spine, term, vocabulary)?;
+        let plan = plan_minute_term_adoption(&record.aggregate.spine, &merged, vocabulary)?;
         for edit in &plan.edits {
             validate_edit(&record.aggregate.spine, edit)?;
         }
-        let adopt = term.adoption != MinuteTermAdoption::Adopted;
         let mut content_revision = record.content_revision;
         let mut updated_segments = 0;
 
@@ -216,13 +259,16 @@ impl ProductWorkspace {
             content_revision = receipt.content_revision;
         }
         if adopt {
-            let term = self
+            let minutes = self
                 .records
                 .get_mut(record_id)
                 .and_then(|r| r.aggregate.minutes.as_mut())
-                .and_then(|m| m.terms.get_mut(index))
                 .ok_or(ProductError::InvalidEvidence)?;
-            term.adoption = MinuteTermAdoption::Adopted;
+            for index in indices {
+                if let Some(term) = minutes.terms.get_mut(index) {
+                    term.adoption = MinuteTermAdoption::Adopted;
+                }
+            }
         }
         if plan.vocabulary_added || adopt {
             self.provider_configuration.minutes_vocabulary = plan.next_vocabulary;
@@ -508,6 +554,40 @@ mod tests {
         ));
         assert_eq!(ws, before);
         assert_eq!(ws.record_version("r"), before.record_version("r"));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_entries_merge_citations_and_preserve_exact_case() -> Result<(), ProductError> {
+        let mut ws = workspace("科伊")?;
+        let third = ws.append_transcript("r", "科伊未引用", 2, 3, "test")?;
+        let ids = ws.records()["r"].aggregate.spine.segment_ids();
+        let minutes = ws
+            .records
+            .get_mut("r")
+            .and_then(|r| r.aggregate.minutes.as_mut())
+            .ok_or(ProductError::UnknownRecord)?;
+        minutes.terms = vec![
+            candidate("Koe", &["科伊"], vec![ids[0]]),
+            candidate("Koe", &["科伊"], vec![ids[1]]),
+            candidate("koe", &["科伊"], vec![third]),
+        ];
+        let receipt = ws.adopt_minute_term("r", "Koe")?;
+        assert_eq!(receipt.updated_segments, 2);
+        let spine = &ws.records()["r"].aggregate.spine;
+        assert_eq!(spine.get(ids[0]).map(|s| s.text.as_str()), Some("Koe 和Koe"));
+        assert_eq!(spine.get(ids[1]).map(|s| s.text.as_str()), Some("Koe"));
+        // Distinct lower-case entry remains untouched and suggested.
+        assert_eq!(spine.get(third).map(|s| s.text.as_str()), Some("科伊未引用"));
+        let terms = &ws.records()["r"]
+            .aggregate
+            .minutes
+            .as_ref()
+            .ok_or(ProductError::UnknownRecord)?
+            .terms;
+        assert_eq!(terms[0].adoption, MinuteTermAdoption::Adopted);
+        assert_eq!(terms[1].adoption, MinuteTermAdoption::Adopted);
+        assert_eq!(terms[2].adoption, MinuteTermAdoption::Suggested);
         Ok(())
     }
 }
