@@ -127,6 +127,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
 
     case playback(isPlaying: Bool)
     case selectPlaybackLane(lane: String)
+    case setPlaybackRate(rate: Float)
     case seek(positionMs: UInt64)
 
     case startCaptureMode(mode: CaptureMode, stayOnPage: Bool = false)
@@ -178,7 +179,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case project, date, archived, includeAnalysis, includeSources
         case windowDays, query, limit
         case itemId, decision, completed, due, speaker, fromSpeaker, toSpeaker
-        case question, scope, positionMs, isPlaying, lane
+        case question, scope, positionMs, isPlaying, lane, rate
         case enabled, mode, action, clockNs, source, fileId
         case engine, modelId, policy, apiKey, deepseekApiKey, doubaoApiKey, clearDoubaoApiKey, asrProvider, asrModel, llmProvider
         case model, enableThinking, qwenWorkspaceId, asrEndpoint, chatEndpoint, authorize, provider
@@ -235,6 +236,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .summarize: "summarize"
         case .playback: "playback"
         case .selectPlaybackLane: "select_playback_lane"
+        case .setPlaybackRate: "set_playback_rate"
         case .seek: "seek"
         case .startCaptureMode: "start_capture_mode"
         case .captureAction: "capture_action"
@@ -392,6 +394,8 @@ public enum HostCommand: Encodable, Equatable, Sendable {
             try c.encode(isPlaying, forKey: .isPlaying)
         case let .selectPlaybackLane(lane):
             try c.encode(lane, forKey: .lane)
+        case let .setPlaybackRate(rate):
+            try c.encode(rate, forKey: .rate)
         case let .seek(positionMs):
             try c.encode(positionMs, forKey: .positionMs)
         case let .startCaptureMode(mode, stayOnPage):

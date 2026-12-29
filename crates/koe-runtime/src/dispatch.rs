@@ -576,6 +576,7 @@ impl KoeRuntime {
             HostIntent::Seek { position_ms } => self.seek_playback(position_ms)?,
             HostIntent::Playback { is_playing } => self.set_playback(is_playing)?,
             HostIntent::SelectPlaybackLane { lane } => self.select_playback_lane(lane)?,
+            HostIntent::SetPlaybackRate { rate } => self.set_playback_rate(rate),
             HostIntent::DeviceOpenGuide => {
                 if !self.store.state().ble_auto_connect {
                     self.commit_meta_and_items(|w| {
