@@ -393,7 +393,7 @@
         "updated_at": "2026-12-24T15:51:10Z"
       }
     ],
-    "main": "575c1158cedc0e0d69abbf4f82c03f3b3d488151",
+    "main": "0f266cfebda64b77769401d5c58d245d98a4550a",
     "open_pulls": [],
     "pulls": [
       {
@@ -2323,9 +2323,168 @@
         "merged": true,
         "number": 973,
         "state": "closed"
+      },
+      {
+        "base": "575c1158cedc0e0d69abbf4f82c03f3b3d488151",
+        "head": "3d79b9e438882a0d0be8416aff6c11855d6c4182",
+        "merge_commit": "5cb8b9d53b97a437e813c8e78fb683a73e2eb8eb",
+        "merged": true,
+        "number": 974,
+        "state": "closed"
+      },
+      {
+        "base": "5cb8b9d53b97a437e813c8e78fb683a73e2eb8eb",
+        "head": "a4b92fc0a06c6490c22f36aa299811e96cb1cf42",
+        "merge_commit": "4096c71fcb70eb804045170d2563fe44560e56d6",
+        "merged": true,
+        "number": 975,
+        "state": "closed"
+      },
+      {
+        "base": "4096c71fcb70eb804045170d2563fe44560e56d6",
+        "head": "87ff727219fd584f7023789b05381cb6468c6b4b",
+        "merge_commit": "2b19558cb76463a59f442d291105f266520dcf01",
+        "merged": true,
+        "number": 976,
+        "state": "closed"
+      },
+      {
+        "base": "2b19558cb76463a59f442d291105f266520dcf01",
+        "head": "78ec87722eb03941f564f5e77aca9220de59f182",
+        "merge_commit": "90549f4dc03ee6d7b6b8fa269469ef95aac0397c",
+        "merged": true,
+        "number": 977,
+        "state": "closed"
+      },
+      {
+        "base": "12ce2a9eda51d18bf359330b9baedd8daae5e3af",
+        "head": "670455030ed10d802de084d8cd0800c633aa6fca",
+        "merge_commit": "1c33b5f8ac24e1ccf35f9c5f851ea30c88524a31",
+        "merged": true,
+        "number": 978,
+        "state": "closed"
+      },
+      {
+        "base": "90549f4dc03ee6d7b6b8fa269469ef95aac0397c",
+        "head": "fc954c78c6e408ce8f4ece34697f5d0938b9294a",
+        "merge_commit": "baeac852f447484e55712272b2808d3434f543fa",
+        "merged": true,
+        "number": 979,
+        "state": "closed"
+      },
+      {
+        "base": "90549f4dc03ee6d7b6b8fa269469ef95aac0397c",
+        "head": "6a09cd73fc1625dc93626b8ee2d4deaac11b89f2",
+        "merge_commit": "12ce2a9eda51d18bf359330b9baedd8daae5e3af",
+        "merged": true,
+        "number": 980,
+        "state": "closed"
+      },
+      {
+        "base": "1c33b5f8ac24e1ccf35f9c5f851ea30c88524a31",
+        "head": "5a482a73b5fa48a3a227e12d6721678495623b3e",
+        "merge_commit": "aaa74d2c8c9b85ebef22b59ee6212e2bb801856e",
+        "merged": true,
+        "number": 981,
+        "state": "closed"
+      },
+      {
+        "base": "aaa74d2c8c9b85ebef22b59ee6212e2bb801856e",
+        "head": "74f7affe060c9bf87d42e76a367fcb45254120dc",
+        "merge_commit": "bda298c63d5aa6414a825d1f2cb1808cb07126b2",
+        "merged": true,
+        "number": 982,
+        "state": "closed"
+      },
+      {
+        "base": "aaa74d2c8c9b85ebef22b59ee6212e2bb801856e",
+        "head": "b1996b37dee5c37cb719bcf239275b46d224542e",
+        "merge_commit": "e7ba0f1e7c62674a10b403d88d04e255949eff65",
+        "merged": true,
+        "number": 983,
+        "state": "closed"
+      },
+      {
+        "base": "aaa74d2c8c9b85ebef22b59ee6212e2bb801856e",
+        "head": "a01b9aaf4d4399891bdaff5dd71933e84be3b6d1",
+        "merge_commit": "eb2d1fed544c49fa8073285e9e6a2e00c5d80e5c",
+        "merged": true,
+        "number": 984,
+        "state": "closed"
+      },
+      {
+        "base": "aaa74d2c8c9b85ebef22b59ee6212e2bb801856e",
+        "head": "a98154678f7254967cecf6083144c7b69833d35a",
+        "merge_commit": "293f4a92de18ff7d517875f01b1c2094f9b74026",
+        "merged": true,
+        "number": 985,
+        "state": "closed"
+      },
+      {
+        "base": "34c31948096b69d8beee48c22a49d9d85f312fb6",
+        "head": "4665fc87812decfbc9b5f93ef95f8461c136b067",
+        "merge_commit": "626ad6ac0f5af1229bbe65d65f488a6266872ae2",
+        "merged": true,
+        "number": 986,
+        "state": "closed"
+      },
+      {
+        "base": "34c31948096b69d8beee48c22a49d9d85f312fb6",
+        "head": "7b47b6e73402ce05d9502d7b5d1d01c000b6b51f",
+        "merge_commit": "2a19e2b961432b8f0653d28b4ea4e0006fa0d8ca",
+        "merged": true,
+        "number": 987,
+        "state": "closed"
+      },
+      {
+        "base": "70a1206c803e08a95124f324c7451735b8f3dfb2",
+        "head": "e044cafd3d2d03272838224446fc75cb1e2e8eac",
+        "merge_commit": "1822df3f738a6e8d511e6d58a95fc9f95e077caa",
+        "merged": true,
+        "number": 988,
+        "state": "closed"
+      },
+      {
+        "base": "e7ba0f1e7c62674a10b403d88d04e255949eff65",
+        "head": "806fc17b5bd881578b77adff3029ed8b239b14d8",
+        "merge_commit": "34c31948096b69d8beee48c22a49d9d85f312fb6",
+        "merged": true,
+        "number": 989,
+        "state": "closed"
+      },
+      {
+        "base": "e7ba0f1e7c62674a10b403d88d04e255949eff65",
+        "head": "01811b3c63f1439092fee0c44543affe01bc36bf",
+        "merge_commit": "70a1206c803e08a95124f324c7451735b8f3dfb2",
+        "merged": true,
+        "number": 990,
+        "state": "closed"
+      },
+      {
+        "base": "1822df3f738a6e8d511e6d58a95fc9f95e077caa",
+        "head": "c2e0ca19dfc3f1d839ae958ca6c2f2c118d3641b",
+        "merge_commit": "92c68efc8b7bd558c41bd64192adbc95d6ab84f8",
+        "merged": true,
+        "number": 991,
+        "state": "closed"
+      },
+      {
+        "base": "92c68efc8b7bd558c41bd64192adbc95d6ab84f8",
+        "head": "c5576cf773b645af49600f8a722356fe1c4142ea",
+        "merge_commit": "0f266cfebda64b77769401d5c58d245d98a4550a",
+        "merged": true,
+        "number": 992,
+        "state": "closed"
       }
     ],
     "releases": [
+      {
+        "draft": false,
+        "id": 502874338,
+        "prerelease": false,
+        "published_at": "2026-12-29T18:58:41Z",
+        "tag": "v2.10.0"
+      },
       {
         "draft": false,
         "id": 497397567,
@@ -2388,18 +2547,11 @@
         "prerelease": false,
         "published_at": "2026-11-22T04:31:37Z",
         "tag": "v2.7.1"
-      },
-      {
-        "draft": false,
-        "id": 453641451,
-        "prerelease": false,
-        "published_at": "2026-11-21T11:26:50Z",
-        "tag": "v2.7.0"
       }
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-25T16:29:52.603479Z",
+  "observed_at": "2026-12-29T20:35:51.872677Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -2488,6 +2640,80 @@
     {
       "id": "rust-product",
       "items": [
+        {
+          "id": "tri-platform-playback-ux-intelligence-v2100",
+          "title": "三端波形回听与倍速权威、高频体验齐平、术语热词闭环、跨记录查重与 v2.10.0 发版（#978–#992）",
+          "status": "done",
+          "summary": "完成全端音频回听体验、日常交互齐平、术语自进化闭环、跨记录查重与多日演进引擎升级并发布 v2.10.0（构建 26，#992）：纯 Rust WAV/PCM16 波形提取与 16 槽有界缓存投射（#983，KOE_NO_WAVEFORM_PEAKS=1 可回退），将播放倍速（1.0x/1.25x/1.5x/2.0x）与稀疏时间轴防错位波形抑制收口至 Rust 快照权威（#989）；Apple（#986）与 Android（#987）升级可点可拖波形进度条、±15s 跳转、跨重启倍速恢复、iOS NowPlaying 倍速同步与 Android AudioTrack 倍速 + Notification.MediaStyle 锁屏通知；三端补齐标重点、说话人一键合并、带引文摘录、macOS 快捷键与问 AI 任选记录（#982/#984/#985）；打通术语纠错与热词自进化闭环（#988/#991）、跨记录待办查重/改期轻提示（KOE_NO_ITEM_DEDUP_HINTS=1 可回退）、跨模式多日演进打包器与六套件离线评测 quality_eval --strict 6/6（#990）、koe-accept.py v2 兼容修复（#981）及会议摘要逐句核实回听与录音豆引导对齐（#978/#979/#980）。GitHub Release v2.10.0 已上传 Apple 公证 Koe-2.10.0-macos-arm64.zip（Notary e43f45a3-3835-4597-b9f9-0d73f4601126，SHA-256 38b8f985...）与签名 Koe-2.10.0-android-arm64.apk（Run 52591307184），Karios 与 Helios 双机已安装运行公证版 2.10.0（26）；iOS TestFlight Build 26 待 Helios 屏幕/钥匙串解锁后执行 scripts/release-ios-testflight.sh 上传。",
+          "evidence": [
+            {
+              "kind": "pull",
+              "ref": 978,
+              "note": "squash 1c33b5f8：会议摘要逐句核实回听、复核承诺与改口并按观点摘引。"
+            },
+            {
+              "kind": "pull",
+              "ref": 982,
+              "note": "squash bda298c6：iOS 全局标重点、说话人一键合并、带引文摘录、DJI 导入卡片与列表/设置齐平。"
+            },
+            {
+              "kind": "pull",
+              "ref": 983,
+              "note": "squash e7ba0f1e：纯引擎 WAV 波形包络与静音区间提取，16 槽有界缓存向后兼容投射 waveformPeaks。"
+            },
+            {
+              "kind": "pull",
+              "ref": 984,
+              "note": "squash eb2d1fed：macOS 桌面导航与录音/回放快捷键，问 AI 任选记录与一键复制。"
+            },
+            {
+              "kind": "pull",
+              "ref": 985,
+              "note": "squash 293f4a92：Android 标重点与通知动作（响应式窄宽屏）、说话人一键合并、带引文摘录与 SAF/同步设置齐平。"
+            },
+            {
+              "kind": "pull",
+              "ref": 986,
+              "note": "squash 626ad6ac：macOS/iOS 波形进度条（@GestureState）、四档倍速、±15s 与锁屏倍速同步。"
+            },
+            {
+              "kind": "pull",
+              "ref": 987,
+              "note": "squash 2a19e2b9：Android 波形进度条、AudioTrack 倍速、±15s 与 MediaSession + Notification.MediaStyle 锁屏控制。"
+            },
+            {
+              "kind": "pull",
+              "ref": 988,
+              "note": "squash 1822df3f：术语纠错与热词自进化闭环（纯引擎规划 + commit_record 原子写入 + 三端卡片）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 989,
+              "note": "squash 34c31948：播放倍速收口至 Rust 快照权威并抑制稀疏时间轴错位波形投射。"
+            },
+            {
+              "kind": "pull",
+              "ref": 990,
+              "note": "squash 70a1206c：跨记录待办查重/改期提示、跨模式多日演进打包器与六套件离线评测门禁 quality_eval --strict 6/6。"
+            },
+            {
+              "kind": "pull",
+              "ref": 991,
+              "note": "squash 92c68efc：将 glossary_feedback 与 item_dedup 归入 product/review/ 保持 deslop-please 增量归零（100→100）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 992,
+              "note": "squash 0f266cfe：三端版本锁步至 2.10.0（构建 26）与发行文档同步。"
+            },
+            {
+              "kind": "release",
+              "ref": "v2.10.0",
+              "note": "GitHub Release v2.10.0 已上传 Apple 公证 Koe-2.10.0-macos-arm64.zip（Notary e43f45a3-3835-4597-b9f9-0d73f4601126）与签名 Koe-2.10.0-android-arm64.apk（Run 52591307184）。"
+            }
+          ],
+          "next": "解锁 Helios 后运行 ./scripts/release-ios-testflight.sh 上传 iOS TestFlight Build 26，并按 #966、#968、#915 完成真机录音、倍速听感与实体硬件验收。"
+        },
         {
           "evidence": [
             {
@@ -3755,33 +3981,33 @@
           "title": "语音笔记整篇归篇、独立双目录与跨片原话核实（v2.9.0 / #967 / #969）"
         },
         {
-          "id": "extreme-opt-and-macos-ui-v291",
-          "title": "Rust 共享内核极限优化、架构瘦身、macOS UI/UX 升级与三端发版（v2.9.1 / #972 / #973）",
-          "status": "done",
-          "summary": "完成三轮（1+2）零上下文极限性能重构、架构瘦身与 macOS 原生极简界面升级（#972）并同步发布 v2.9.1（构建 25，#973）：隔离 200 条真实语料实测中，SQLite 有界页缓存与 FTS5 32-rowid 批量回查使英文/中文检索分别提速 5.94x / 3.93x，空目录只读检查降至 3.69 ms（-79.6%，零磁盘写入）；引入 LazyProviderPool、OfflineSpeechWorker 懒加载、零分配 ProjectionHasher、零拷贝 FFI 入参、Slicing-by-4 Ogg CRC 与 4x u32 AES-CTR 就地解密（10k 包基准 2.00x），libkoe_host_api.a 体积压减 52.7%、独立 koe CLI 体积压减 44.5%，deslop-please 债务由 114 降至 99；macOS 异步会话打开并消除快照与 18 切片双重持有（冷启动就绪 -29.1%，静置 phys_footprint -17.7%，修复异步释放句柄泄漏），重构 6 视图 Apple 极简视觉层级并修复侧栏徽标计数、焦点环与已归档胶囊裁切。三端正式分发均已完成：GitHub Release v2.9.1 上传 Apple 公证 Koe-2.9.1-macos-arm64.zip（Notary 2f050a50-1f0e-4b2e-9940-9ece5161be27）与 Android 签名 APK（Run 51798932527），Helios 已上传 iOS TestFlight Build 25（VALID，Delivery UUID 0b812897-263f-41e3-abdc-6ed9a535e444），Karios 与 Helios 双机已同步安装运行 2.9.1（25）。",
           "evidence": [
             {
               "kind": "pull",
-              "ref": 972,
-              "note": "squash 057de928：1+2 轮零上下文极限性能优化、架构瘦身（deslop 114→99）、macOS UI/UX 极简升级与异步会话句柄泄漏修复。"
+              "note": "squash 057de928：1+2 轮零上下文极限性能优化、架构瘦身（deslop 114→99）、macOS UI/UX 极简升级与异步会话句柄泄漏修复。",
+              "ref": 972
             },
             {
               "kind": "pull",
-              "ref": 973,
-              "note": "squash 575c1158：三端版本锁步至 2.9.1（构建 25），更新发行说明、CHANGELOG 与双语 README。"
+              "note": "squash 575c1158：三端版本锁步至 2.9.1（构建 25），更新发行说明、CHANGELOG 与双语 README。",
+              "ref": 973
             },
             {
               "kind": "release",
-              "ref": "v2.9.1",
-              "note": "公开 GitHub Release v2.9.1（Koe 2.9.1 (25)）已上传公证 Koe-2.9.1-macos-arm64.zip（sha256 0d47b232…b3af）与签名 Koe-2.9.1-android-arm64.apk（sha256 22e25f5d…c77），Helios 已上传 iOS TestFlight Build 25（VALID，Delivery UUID 0b812897-263f-41e3-abdc-6ed9a535e444，IPA sha256 a5a12548…196b7d）。"
+              "note": "公开 GitHub Release v2.9.1（Koe 2.9.1 (25)）已上传公证 Koe-2.9.1-macos-arm64.zip（sha256 0d47b232…b3af）与签名 Koe-2.9.1-android-arm64.apk（sha256 22e25f5d…c77），Helios 已上传 iOS TestFlight Build 25（VALID，Delivery UUID 0b812897-263f-41e3-abdc-6ed9a535e444，IPA sha256 a5a12548…196b7d）。",
+              "ref": "v2.9.1"
             },
             {
               "kind": "file",
-              "ref": "docs/releases/v2.9.1.md",
-              "note": "v2.9.1（构建 25）三端发行说明、性能实测边界与分发清单。"
+              "note": "v2.9.1（构建 25）三端发行说明、性能实测边界与分发清单。",
+              "ref": "docs/releases/v2.9.1.md"
             }
           ],
-          "next": "物理真机录音、蓝牙录音豆与日常体验继续按 #966、#968 与 #915 独立验收，保持代码/自动化门禁与真机质量验收分离。"
+          "id": "extreme-opt-and-macos-ui-v291",
+          "next": "物理真机录音、蓝牙录音豆与日常体验继续按 #966、#968 与 #915 独立验收，保持代码/自动化门禁与真机质量验收分离。",
+          "status": "done",
+          "summary": "完成三轮（1+2）零上下文极限性能重构、架构瘦身与 macOS 原生极简界面升级（#972）并同步发布 v2.9.1（构建 25，#973）：隔离 200 条真实语料实测中，SQLite 有界页缓存与 FTS5 32-rowid 批量回查使英文/中文检索分别提速 5.94x / 3.93x，空目录只读检查降至 3.69 ms（-79.6%，零磁盘写入）；引入 LazyProviderPool、OfflineSpeechWorker 懒加载、零分配 ProjectionHasher、零拷贝 FFI 入参、Slicing-by-4 Ogg CRC 与 4x u32 AES-CTR 就地解密（10k 包基准 2.00x），libkoe_host_api.a 体积压减 52.7%、独立 koe CLI 体积压减 44.5%，deslop-please 债务由 114 降至 99；macOS 异步会话打开并消除快照与 18 切片双重持有（冷启动就绪 -29.1%，静置 phys_footprint -17.7%，修复异步释放句柄泄漏），重构 6 视图 Apple 极简视觉层级并修复侧栏徽标计数、焦点环与已归档胶囊裁切。三端正式分发均已完成：GitHub Release v2.9.1 上传 Apple 公证 Koe-2.9.1-macos-arm64.zip（Notary 2f050a50-1f0e-4b2e-9940-9ece5161be27）与 Android 签名 APK（Run 51798932527），Helios 已上传 iOS TestFlight Build 25（VALID，Delivery UUID 0b812897-263f-41e3-abdc-6ed9a535e444），Karios 与 Helios 双机已同步安装运行 2.9.1（25）。",
+          "title": "Rust 共享内核极限优化、架构瘦身、macOS UI/UX 升级与三端发版（v2.9.1 / #972 / #973）"
         }
       ],
       "title": "当前产品实现"
@@ -4534,7 +4760,7 @@
         {
           "evidence": [
             {
-              "kind": "release",
+              "kind": "note",
               "note": "公开 GitHub Release v2.7.0（tag 指向 4cf8b4d）已发布，附 Koe-2.7.0-macos-arm64.zip（sha256 9af9c0129cac71037fea3d56e916bd316f325d6510dd5b9301df848a65100483，8167440 bytes）、Koe-2.7.0-android-arm64.apk（sha256 3d8485f6a5c2efab23aa36968daa0bfc77e5ad9220bdee61ab0a7b744a23167c，49834913 bytes）、SHA256SUMS.txt 与 Koe-2.7.0-release-receipt.json。",
               "ref": "v2.7.0"
             },
@@ -5402,8 +5628,13 @@
           "evidence": [
             {
               "kind": "release",
-              "ref": "v2.9.1",
-              "note": "v2.9.1（构建 25）已发布签名 Android APK（Koe-2.9.1-android-arm64.apk，Run 51798932527）与 iOS TestFlight Build 25（VALID，App Store Connect App ID 6837671016，Delivery UUID 0b812897-263f-41e3-abdc-6ed9a535e444），物理真机录音与同源盲评按 #966、#968、#915 跟踪。"
+              "ref": "v2.10.0",
+              "note": "v2.10.0（构建 26）已发布签名 Android APK（Koe-2.10.0-android-arm64.apk，Run 52591307184）；iOS TestFlight Build 26（App Store Connect App ID 6837671016）待 Helios 钥匙串解锁后执行 scripts/release-ios-testflight.sh 上传。物理真机录音、倍速回听与锁屏媒体控制按 #966、#968、#915 跟踪。"
+            },
+            {
+              "kind": "release",
+              "note": "v2.9.1（构建 25）已发布签名 Android APK（Koe-2.9.1-android-arm64.apk，Run 51798932527）与 iOS TestFlight Build 25（VALID，App Store Connect App ID 6837671016，Delivery UUID 0b812897-263f-41e3-abdc-6ed9a535e444），物理真机录音与同源盲评按 #966、#968、#915 跟踪。",
+              "ref": "v2.9.1"
             },
             {
               "kind": "release",
@@ -5416,7 +5647,7 @@
               "ref": "v2.7.1"
             },
             {
-              "kind": "release",
+              "kind": "note",
               "note": "v2.7.0（构建 16）已发布签名 Android APK（Koe-2.7.0-android-arm64.apk）并完成 iOS 2.7.0（16）直装真机 Hermes（iPhone 17 Pro Max）与 KoeiOSApp.xcarchive 归档；物理硬件验收仍待执行。",
               "ref": "v2.7.0"
             },
@@ -5447,7 +5678,7 @@
             }
           ],
           "id": "mobile-physical-device-acceptance",
-          "next": "基于最新 v2.9.1 正式包在物理 iPhone/iPad 安装 TestFlight Build 25（App ID 6837671016）、在物理 Android 15/16 与 API 29–30 设备安装 Koe-2.9.1-android-arm64.apk，分别按 #966（随心闪记实机录音与原话核实）、#968（长录多主题、改口与同源盲评）及滚动真机验收总单 #915（收编原 #775/#777，配合 python3 scripts/koe-accept.py 只读核验）完成硬件与体验验收。",
+          "next": "基于最新 v2.10.0 正式包：在物理 Android 15/16 与 API 29–30 设备安装 Koe-2.10.0-android-arm64.apk（验证波形拖动、AudioTrack 倍速与 MediaStyle 锁屏通知），在 Helios 解锁后运行 ./scripts/release-ios-testflight.sh 上传 iOS TestFlight Build 26 并在物理 iPhone/iPad 验收，分别按 #966、#968 与 #915（配合 python3 scripts/koe-accept.py）推进硬件与体验验收。",
           "status": "unverified",
           "summary": "双端功能齐平代码、单测与模拟/仿真器 9 旅程 E2E 均已通过，最新公开版 v2.9.1（构建 25）已完成 Android RSA-4096 v2 签名 APK 发布（Koe-2.9.1-android-arm64.apk，含官方自适应与 Material You 单色图标）与 iOS TestFlight Build 25 分发（App Store Connect App ID 6837671016），物理移动设备硬件与真实录音体验保持独立验收（unverified）。iOS 侧（原 #775，归口 #915/#966/#968）待在物理 iPhone/iPad 验证 TestFlight Build 25 安装与 Keychain 升级保留、真实 soundcore Work（D3200）BLE 发现/实时录停/离线取回、杀进程后 CoreBluetooth willRestoreState 后台唤醒、锁屏与控制中心/AirPods 媒控按键、物理麦克风与 Apple 本机语音识别、iCloud Drive 文件同步以及真实外网模型调用；Android 侧（原 #777，归口 #915/#966/#968）待在物理 Android 15/16（16 KB 页大小，含 Pixel 11 Pro）与 API 29–30 设备验证 Koe-2.9.1-android-arm64.apk 安装与 GitHub 自更新、Android Keystore AES-256-GCM 凭据保留、实体 D3200 BLE 与前台通知栏暂停续录、物理麦克风/蓝牙路由与 AudioFocus 打断、真实 DocumentsUI 跨目录读写以及真实外网模型调用。",
           "title": "移动端物理真机硬件验收与签装发行（iOS #775 / Android #777）"
@@ -5923,7 +6154,26 @@
       970,
       971,
       972,
-      973
+      973,
+      974,
+      975,
+      976,
+      977,
+      978,
+      979,
+      980,
+      981,
+      982,
+      983,
+      984,
+      985,
+      986,
+      987,
+      988,
+      989,
+      990,
+      991,
+      992
     ],
     "reviewed_pulls": [
       904,
