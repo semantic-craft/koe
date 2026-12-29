@@ -5,12 +5,33 @@ public struct PlaybackSnapshot: Codable, Equatable, Sendable {
     public let positionMs: UInt64
     public let isPlaying: Bool
     public let requestId: UInt64
+    public let rate: Float
     public let lane: String?
     public let lanes: [PlaybackLaneSnapshot]
     public let asset: PlaybackAssetSnapshot?
 
+    public init(
+        recordId: String?,
+        positionMs: UInt64,
+        isPlaying: Bool,
+        requestId: UInt64,
+        rate: Float = 1.0,
+        lane: String?,
+        lanes: [PlaybackLaneSnapshot],
+        asset: PlaybackAssetSnapshot?
+    ) {
+        self.recordId = recordId
+        self.positionMs = positionMs
+        self.isPlaying = isPlaying
+        self.requestId = requestId
+        self.rate = rate
+        self.lane = lane
+        self.lanes = lanes
+        self.asset = asset
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case recordId, positionMs, isPlaying, requestId, lane, lanes, asset
+        case recordId, positionMs, isPlaying, requestId, rate, lane, lanes, asset
     }
 }
 
@@ -21,6 +42,7 @@ extension PlaybackSnapshot {
         positionMs = try values.decode(UInt64.self, forKey: .positionMs)
         isPlaying = try values.decode(Bool.self, forKey: .isPlaying)
         requestId = try values.decodeIfPresent(UInt64.self, forKey: .requestId) ?? 0
+        rate = try values.decodeIfPresent(Float.self, forKey: .rate) ?? 1.0
         lane = try values.decodeIfPresent(String.self, forKey: .lane)
         lanes = try values.decodeIfPresent([PlaybackLaneSnapshot].self, forKey: .lanes) ?? []
         asset = try values.decodeIfPresent(PlaybackAssetSnapshot.self, forKey: .asset)
@@ -95,6 +117,7 @@ extension PlaybackSnapshot {
             positionMs: positionMs,
             isPlaying: isPlaying,
             requestId: requestId,
+            rate: rate,
             lane: lane,
             lanes: lanes,
             asset: asset

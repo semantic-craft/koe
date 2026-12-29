@@ -328,6 +328,7 @@ data class PlaybackSnapshot(
     val positionMs: Long = 0L,
     val isPlaying: Boolean = false,
     val requestId: Long = 0L,
+    val rate: Float = 1f,
     val lane: String? = null,
     val lanes: List<PlaybackLaneSnapshot> = emptyList(),
     val asset: PlaybackAssetSnapshot? = null,
