@@ -6,6 +6,39 @@ import XCTest
 
 @MainActor
 final class IOSChromeInteractionTests: XCTestCase {
+    func testPlaybackControlsAndWaveformFallback() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = PlaybackPreferences(defaults: defaults)
+        try withStore { store in
+            let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ios-rich-snapshot", withExtension: "json"))
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            var playback = try XCTUnwrap(json["playback"] as? [String: Any])
+            var asset = try XCTUnwrap(playback["asset"] as? [String: Any])
+            for peaks: [UInt8] in [[], [4, 160, 255, 6]] {
+                asset["waveformPeaks"] = peaks
+                playback["asset"] = asset
+                json["playback"] = playback
+                let data = try JSONSerialization.data(withJSONObject: json)
+                XCTAssertTrue(store.loadDebugSnapshotFixtureJSON(String(decoding: data, as: UTF8.self)))
+                let id = try XCTUnwrap(store.navigation.detailId)
+                let view = IOSPlayerBarView(store: store, recordId: id, preferences: preferences)
+                let bar = try view.inspect()
+                XCTAssertNoThrow(try bar.find(viewWithAccessibilityIdentifier: "player-seek"))
+                if peaks.isEmpty {
+                    XCTAssertNoThrow(try bar.find(ViewType.Slider.self))
+                } else {
+                    XCTAssertNoThrow(try bar.find(WaveformScrubberView.self))
+                    XCTAssertNoThrow(try bar.find(viewWithAccessibilityIdentifier: "player-skip-backward"))
+                    XCTAssertNoThrow(try bar.find(viewWithAccessibilityIdentifier: "player-skip-forward"))
+                    try bar.find(viewWithAccessibilityIdentifier: "player-speed-button").button().tap()
+                    XCTAssertEqual(preferences.speed, .x125)
+                }
+            }
+        }
+    }
+
     func testDraggingKeepsPreviewLocalUntilRelease() {
         var draft: Double?
         var seeks: [UInt64] = []

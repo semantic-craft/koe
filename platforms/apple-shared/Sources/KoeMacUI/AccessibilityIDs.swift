@@ -438,6 +438,10 @@ public enum KoeAccessibilityID {
     public enum Player {
         public static let bar = "koe.player.bar"
         public static let playPauseButton = "koe.player.play-pause"
+        public static let skipBackwardButton = "koe.player.skip-backward"
+        public static let skipForwardButton = "koe.player.skip-forward"
+        public static let speedButton = "koe.player.speed"
+        public static let openRecordButton = "koe.player.open-record"
         public static let lanePicker = "koe.player.lane-picker"
         public static let seekSlider = "koe.player.seek-slider"
     }
@@ -835,6 +839,10 @@ public enum KoeAccessibilityID {
         Transcript.batchSpeakerCancelButton,
         Player.bar,
         Player.playPauseButton,
+        Player.skipBackwardButton,
+        Player.skipForwardButton,
+        Player.speedButton,
+        Player.openRecordButton,
         Player.lanePicker,
         Player.seekSlider,
         Ask.page,

@@ -23,13 +23,14 @@ final class IOSLockScreenIntegrationTests: XCTestCase {
     }
 
     private func snapshot(id: String? = "rec-meeting-1", position: UInt64 = 12_345,
-                          playing: Bool = true, asset: Bool = true) throws -> HostSnapshot {
+                          playing: Bool = true, rate: Float = 1.0, asset: Bool = true) throws -> HostSnapshot {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ios-rich-snapshot", withExtension: "json"))
         var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         var playback = try XCTUnwrap(json["playback"] as? [String: Any])
         playback["recordId"] = id
         playback["positionMs"] = position
         playback["isPlaying"] = playing
+        playback["rate"] = rate
         if asset {
             var plan = try XCTUnwrap(playback["asset"] as? [String: Any])
             plan["durationNs"] = 31_234_500_000
@@ -59,12 +60,20 @@ final class IOSLockScreenIntegrationTests: XCTestCase {
         let writes = center.writes
         controller.sync(first)
         XCTAssertEqual(center.writes, writes)
-        controller.sync(try snapshot(id: "rec-note-1", position: 900, playing: false, asset: false))
+        let faster = try snapshot(rate: 1.5)
+        controller.sync(faster)
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 1.5)
+        controller.sync(faster)
+        XCTAssertEqual(center.writes, writes + 1)
+        controller.sync(try snapshot(id: "rec-note-1", position: 900, playing: false, rate: 1.5, asset: false))
         XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "录音豆低功耗设计笔记")
         XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyPlaybackDuration] as? Double, 15)
         XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] as? Double, 0.9)
         XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0)
-        controller.sync(try snapshot(id: "unknown", asset: false))
+        controller.sync(try snapshot(id: "rec-note-1", position: 900, playing: false, rate: 2.0, asset: false))
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 0)
+        controller.sync(try snapshot(id: "unknown", rate: 2.0, asset: false))
+        XCTAssertEqual(center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] as? Double, 2)
         XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "Koe 录音")
         XCTAssertEqual(center.nowPlayingInfo?[MPMediaItemPropertyPlaybackDuration] as? Double, 0)
     }

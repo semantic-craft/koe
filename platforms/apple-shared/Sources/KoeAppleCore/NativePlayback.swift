@@ -120,7 +120,8 @@ public final class NativePlayback {
                     return
                 }
                 try updateSession(true)
-                if player.rate == 0 { player.play() }
+                let targetRate = PlaybackSpeed.nearest(desired.rate).rawValue
+                if player.rate != targetRate { player.rate = targetRate }
             }
             if currentMs != lastReportedPosition { report(desired, currentMs, playing: desired.isPlaying) }
         } catch {

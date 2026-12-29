@@ -69,7 +69,8 @@ final class IOSNowPlayingController {
         let durationSeconds: Double
         let durationMs: UInt64
         let positionMs: UInt64
-        let isPlaying: Bool
+        var rate: Double
+        var isPlaying: Bool { rate > 0 }
 
         init?(_ snapshot: HostSnapshot) {
             let playback = snapshot.playback
@@ -86,14 +87,14 @@ final class IOSNowPlayingController {
                 durationSeconds = Double(durationMs) / 1000
             }
             positionMs = playback.positionMs
-            isPlaying = playback.isPlaying
+            rate = playback.isPlaying ? Double(PlaybackSpeed.nearest(playback.rate).rawValue) : 0
         }
 
         var dictionary: [String: Any] {
             [MPMediaItemPropertyTitle: title, MPMediaItemPropertyArtist: "Koe",
              MPMediaItemPropertyPlaybackDuration: durationSeconds,
              MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(positionMs) / 1000,
-             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0]
+             MPNowPlayingInfoPropertyPlaybackRate: rate]
         }
     }
 
@@ -104,7 +105,8 @@ final class IOSNowPlayingController {
     private var info: Info?
     private var isShutdown = false
 
-    init(center: any IOSMediaCenter, refreshPosition: @escaping () -> Void = {},
+    init(center: any IOSMediaCenter,
+         refreshPosition: @escaping () -> Void = {},
          send: @escaping (HostCommand) -> Void) {
         self.center = center
         self.refreshPosition = refreshPosition
@@ -142,12 +144,10 @@ final class IOSNowPlayingController {
             guard let seconds, seconds.isFinite else { return .commandFailed }
             let millis = max(0, seconds) * 1000
             send(.seek(positionMs: millis >= Double(info.durationMs) ? info.durationMs : UInt64(millis)))
-        case .skipBackward:
-            let target = info.positionMs - min(15_000, info.positionMs)
-            send(.seek(positionMs: min(target, info.durationMs)))
-        case .skipForward:
-            let position = min(info.positionMs, info.durationMs)
-            send(.seek(positionMs: position + min(15_000, info.durationMs - position)))
+        case .skipBackward, .skipForward:
+            send(.seek(positionMs: PlaybackPreferences.clampedSeek(
+                positionMs: info.positionMs, deltaMs: command == .skipForward ? 15_000 : -15_000,
+                durationMs: info.durationMs)))
         }
         return .success
     }
