@@ -7,8 +7,8 @@ use crate::{
 use koe_client_services::product_store::RecordHeader;
 use koe_client_services::product_store::VoiceNoteRead;
 use koe_engine::domain::{
-    MeetingMinutes, MinutePoint, MinuteTopic, SegmentId, SummaryChapter, UtteranceSegment,
-    UtteranceSpine,
+    MeetingMinutes, MinutePoint, MinuteTerm, MinuteTermAdoption, MinuteTopic, SegmentId,
+    SummaryChapter, UtteranceSegment, UtteranceSpine,
 };
 use koe_engine::product::{
     compute_meeting_coverage, ConsolidationStage, ProductRecord, RecordMode, RecordOrigin,
@@ -46,6 +46,17 @@ struct StructuredTopicDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct StructuredTermDto {
+    term: String,
+    definition: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    heard: Vec<String>,
+    adoption: &'static str,
+    citations: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct StructuredMinutesDto {
     title: String,
     overview: String,
@@ -55,6 +66,8 @@ pub(super) struct StructuredMinutesDto {
     decisions: Vec<StructuredPointDto>,
     actions: Vec<StructuredPointDto>,
     questions: Vec<StructuredPointDto>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    terms: Vec<StructuredTermDto>,
 }
 
 fn overview_label(sentence: &str, pending: bool) -> String {
@@ -67,6 +80,24 @@ fn overview_label(sentence: &str, pending: bool) -> String {
 
 fn citation_ids(ids: &[SegmentId]) -> Vec<String> {
     ids.iter().map(ToString::to_string).collect()
+}
+
+fn structured_terms(terms: &[MinuteTerm]) -> Vec<StructuredTermDto> {
+    terms
+        .iter()
+        .filter(|term| term.adoption != MinuteTermAdoption::Dismissed)
+        .map(|term| StructuredTermDto {
+            term: term.term.clone(),
+            definition: term.definition.clone(),
+            heard: term.heard.clone(),
+            adoption: match term.adoption {
+                MinuteTermAdoption::Suggested => "suggested",
+                MinuteTermAdoption::Adopted => "adopted",
+                MinuteTermAdoption::Dismissed => "dismissed",
+            },
+            citations: citation_ids(&term.citations),
+        })
+        .collect()
 }
 
 fn structured_points(points: &[MinutePoint]) -> Vec<StructuredPointDto> {
@@ -145,6 +176,7 @@ impl StructuredMinutesDto {
             decisions: structured_points(&minutes.decisions),
             actions: structured_points(&minutes.actions),
             questions: structured_points(&minutes.questions),
+            terms: structured_terms(&minutes.terms),
         }
     }
 }

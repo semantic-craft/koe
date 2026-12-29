@@ -1,6 +1,10 @@
 //! Recording-owned product state shared by native hosts and the CLI.
 
 mod ask;
+mod glossary_feedback;
+pub use glossary_feedback::{
+    SegmentTermEdit, TermAdoptionPlan, TermAdoptionReceipt, plan_minute_term_adoption,
+};
 mod provider;
 pub use provider::{
     CloudAsrProvider, CredentialBinding, DEEPSEEK_LLM_MODELS, DEEPSEEK_PRO_TEXT_MODEL,

@@ -352,6 +352,46 @@ struct IOSRecordDetailView: View {
                 }
                 .id("summary-\(section.id)")
             }
+            if let terms = minutes.terms, !terms.isEmpty {
+                IOSCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("术语纠错与热词", systemImage: "character.book.closed")
+                            .font(IOSFonts.headline)
+                        ForEach(Array(terms.enumerated()), id: \.offset) { _, item in
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(alignment: .center, spacing: 8) {
+                                    Text(item.term).font(IOSFonts.subheadline.weight(.semibold))
+                                    Spacer(minLength: 8)
+                                    if item.isAdopted {
+                                        Text("已加入热词")
+                                            .font(IOSFonts.caption)
+                                            .foregroundStyle(IOSColors.brand)
+                                    } else if detail.canEditTranscript {
+                                        Button("修正并加入热词") {
+                                            store.send(.adoptMinuteTerm(recordId: detail.id, term: item.term))
+                                        }
+                                        .font(IOSFonts.caption.weight(.semibold))
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(detail.isProcessing)
+                                    }
+                                }
+                                if let heard = item.heard, !heard.isEmpty {
+                                    Text("原识别：\(heard.joined(separator: "、"))")
+                                        .font(IOSFonts.caption)
+                                        .foregroundStyle(IOSColors.textMuted)
+                                }
+                                if !item.definition.isEmpty {
+                                    Text(item.definition)
+                                        .font(IOSFonts.caption)
+                                        .foregroundStyle(IOSColors.textSecondary)
+                                }
+                                citations(item.citations, claim: "", key: "term.\(item.term)", detail: detail)
+                            }
+                        }
+                    }
+                }
+            }
         } else if detail.showsEmptyMinutes {
             IOSEmptyState(
                 icon: "doc.plaintext",

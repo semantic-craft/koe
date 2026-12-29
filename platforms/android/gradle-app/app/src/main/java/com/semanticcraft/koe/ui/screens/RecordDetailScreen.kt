@@ -276,7 +276,16 @@ fun RecordDetailScreen(
                             }
                         }
                         if (minutes != null) {
-                            structuredOutline(minutes, detail.title) { claim, ids ->
+                            structuredOutline(
+                                minutes = minutes,
+                                recordTitle = detail.title,
+                                onAdoptTerm = if (detail.canEditTranscript) {
+                                    { term -> store.send(HostCommand.AdoptMinuteTerm(detail.id, term)) }
+                                } else {
+                                    null
+                                },
+                                isBusy = detail.isProcessing,
+                            ) { claim, ids ->
                                 Citations(detail, claim, ids, ::jumpTo) { id ->
                                     val segment = detail.segments.firstOrNull { it.id == id }
                                     if (segment != null && segment.marksMs.isNotEmpty()) {
