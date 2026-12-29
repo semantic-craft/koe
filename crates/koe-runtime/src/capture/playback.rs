@@ -1,8 +1,60 @@
 use crate::KoeRuntime;
 use koe_client_services::recording_assets;
 use koe_engine::product::{CaptureLaneRecord, ProductRecord};
+use koe_engine::waveform::{extract_wav_waveform, DEFAULT_WAVEFORM_BUCKETS};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+const WAVEFORM_CACHE_CAPACITY: usize = 16;
+
+type WaveformCacheKey = (PathBuf, u64, Option<SystemTime>);
+type WaveformCache = Mutex<VecDeque<(WaveformCacheKey, Vec<u8>)>>;
+
+fn waveform_peaks_disabled() -> bool {
+    std::env::var_os("KOE_NO_WAVEFORM_PEAKS").is_some_and(|v| v == "1")
+}
+
+fn load_waveform_peaks(path: &Path) -> Vec<u8> {
+    load_waveform_peaks_with_disabled(path, waveform_peaks_disabled())
+}
+
+fn load_waveform_peaks_with_disabled(path: &Path, disabled: bool) -> Vec<u8> {
+    if disabled {
+        return Vec::new();
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() {
+        return Vec::new();
+    }
+    let key: WaveformCacheKey = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    static CACHE: OnceLock<WaveformCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(WAVEFORM_CACHE_CAPACITY)));
+    if let Ok(guard) = cache.lock() {
+        if let Some((_, peaks)) = guard.iter().find(|(k, _)| *k == key) {
+            return peaks.clone();
+        }
+    }
+    let peaks = File::open(path)
+        .and_then(|mut file| extract_wav_waveform(&mut file, DEFAULT_WAVEFORM_BUCKETS))
+        .map(|summary| summary.peaks)
+        .unwrap_or_default();
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| k.0 == key.0) {
+            guard.remove(pos);
+        }
+        if guard.len() >= WAVEFORM_CACHE_CAPACITY {
+            guard.pop_front();
+        }
+        guard.push_back((key, peaks.clone()));
+    }
+    peaks
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +79,8 @@ struct PlaybackAssetDto {
     sample_rate: Option<u32>,
     duration_ns: u64,
     segments: Vec<PlaybackSegmentDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    waveform_peaks: Vec<u8>,
 }
 
 #[derive(Serialize)]
@@ -347,11 +401,13 @@ impl KoeRuntime {
                         .collect()
                 })
                 .unwrap_or_default();
+            let waveform_peaks = load_waveform_peaks(audio_path);
             Some(PlaybackAssetDto {
                 audio_path: audio_path.to_string_lossy().into_owned(),
                 sample_rate: l.capture.as_ref().and_then(|l| l.sample_rate),
                 duration_ns,
                 segments,
+                waveform_peaks,
             })
         });
         PlaybackSnapshotDto {
@@ -363,5 +419,41 @@ impl KoeRuntime {
             lanes,
             asset,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use koe_engine::wav::OpusWave;
+
+    #[test]
+    fn load_waveform_peaks_extracts_real_wav_honors_rollback_and_rejects_non_wav() {
+        let dir = std::env::temp_dir().join(format!("koe-waveform-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let wav_path = dir.join("sample.wav");
+        let samples: Vec<u8> = [0i16, 0, i16::MAX, i16::MIN, 4096, -4096]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let mut bytes = OpusWave::wav_header(samples.len() as u32).to_vec();
+        bytes.extend_from_slice(&samples);
+        assert!(std::fs::write(&wav_path, &bytes).is_ok());
+
+        let peaks = load_waveform_peaks_with_disabled(&wav_path, false);
+        assert_eq!(peaks.len(), 6);
+        assert_eq!(peaks[0], 0);
+        assert_eq!(peaks[2], 255);
+        assert_eq!(peaks[3], 255);
+
+        // Dynamic rollback flag returns empty peaks cleanly.
+        assert!(load_waveform_peaks_with_disabled(&wav_path, true).is_empty());
+
+        let bad_path = dir.join("not_a_wav.wav");
+        assert!(std::fs::write(&bad_path, b"not-riff").is_ok());
+        assert!(load_waveform_peaks_with_disabled(&bad_path, false).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

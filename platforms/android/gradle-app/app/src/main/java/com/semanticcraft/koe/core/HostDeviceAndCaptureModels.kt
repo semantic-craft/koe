@@ -319,6 +319,7 @@ data class PlaybackAssetSnapshot(
     val sampleRate: Int? = null,
     val durationNs: Long = 0L,
     val segments: List<PlaybackSegmentSnapshot> = emptyList(),
+    val waveformPeaks: List<Int> = emptyList(),
 )
 
 @Serializable

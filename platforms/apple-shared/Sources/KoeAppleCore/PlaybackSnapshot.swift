@@ -52,6 +52,34 @@ public struct PlaybackAssetSnapshot: Codable, Equatable, Sendable {
     public let sampleRate: Int32?
     public let durationNs: Int64
     public let segments: [PlaybackSegmentSnapshot]
+    public let waveformPeaks: [UInt8]
+
+    public init(
+        audioPath: String,
+        sampleRate: Int32?,
+        durationNs: Int64,
+        segments: [PlaybackSegmentSnapshot],
+        waveformPeaks: [UInt8] = []
+    ) {
+        self.audioPath = audioPath
+        self.sampleRate = sampleRate
+        self.durationNs = durationNs
+        self.segments = segments
+        self.waveformPeaks = waveformPeaks
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case audioPath, sampleRate, durationNs, segments, waveformPeaks
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        audioPath = try values.decode(String.self, forKey: .audioPath)
+        sampleRate = try values.decodeIfPresent(Int32.self, forKey: .sampleRate)
+        durationNs = try values.decode(Int64.self, forKey: .durationNs)
+        segments = try values.decode([PlaybackSegmentSnapshot].self, forKey: .segments)
+        waveformPeaks = try values.decodeIfPresent([UInt8].self, forKey: .waveformPeaks) ?? []
+    }
 }
 
 public struct PlaybackSegmentSnapshot: Codable, Equatable, Sendable {

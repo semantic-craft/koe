@@ -35,7 +35,8 @@ pub mod security;
 pub mod session;
 pub mod version;
 
-pub use audio::{ogg_opus, vad, wav};
+pub use audio::{ogg_opus, vad, wav, waveform};
+pub use waveform::WaveformSummary;
 pub use protocol::{commands, frame, models, slice_marks, transport};
 pub use security::{crypto, hash, prng};
 
