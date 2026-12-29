@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{
+use super::super::{
     MAX_SEGMENT_TEXT_CHARS, ProductError, ProductWorkspace, RecordId, SegmentId, SourceRef,
     normalize_minutes_vocabulary,
 };

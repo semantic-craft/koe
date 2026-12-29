@@ -1,8 +1,8 @@
 //! Recording-owned product state shared by native hosts and the CLI.
 
 mod ask;
-mod glossary_feedback;
-pub use glossary_feedback::{
+mod review;
+pub use review::glossary_feedback::{
     SegmentTermEdit, TermAdoptionPlan, TermAdoptionReceipt, plan_minute_term_adoption,
 };
 mod provider;
@@ -48,8 +48,7 @@ mod meeting_coverage;
 pub use meeting_coverage::{ConsolidationStage, MeetingCoverage, compute_meeting_coverage};
 mod markdown_export;
 pub use markdown_export::{MarkdownExportOptions, format_day_markdown, format_record_markdown};
-mod item_dedup;
-pub use item_dedup::{
+pub use review::item_dedup::{
     ItemRelation, RelatedItemHint, build_related_item_hints, find_related_item_hint,
 };
 
