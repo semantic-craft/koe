@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::context::tokenize_for_query;
-use super::{ReviewState, SourcedItem};
+use super::super::{ReviewState, SourcedItem};
 
 /// A possible relationship for the user to review.
 #[derive(Debug, Clone, PartialEq, Eq)]
