@@ -83,6 +83,40 @@ struct PlaybackAssetDto {
     waveform_peaks: Vec<u8>,
 }
 
+pub(crate) fn normalize_playback_rate(rate: f32) -> f32 {
+    if !rate.is_finite() || rate <= 1.125 {
+        1.0
+    } else if rate <= 1.375 {
+        1.25
+    } else if rate <= 1.75 {
+        1.5
+    } else {
+        2.0
+    }
+}
+
+fn waveform_timeline_is_contiguous(
+    segments: &[PlaybackSegmentDto],
+    sample_rate: Option<u32>,
+    duration_ns: u64,
+) -> bool {
+    if segments.is_empty() {
+        return true;
+    }
+    if segments.len() != 1 {
+        return false;
+    }
+    let seg = &segments[0];
+    if seg.source_start_sample != 0 || seg.timeline_start_ns != 0 {
+        return false;
+    }
+    let Some(sr) = sample_rate.filter(|&r| r > 0) else {
+        return false;
+    };
+    let seg_ns = u128::from(seg.sample_count).saturating_mul(1_000_000_000) / u128::from(sr);
+    seg_ns.abs_diff(u128::from(duration_ns)) <= 50_000_000
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlaybackSnapshotDto {
@@ -91,6 +125,7 @@ pub(crate) struct PlaybackSnapshotDto {
     lane: Option<String>,
     position_ms: u64,
     is_playing: bool,
+    rate: f32,
     lanes: Vec<PlaybackLaneDto>,
     asset: Option<PlaybackAssetDto>,
 }
@@ -341,6 +376,10 @@ impl KoeRuntime {
         Ok(())
     }
 
+    pub(crate) fn set_playback_rate(&mut self, rate: f32) {
+        self.selection.playback.rate = Some(normalize_playback_rate(rate));
+    }
+
     pub(crate) fn clamped_playback_position(
         &self,
         record_id: &str,
@@ -401,10 +440,16 @@ impl KoeRuntime {
                         .collect()
                 })
                 .unwrap_or_default();
-            let waveform_peaks = load_waveform_peaks(audio_path);
+            let sample_rate = l.capture.as_ref().and_then(|l| l.sample_rate);
+            let waveform_peaks =
+                if waveform_timeline_is_contiguous(&segments, sample_rate, duration_ns) {
+                    load_waveform_peaks(audio_path)
+                } else {
+                    Vec::new()
+                };
             Some(PlaybackAssetDto {
                 audio_path: audio_path.to_string_lossy().into_owned(),
-                sample_rate: l.capture.as_ref().and_then(|l| l.sample_rate),
+                sample_rate,
                 duration_ns,
                 segments,
                 waveform_peaks,
@@ -416,6 +461,7 @@ impl KoeRuntime {
             lane: selected.map(|l| l.id),
             position_ms: playback.position_ms,
             is_playing: playback.playing,
+            rate: playback.effective_rate(),
             lanes,
             asset,
         }
@@ -455,5 +501,72 @@ mod tests {
         assert!(load_waveform_peaks_with_disabled(&bad_path, false).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playback_rate_snaps_to_supported_steps_and_preserves_request_id() {
+        assert_eq!(normalize_playback_rate(f32::NAN), 1.0);
+        assert_eq!(normalize_playback_rate(-2.0), 1.0);
+        assert_eq!(normalize_playback_rate(1.0), 1.0);
+        assert_eq!(normalize_playback_rate(1.25), 1.25);
+        assert_eq!(normalize_playback_rate(1.45), 1.5);
+        assert_eq!(normalize_playback_rate(3.5), 2.0);
+
+        let dir = std::env::temp_dir().join(format!("koe-rate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut rt = KoeRuntime::open(&dir).expect("open runtime");
+        let before: serde_json::Value = serde_json::from_str(&rt.snapshot_json(100)).expect("snap");
+        assert_eq!(before["playback"]["rate"], 1.0);
+        let req_before = before["playback"]["requestId"].as_u64().expect("req");
+
+        let after: serde_json::Value = serde_json::from_str(
+            &rt.dispatch_json(r#"{"type":"set_playback_rate","rate":1.5}"#, 101),
+        )
+        .expect("dispatch");
+        assert_eq!(after["playback"]["rate"], 1.5);
+        assert_eq!(after["playback"]["requestId"].as_u64(), Some(req_before));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sparse_or_offset_segments_suppress_misaligned_source_waveform() {
+        assert!(waveform_timeline_is_contiguous(&[], None, 10_000_000_000));
+        let full = [PlaybackSegmentDto {
+            source_start_sample: 0,
+            sample_count: 16_000,
+            timeline_start_ns: 0,
+        }];
+        assert!(waveform_timeline_is_contiguous(
+            &full,
+            Some(16_000),
+            1_000_000_000
+        ));
+        let delayed = [PlaybackSegmentDto {
+            source_start_sample: 0,
+            sample_count: 320,
+            timeline_start_ns: 50_000_000,
+        }];
+        assert!(!waveform_timeline_is_contiguous(
+            &delayed,
+            Some(16_000),
+            110_000_000
+        ));
+        let split = [
+            PlaybackSegmentDto {
+                source_start_sample: 0,
+                sample_count: 160,
+                timeline_start_ns: 0,
+            },
+            PlaybackSegmentDto {
+                source_start_sample: 160,
+                sample_count: 160,
+                timeline_start_ns: 90_000_000,
+            },
+        ];
+        assert!(!waveform_timeline_is_contiguous(
+            &split,
+            Some(16_000),
+            110_000_000
+        ));
     }
 }
