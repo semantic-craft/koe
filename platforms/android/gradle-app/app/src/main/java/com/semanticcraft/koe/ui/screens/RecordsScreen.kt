@@ -346,6 +346,16 @@ fun RecordsScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            if (selecting && !isSearchActive) {
+                                val allSelected = sortedRecords.isNotEmpty() && selected.size == sortedRecords.size
+                                KoePrimaryButton(
+                                    title = if (allSelected) "取消全选" else "全选",
+                                    isPrimary = false,
+                                    enabled = sortedRecords.isNotEmpty(),
+                                    onClick = { selectedIds = if (allSelected) emptyList() else sortedRecords.map { it.id } },
+                                    modifier = Modifier.testTag("records-batch-select-all"),
+                                )
+                            }
                             KoePrimaryButton(
                                 title = "导入",
                                 isPrimary = false,

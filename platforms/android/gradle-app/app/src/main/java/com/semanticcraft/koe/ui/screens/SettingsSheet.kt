@@ -142,6 +142,14 @@ fun SettingsSheet(
             store.send(HostCommand.ConfigureInboxSync(enabled = true, inboxDir = persisted))
         }
     }
+    fun pickInboxFolder() {
+        try {
+            pickInboxFolderLauncher.launch(null)
+        } catch (error: ActivityNotFoundException) {
+            KoeLogger.w("KoeInboxSync", "launch_tree_picker", "no SAF picker", "activity_not_found", error)
+            store.reportNativeError("系统未找到可用的目录选择器。")
+        }
+    }
 
     var draft by rememberSaveable(stateSaver = settingsDraftSaver) { mutableStateOf(ModelSettingsDraft.from(provider)) }
     val modelSyncKey = provider.modelSyncKey()
@@ -194,6 +202,10 @@ fun SettingsSheet(
 
     val catalog = provider.effectiveCatalog
     val matchedPreset = draft.matchedPreset(speech.engine, catalog)
+    fun applyPreset(id: String) {
+        if (speech.engine != "cloud") store.send(HostCommand.ConfigureSpeech("cloud"))
+        updateDraft(draft.applyPreset(id, catalog))
+    }
 
     KoeModalSheet(onDismissRequest = onDismiss, modifier = modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -335,7 +347,8 @@ fun SettingsSheet(
                             checked = inboxSync.enabled,
                             onCheckedChange = { enabled ->
                                 val dir = inboxSync.inboxDir ?: TextInboxSyncBridge.readSavedTreeUri(context)
-                                store.send(HostCommand.ConfigureInboxSync(enabled = enabled, inboxDir = dir))
+                                if (enabled && dir.isNullOrBlank()) pickInboxFolder()
+                                else store.send(HostCommand.ConfigureInboxSync(enabled = enabled, inboxDir = dir))
                             },
                             modifier = Modifier.testTag("settings-inbox-sync-toggle"),
                             colors = SwitchDefaults.colors(
@@ -361,19 +374,14 @@ fun SettingsSheet(
                     inboxSync.lastError?.takeIf { it.isNotBlank() }?.let { syncError ->
                         Text(syncError, color = colors.danger, fontSize = KoeFontSizes.xs)
                     }
-                    KoePrimaryButton(
-                        title = "选择同步目录",
-                        isPrimary = false,
-                        onClick = {
-                            try {
-                                pickInboxFolderLauncher.launch(null)
-                            } catch (error: ActivityNotFoundException) {
-                                KoeLogger.w("KoeInboxSync", "launch_tree_picker", "no SAF picker", "activity_not_found", error)
-                                store.reportNativeError("系统未找到可用的目录选择器。")
-                            }
-                        },
-                        modifier = Modifier.testTag("settings-inbox-pick-folder"),
-                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        KoePrimaryButton("选择同步目录", ::pickInboxFolder,
+                            Modifier.testTag("settings-inbox-pick-folder"), isPrimary = false)
+                        if (inboxSync.enabled && configuredDir != null) {
+                            KoePrimaryButton("立即同步", { store.send(HostCommand.PollInboxSync) },
+                                Modifier.testTag("settings-inbox-sync-now"), isPrimary = false)
+                        }
+                    }
                 }
             }
 
@@ -396,14 +404,22 @@ fun SettingsSheet(
                             KoeFilterChip(
                                 label = label,
                                 selected = matchedPreset == id,
-                                onClick = {
-                                    if (speech.engine != "cloud") store.send(HostCommand.ConfigureSpeech("cloud"))
-                                    updateDraft(draft.applyPreset(id, catalog))
-                                },
+                                onClick = { applyPreset(id) },
                                 modifier = Modifier.testTag("settings-preset-$id"),
                             )
                         }
                     }
+                    KoePrimaryButton(
+                        title = "恢复官方默认",
+                        isPrimary = false,
+                        enabled = !saving,
+                        onClick = {
+                            applyPreset("hybrid")
+                            updateDraft(draft.copy(qwenWorkspaceId = "", enableThinking = false))
+                            saveSettings()
+                        },
+                        modifier = Modifier.testTag("settings-restore-official-defaults"),
+                    )
                 }
             }
 

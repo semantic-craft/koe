@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.semanticcraft.koe.core.CaptureAction
 import com.semanticcraft.koe.core.CaptureMode
+import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.TimeLabel
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
@@ -71,20 +72,21 @@ fun AndroidActiveCaptureBar(
                         .clip(KoeShapes.pill)
                         .background(colors.brandLive),
                 )
+            } else {
+                Icon(
+                    imageVector = Icons.Outlined.GraphicEq,
+                    contentDescription = null,
+                    tint = colors.textSecondary,
+                    modifier = Modifier.size(16.dp),
+                )
             }
-            Icon(
-                imageVector = Icons.Outlined.GraphicEq,
-                contentDescription = null,
-                tint = if (isLive) colors.brandLive else colors.textSecondary,
-                modifier = Modifier.size(16.dp),
-            )
 
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
                 Text(
-                    text = "${active.mode.title} · ${capturePhaseLabel(active.phase)}",
+                    text = "${capturePhaseLabel(active.phase)} · ${active.mode.title}",
                     color = colors.textPrimary,
                     fontSize = KoeFontSizes.xs,
                     fontWeight = FontWeight.SemiBold,
@@ -92,7 +94,7 @@ fun AndroidActiveCaptureBar(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = active.error ?: "${active.sourceLabel} · ${TimeLabel.duration(active.durationMs)}",
+                    text = active.error ?: "${TimeLabel.duration(active.durationMs)} · ${active.sourceLabel}",
                     color = if (active.error != null) colors.danger else colors.textSecondary,
                     fontSize = KoeFontSizes.xs,
                     style = TextStyle(fontFeatureSettings = KoeTabularDigits),
@@ -101,7 +103,8 @@ fun AndroidActiveCaptureBar(
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (isLive) MarkHighlightButton(store, "capture-action-mark")
                 active.actions.forEach { action ->
                     KoePrimaryButton(
                         title = captureActionTitle(action),
@@ -130,6 +133,7 @@ internal fun WorkspaceCaptureActions(store: HostSessionStore, mode: CaptureMode)
     val capture by store.activeCapture.collectAsStateWithLifecycle()
     val active = capture?.takeIf { it.mode == mode } ?: return
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (active.phase == "recording") MarkHighlightButton(store, "workspace-capture-mark")
         active.actions.forEach { action ->
             KoePrimaryButton(
                 title = captureActionTitle(action),
@@ -139,6 +143,11 @@ internal fun WorkspaceCaptureActions(store: HostSessionStore, mode: CaptureMode)
             )
         }
     }
+}
+
+@Composable
+private fun MarkHighlightButton(store: HostSessionStore, tag: String) {
+    KoePrimaryButton("标记重点", { store.send(HostCommand.MarkActiveCapture) }, Modifier.testTag(tag), isPrimary = false)
 }
 
 private fun captureActionTitle(action: CaptureAction): String =

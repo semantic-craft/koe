@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.Checkbox
@@ -102,6 +103,9 @@ internal fun RecordRowCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                if (!record.project.isNullOrBlank()) {
+                    KoeBadge(record.project, Modifier.widthIn(max = 128.dp))
+                }
                 if (record.archived) {
                     KoeBadge(text = "已归档", tint = colors.textMuted)
                 }

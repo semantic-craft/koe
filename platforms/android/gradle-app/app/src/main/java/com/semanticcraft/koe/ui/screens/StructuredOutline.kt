@@ -11,19 +11,52 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.semanticcraft.koe.core.RecordDetailSnapshot
+import com.semanticcraft.koe.core.SegmentSnapshot
 import com.semanticcraft.koe.core.StructuredMinutesSnapshot
 import com.semanticcraft.koe.core.StructuredPointSnapshot
 import com.semanticcraft.koe.core.SummaryChapterSnapshot
 import com.semanticcraft.koe.core.TimeLabel
 import com.semanticcraft.koe.ui.components.KoeCard
+import com.semanticcraft.koe.ui.components.KoeFilterChip
 import com.semanticcraft.koe.ui.components.StableList
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
 import com.semanticcraft.koe.ui.theme.KoeTheme
+import java.util.Locale
+
+internal fun RecordDetailSnapshot.excerpt(claim: String, citations: List<String>): String? {
+    if (minutesStale || claim.isBlank() || citations.isEmpty()) return null
+    val ids = citations.toSet()
+    val selected = segments.filter { it.id in ids }
+    if (selected.size != ids.size || selected.map { it.id }.toSet() != ids) return null
+    return buildString {
+        append("纪要归纳（非原话）\n").append(claim)
+        selected.forEach { append("\n\n").append(it.quotation(id)) }
+    }
+}
+
+private fun SegmentSnapshot.quotation(record: String): String = buildString {
+    append("${recordId ?: record}#${segmentId ?: id} · ${speaker ?: "未知发言人"}")
+    if (endMs > startMs) {
+        val seconds = startMs / 1000
+        val clock = String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+        append(" · 时间轴 $clock · $startMs–$endMs ms")
+    } else {
+        append(" · 未计时")
+    }
+    contentRevision?.let { append(" · 记录版本 $it") }
+    revision?.let { append(" · 句段版本 $it") }
+    originalText?.let { append("\n原始识别「$it」") }
+    append(if (originalText != null || isEdited) "\n修订文本" else "\n原文转写")
+    append("「$text」")
+}
 
 internal val RecordDetailSnapshot.visibleChapters: List<SummaryChapterSnapshot>
     get() {
@@ -40,7 +73,10 @@ internal fun RecordDetailSnapshot.transcriptItemIndex(segmentId: String?): Int? 
     return headerItems + segment
 }
 
-internal fun LazyListScope.structuredOutline(minutes: StructuredMinutesSnapshot, recordTitle: String, citations: @Composable (StableList<String>) -> Unit) {
+internal fun LazyListScope.structuredOutline(
+    minutes: StructuredMinutesSnapshot, recordTitle: String,
+    citations: @Composable (String, StableList<String>) -> Unit,
+) {
     val topics = minutes.topics.filter {
         it.title.isNotBlank() || it.summary.isNotBlank() || it.citations.isNotEmpty() || it.points.isNotEmpty()
     }
@@ -63,7 +99,7 @@ internal fun LazyListScope.structuredOutline(minutes: StructuredMinutesSnapshot,
                 Heading(if (topics.size == 1) topic.title else "${index + 1}  ${topic.title}")
             }
             if (topic.summary.trim() != topic.title.trim()) Body(topic.summary)
-            citations(StableList(topic.citations))
+            citations(topic.summary, StableList(topic.citations))
             Points(StableList(topic.points), citations)
         }
     }
@@ -90,18 +126,28 @@ private fun Body(text: String) {
 }
 
 @Composable
-private fun Points(points: StableList<StructuredPointSnapshot>, citations: @Composable (StableList<String>) -> Unit) {
+private fun Points(points: StableList<StructuredPointSnapshot>, citations: @Composable (String, StableList<String>) -> Unit) {
     points.items.forEach { point ->
-        Body("•  " + listOfNotNull(point.text, point.owner, point.due).joinToString(" · "))
-        citations(StableList(point.citations))
+        val claim = listOfNotNull(point.text, point.owner, point.due).joinToString(" · ")
+        Body("•  $claim")
+        citations(claim, StableList(point.citations))
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun Citations(ids: StableList<String>, jump: (String) -> Unit, marks: @Composable (String) -> Unit) {
+internal fun Citations(
+    detail: RecordDetailSnapshot, claim: String, ids: StableList<String>,
+    jump: (String) -> Unit, marks: @Composable (String) -> Unit,
+) {
     if (ids.items.isEmpty()) return
+    val excerpt = remember(detail, claim, ids) { detail.excerpt(claim, ids.items) }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (excerpt != null) {
+            @Suppress("DEPRECATION")
+            val clipboard = LocalClipboardManager.current
+            KoeFilterChip("复制带引文的观点", false, { clipboard.setText(AnnotatedString(excerpt)) })
+        }
         ids.items.forEach { id ->
             Surface(onClick = { jump(id) }, shape = KoeShapes.pill, color = KoeTheme.colors.bgSubtle) {
                 Text("[$id]", Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
