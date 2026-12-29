@@ -1,8 +1,11 @@
 package com.semanticcraft.koe.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
@@ -12,8 +15,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -21,10 +26,13 @@ import com.semanticcraft.koe.core.RecordDetailSnapshot
 import com.semanticcraft.koe.core.SegmentSnapshot
 import com.semanticcraft.koe.core.StructuredMinutesSnapshot
 import com.semanticcraft.koe.core.StructuredPointSnapshot
+import com.semanticcraft.koe.core.StructuredTermSnapshot
 import com.semanticcraft.koe.core.SummaryChapterSnapshot
 import com.semanticcraft.koe.core.TimeLabel
+import com.semanticcraft.koe.ui.components.KoeBadge
 import com.semanticcraft.koe.ui.components.KoeCard
 import com.semanticcraft.koe.ui.components.KoeFilterChip
+import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.components.StableList
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
@@ -74,7 +82,10 @@ internal fun RecordDetailSnapshot.transcriptItemIndex(segmentId: String?): Int? 
 }
 
 internal fun LazyListScope.structuredOutline(
-    minutes: StructuredMinutesSnapshot, recordTitle: String,
+    minutes: StructuredMinutesSnapshot,
+    recordTitle: String,
+    onAdoptTerm: ((String) -> Unit)? = null,
+    isBusy: Boolean = false,
     citations: @Composable (String, StableList<String>) -> Unit,
 ) {
     val topics = minutes.topics.filter {
@@ -108,6 +119,63 @@ internal fun LazyListScope.structuredOutline(
             KoeCard {
                 Heading(label)
                 Points(StableList(points), citations)
+            }
+        }
+    }
+    if (minutes.terms.isNotEmpty()) item(key = "terms") {
+        KoeCard {
+            Heading("术语纠错与热词")
+            TermsList(StableList(minutes.terms), onAdoptTerm, isBusy, citations)
+        }
+    }
+}
+
+@Composable
+private fun TermsList(
+    terms: StableList<StructuredTermSnapshot>,
+    onAdoptTerm: ((String) -> Unit)?,
+    isBusy: Boolean,
+    citations: @Composable (String, StableList<String>) -> Unit,
+) {
+    val colors = KoeTheme.colors
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        terms.items.forEach { item ->
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = item.term,
+                        color = colors.textPrimary,
+                        fontSize = KoeFontSizes.sm,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    if (item.isAdopted) {
+                        KoeBadge("已加入热词", tint = colors.brand)
+                    } else if (onAdoptTerm != null) {
+                        KoePrimaryButton(
+                            title = "修正并加入热词",
+                            onClick = { onAdoptTerm(item.term) },
+                            enabled = !isBusy,
+                            isPrimary = false,
+                            modifier = Modifier.testTag("adopt-term-${item.term}"),
+                        )
+                    }
+                }
+                if (item.heard.isNotEmpty()) {
+                    Text(
+                        text = "原识别：${item.heard.joinToString("、")}",
+                        color = colors.textMuted,
+                        fontSize = KoeFontSizes.xs,
+                    )
+                }
+                if (item.definition.isNotBlank()) {
+                    Body(item.definition)
+                }
+                citations("", StableList(item.citations))
             }
         }
     }

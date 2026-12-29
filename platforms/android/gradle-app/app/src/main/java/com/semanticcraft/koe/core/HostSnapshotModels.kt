@@ -274,6 +274,17 @@ data class StructuredTopicSnapshot(
 )
 
 @Serializable
+data class StructuredTermSnapshot(
+    val term: String,
+    val definition: String = "",
+    val heard: List<String> = emptyList(),
+    val adoption: String = "suggested",
+    val citations: List<String> = emptyList(),
+) {
+    val isAdopted: Boolean get() = adoption == "adopted"
+}
+
+@Serializable
 data class StructuredMinutesSnapshot(
     val title: String,
     val overview: String,
@@ -283,6 +294,7 @@ data class StructuredMinutesSnapshot(
     val actions: List<StructuredPointSnapshot>,
     val questions: List<StructuredPointSnapshot>,
     val overviewPoints: List<StructuredPointSnapshot> = emptyList(),
+    val terms: List<StructuredTermSnapshot> = emptyList(),
 )
 
 @Serializable

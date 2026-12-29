@@ -66,6 +66,7 @@ sealed interface HostCommand {
             is EditSegmentText -> "edit_segment_text"
             is SetSegmentSpeaker -> "set_segment_speaker"
             is RenameSpeaker -> "rename_speaker"
+            is AdoptMinuteTerm -> "adopt_minute_term"
             is SetAskScope -> "set_ask_scope"
             is Ask -> "ask"
             is Transcribe -> "transcribe"
@@ -210,6 +211,8 @@ sealed interface HostCommand {
     data class SetSegmentSpeaker(val recordId: String, val segmentId: String, val speaker: String? = null) : HostCommand
     @Serializable @SerialName("rename_speaker")
     data class RenameSpeaker(val recordId: String, val fromSpeaker: String, val toSpeaker: String) : HostCommand
+    @Serializable @SerialName("adopt_minute_term")
+    data class AdoptMinuteTerm(val recordId: String, val term: String) : HostCommand
 
     @Serializable @SerialName("set_ask_scope")
     data class SetAskScope(val scope: String, val recordId: String? = null) : HostCommand
