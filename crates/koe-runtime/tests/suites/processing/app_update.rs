@@ -124,16 +124,16 @@ fn check_app_update_detects_newer_semver_and_reconciles_when_bundle_metadata_adv
     } else {
         "x86_64"
     };
-    let asset_name = format!("Koe-2.10.0-macos-{arch}.zip");
+    let asset_name = format!("Koe-2.11.0-macos-{arch}.zip");
     let download_url =
-        format!("https://github.com/semantic-craft/koe/releases/download/v2.10.0/{asset_name}");
+        format!("https://github.com/semantic-craft/koe/releases/download/v2.11.0/{asset_name}");
     let payload = json!({
-        "tag_name": "v2.10.0",
-        "name": "Koe 2.10.0 (20)",
+        "tag_name": "v2.11.0",
+        "name": "Koe 2.11.0 (27)",
         "draft": false,
         "prerelease": false,
         "published_at": "2026-11-19T02:00:00Z",
-        "html_url": "https://github.com/semantic-craft/koe/releases/tag/v2.10.0",
+        "html_url": "https://github.com/semantic-craft/koe/releases/tag/v2.11.0",
         "body": "## 更新亮点\n- 新增检查更新与版本号显示",
         "assets": [
             {
@@ -157,8 +157,8 @@ fn check_app_update_detects_newer_semver_and_reconciles_when_bundle_metadata_adv
         &runtime.dispatch_json(
             &json!({
                 "type": "sync_app_metadata",
-                "version": "2.9.2",
-                "build": "19",
+                "version": "2.10.1",
+                "build": "26",
                 "updateEndpoint": endpoint,
             })
             .to_string(),
@@ -167,8 +167,8 @@ fn check_app_update_detects_newer_semver_and_reconciles_when_bundle_metadata_adv
     )
     .expect("parse sync snapshot");
     assert!(sync_snap["error"].is_null());
-    assert_eq!(sync_snap["appUpdate"]["currentVersion"], "2.9.2");
-    assert_eq!(sync_snap["appUpdate"]["currentBuild"], "19");
+    assert_eq!(sync_snap["appUpdate"]["currentVersion"], "2.10.1");
+    assert_eq!(sync_snap["appUpdate"]["currentBuild"], "26");
 
     let checking_snap: Value = serde_json::from_str(
         &runtime.dispatch_json(r#"{"type":"check_app_update"}"#, 1_800_000_105),
@@ -186,22 +186,22 @@ fn check_app_update_detects_newer_semver_and_reconciles_when_bundle_metadata_adv
     let settled = poll_until_settled(&mut runtime, 1_800_000_110);
     assert!(settled["error"].is_null());
     assert_eq!(settled["appUpdate"]["phase"], "available");
-    assert_eq!(settled["appUpdate"]["latestVersion"], "2.10.0");
-    assert_eq!(settled["appUpdate"]["releaseTitle"], "Koe 2.10.0 (20)");
+    assert_eq!(settled["appUpdate"]["latestVersion"], "2.11.0");
+    assert_eq!(settled["appUpdate"]["releaseTitle"], "Koe 2.11.0 (27)");
     assert_eq!(settled["appUpdate"]["assetName"], asset_name);
     assert_eq!(settled["appUpdate"]["assetSizeBytes"], 7_687_514);
     assert_eq!(settled["appUpdate"]["downloadUrl"], download_url);
     assert_eq!(settled["appUpdate"]["checkedAtEpochSec"], 1_800_000_110);
     assert!(settled["notice"]
         .as_str()
-        .is_some_and(|s| s.contains("v2.10.0")));
+        .is_some_and(|s| s.contains("v2.11.0")));
 
     let upgraded: Value = serde_json::from_str(
         &runtime.dispatch_json(
             &json!({
                 "type": "sync_app_metadata",
-                "version": "2.10.0",
-                "build": "20"
+                "version": "2.11.0",
+                "build": "27"
             })
             .to_string(),
             1_800_000_120,
@@ -209,7 +209,7 @@ fn check_app_update_detects_newer_semver_and_reconciles_when_bundle_metadata_adv
     )
     .expect("parse upgraded snapshot");
     assert_eq!(upgraded["appUpdate"]["phase"], "up_to_date");
-    assert_eq!(upgraded["appUpdate"]["currentVersion"], "2.10.0");
+    assert_eq!(upgraded["appUpdate"]["currentVersion"], "2.11.0");
     assert!(
         upgraded["notice"].is_null(),
         "stale update-available notice must clear when bundle metadata advances to up_to_date: {:?}",
@@ -226,7 +226,7 @@ fn check_app_update_detects_newer_semver_and_reconciles_when_bundle_metadata_adv
     assert!(raw_requests[0].contains("GET /repos/semantic-craft/koe/releases/latest HTTP/1.1"));
     assert!(raw_requests[0]
         .to_ascii_lowercase()
-        .contains("user-agent: koe/2.9.2"));
+        .contains("user-agent: koe/2.10.1"));
     assert!(!raw_requests[0]
         .to_ascii_lowercase()
         .contains("authorization:"));
@@ -236,8 +236,8 @@ fn check_app_update_detects_newer_semver_and_reconciles_when_bundle_metadata_adv
         &runtime.dispatch_json(
             &json!({
                 "type": "sync_app_metadata",
-                "version": "2.10.0",
-                "build": "21"
+                "version": "2.11.0",
+                "build": "28"
             })
             .to_string(),
             1_800_000_135,
@@ -248,7 +248,7 @@ fn check_app_update_detects_newer_semver_and_reconciles_when_bundle_metadata_adv
         resynced_after_fail["appUpdate"]["phase"], "failed",
         "sync_app_metadata must not overwrite Failed outcome with stale cached release"
     );
-    assert_eq!(resynced_after_fail["appUpdate"]["currentBuild"], "21");
+    assert_eq!(resynced_after_fail["appUpdate"]["currentBuild"], "28");
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -86,8 +86,8 @@ final class IOSLaunchSession {
                                          inboxBookmarkDefaults: inboxBookmarkDefaults)
         inputMonitor = IOSAudioInputMonitor(store: store, audioSession: audioSession)
 
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.9.1"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "25"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.10.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "26"
         store.send(
             .syncAppMetadata(
                 version: version,
