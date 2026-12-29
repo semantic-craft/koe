@@ -116,7 +116,8 @@ def workspace_checks(root, since_sec):
     ingested = set((inbox.get('ingestedKeys') or {}).values()) if isinstance(inbox.get('ingestedKeys'), dict) else set()
     conn, fts_err, fts_segs, fts_ms, live_segs, opt_cnt, dual_cnt = host.open_ro_sqlite(db_path), '', -1, 0.0, 0, 0, 0
     try:
-        if conn.execute('SELECT schema_version, migration_state FROM workspace_meta WHERE id = 1').fetchone() != (1, 'complete'):
+        workspace_meta = conn.execute('SELECT schema_version, migration_state FROM workspace_meta WHERE id = 1').fetchone()
+        if workspace_meta is None or workspace_meta[0] not in (1, 2) or workspace_meta[1] != 'complete':
             raise ValueError('无法识别工作区版本')
         bean = quick = all_day = marked = minutes = marked_min = missing = 0
         for rec_id, created_at, mode, run_id, file_id, seg_count, meta_raw, has_min in conn.execute(
