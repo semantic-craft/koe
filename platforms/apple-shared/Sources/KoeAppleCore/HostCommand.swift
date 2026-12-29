@@ -119,6 +119,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case editSegmentText(recordId: String, segmentId: String, text: String)
     case setSegmentSpeaker(recordId: String, segmentId: String, speaker: String?)
     case renameSpeaker(recordId: String, fromSpeaker: String, toSpeaker: String)
+    case adoptMinuteTerm(recordId: String, term: String)
 
     case setAskScope(scope: String, recordId: String?)
     case ask(question: String, scope: String, recordId: String?)
@@ -177,7 +178,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case type, section, recordId, recordIds, segmentId, path, directory, title, text, stayOnPage
         case project, date, archived, includeAnalysis, includeSources
         case windowDays, query, limit
-        case itemId, decision, completed, due, speaker, fromSpeaker, toSpeaker
+        case itemId, decision, completed, due, speaker, fromSpeaker, toSpeaker, term
         case question, scope, positionMs, isPlaying, lane
         case enabled, mode, action, clockNs, source, fileId
         case engine, modelId, policy, apiKey, deepseekApiKey, doubaoApiKey, clearDoubaoApiKey, asrProvider, asrModel, llmProvider
@@ -229,6 +230,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .editSegmentText: "edit_segment_text"
         case .setSegmentSpeaker: "set_segment_speaker"
         case .renameSpeaker: "rename_speaker"
+        case .adoptMinuteTerm: "adopt_minute_term"
         case .setAskScope: "set_ask_scope"
         case .ask: "ask"
         case .transcribe: "transcribe"
@@ -381,6 +383,9 @@ public enum HostCommand: Encodable, Equatable, Sendable {
             try c.encode(recordId, forKey: .recordId)
             try c.encode(fromSpeaker, forKey: .fromSpeaker)
             try c.encode(toSpeaker, forKey: .toSpeaker)
+        case let .adoptMinuteTerm(recordId, term):
+            try c.encode(recordId, forKey: .recordId)
+            try c.encode(term, forKey: .term)
         case let .setAskScope(scope, recordId):
             try c.encode(scope, forKey: .scope)
             try c.encodeIfPresent(recordId, forKey: .recordId)

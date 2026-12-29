@@ -426,7 +426,14 @@ struct RecordDetailView: View {
                 .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.summarizeButton)
             }
         } else if let minutes = detail.currentMinutes {
-            ReadingOutline(minutes: minutes, detail: detail) { segment, mark in
+            ReadingOutline(
+                minutes: minutes,
+                detail: detail,
+                onAdoptTerm: detail.canEditTranscript ? { term in
+                    store.send(.adoptMinuteTerm(recordId: detail.id, term: term))
+                } : nil,
+                isBusy: detail.isProcessing
+            ) { segment, mark in
                 jump(detail.openSourceCommand(for: segment, markMs: mark), segmentID: segment.id)
             }
         } else if detail.showsEmptyMinutes {

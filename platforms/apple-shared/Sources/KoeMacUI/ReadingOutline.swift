@@ -4,6 +4,8 @@ import SwiftUI
 struct ReadingOutline: View {
     let minutes: StructuredMinutesSnapshot
     let detail: RecordDetailSnapshot
+    var onAdoptTerm: ((String) -> Void)?
+    var isBusy = false
     let jump: (SegmentSnapshot, UInt64?) -> Void
 
     var body: some View {
@@ -31,6 +33,50 @@ struct ReadingOutline: View {
                 .font(.system(size: AppFontSizes.sm))
                 .foregroundStyle(AppColors.textSecondary)
             }
+        }
+        if let terms = minutes.terms, !terms.isEmpty {
+            KoeCard {
+                VStack(alignment: .leading, spacing: AppSpacing.md) {
+                    Label("术语纠错与热词", systemImage: "character.book.closed")
+                        .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .foregroundStyle(AppColors.textPrimary)
+                    ForEach(Array(terms.enumerated()), id: \.offset) { _, item in
+                        termRow(item)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func termRow(_ item: StructuredTermSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: AppSpacing.xs) {
+            HStack(alignment: .center, spacing: AppSpacing.sm) {
+                Text(item.term)
+                    .font(.system(size: AppFontSizes.sm, weight: .semibold))
+                    .foregroundStyle(AppColors.textPrimary)
+                if let heard = item.heard, !heard.isEmpty {
+                    Text("原识别：\(heard.joined(separator: "、"))")
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textMuted)
+                }
+                Spacer(minLength: AppSpacing.sm)
+                if item.isAdopted {
+                    Text("已加入热词")
+                        .font(.system(size: AppFontSizes.xs, weight: .medium))
+                        .foregroundStyle(AppColors.brandAccent)
+                } else if let onAdoptTerm {
+                    Button("修正并加入热词") { onAdoptTerm(item.term) }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .disabled(isBusy)
+                }
+            }
+            if !item.definition.isEmpty {
+                Text(item.definition)
+                    .font(.system(size: AppFontSizes.xs))
+                    .foregroundStyle(AppColors.textSecondary)
+            }
+            citations(item.citations, key: "term.\(item.term)", claim: "")
         }
     }
 

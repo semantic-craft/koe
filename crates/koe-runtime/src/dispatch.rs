@@ -486,6 +486,9 @@ impl KoeRuntime {
             } => {
                 let _ = self.rename_speaker(&record_id, &from_speaker, &to_speaker)?;
             }
+            HostIntent::AdoptMinuteTerm { record_id, term } => {
+                let _ = self.adopt_minute_term(&record_id, &term)?;
+            }
             HostIntent::Ask {
                 question,
                 scope,

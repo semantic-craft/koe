@@ -381,6 +381,10 @@ pub(crate) enum HostIntent {
         from_speaker: String,
         to_speaker: String,
     },
+    AdoptMinuteTerm {
+        record_id: String,
+        term: String,
+    },
     Ask {
         question: String,
         scope: String,

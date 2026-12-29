@@ -546,3 +546,87 @@ fn non_meeting_modes_omit_overview_points_and_english_meeting_verifies_commitmen
     );
     assert_eq!(en_detail["structuredMinutes"]["questions"], json!([]));
 }
+
+#[test]
+fn adopt_minute_term_corrects_transcript_and_persists_glossary() {
+    let dir = Sandbox::new("adopt-minute-term");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.commit(|w| {
+        meeting(
+            w,
+            "glossary-sync",
+            &[
+                ("甲", "我们用格罗克斯来整理检索结果。"),
+                ("乙", "格罗克斯在另一段未被引用的原文里保持原样。"),
+            ],
+        );
+        let key = w.begin_analysis("glossary-sync", AnalysisStage::Summarizing)?;
+        let mut minutes = parse_meeting_minutes_json(
+            r#"{"schemaVersion":2,"title":"检索架构同步","overview":"讨论 Glaux 检索流程。","topics":[{"text":"检索方案","summary":"使用 Glaux 整理检索结果","sources":["S1"]}],"decisions":[],"actions":[],"questions":[]}"#,
+            &w.record("glossary-sync").unwrap().aggregate.spine,
+        )
+        .unwrap();
+        minutes.terms.push(koe_engine::domain::MinuteTerm {
+            term: "Glaux".into(),
+            definition: "内部文献检索编排器".into(),
+            heard: vec!["格罗克斯".into()],
+            adoption: koe_engine::domain::MinuteTermAdoption::Suggested,
+            citations: vec![koe_engine::domain::SegmentId::new(1).unwrap()],
+        });
+        w.complete_summary(&key, minutes)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let before = rt.record_detail_json("glossary-sync").unwrap();
+    assert_eq!(
+        before["structuredMinutes"]["terms"],
+        json!([{
+            "term": "Glaux",
+            "definition": "内部文献检索编排器",
+            "heard": ["格罗克斯"],
+            "adoption": "suggested",
+            "citations": ["S1"]
+        }])
+    );
+
+    let after: serde_json::Value = serde_json::from_str(&rt.dispatch_json(
+        &json!({"type":"adopt_minute_term","recordId":"glossary-sync","term":"Glaux"}).to_string(),
+        NOW,
+    ))
+    .unwrap();
+    assert!(after["notice"].as_str().unwrap().contains("Glaux"));
+    assert_eq!(
+        rt.store_state().provider.minutes_vocabulary,
+        vec!["Glaux".to_string()]
+    );
+
+    // Reopen from SQLite to confirm atomic persistence of both vocabulary and transcript edit.
+    drop(rt);
+    let mut reopened = KoeRuntime::open(&dir.0).unwrap();
+    let detail = reopened.record_detail_json("glossary-sync").unwrap();
+    assert_eq!(detail["segments"][0]["text"], "我们用Glaux来整理检索结果。");
+    assert_eq!(
+        detail["segments"][0]["originalText"],
+        "我们用格罗克斯来整理检索结果。"
+    );
+    assert_eq!(
+        detail["segments"][1]["text"],
+        "格罗克斯在另一段未被引用的原文里保持原样。"
+    );
+    assert_eq!(
+        reopened.store_state().provider.minutes_vocabulary,
+        vec!["Glaux".to_string()]
+    );
+
+    // Repeating adoption is idempotent and does not bump content revision or re-edit segments.
+    let rev_before = detail["contentRevision"].as_u64().unwrap();
+    let second: serde_json::Value = serde_json::from_str(&reopened.dispatch_json(
+        &json!({"type":"adopt_minute_term","recordId":"glossary-sync","term":"Glaux"}).to_string(),
+        NOW + 1,
+    ))
+    .unwrap();
+    assert!(second["notice"].as_str().unwrap().contains("已在热词中"));
+    let detail_after = reopened.record_detail_json("glossary-sync").unwrap();
+    assert_eq!(detail_after["contentRevision"].as_u64().unwrap(), rev_before);
+}

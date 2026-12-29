@@ -196,6 +196,17 @@ public struct StructuredTopicSnapshot: Codable, Equatable, Sendable {
     public let points: [StructuredPointSnapshot]
 }
 
+public struct StructuredTermSnapshot: Codable, Equatable, Identifiable, Sendable {
+    public let term: String
+    public let definition: String
+    public var heard: [String]?
+    public let adoption: String
+    public let citations: [String]
+
+    public var id: String { term }
+    public var isAdopted: Bool { adoption == "adopted" }
+}
+
 public struct StructuredMinutesSnapshot: Codable, Equatable, Sendable {
     public let title: String
     public let overview: String
@@ -205,6 +216,7 @@ public struct StructuredMinutesSnapshot: Codable, Equatable, Sendable {
     public let actions: [StructuredPointSnapshot]
     public let questions: [StructuredPointSnapshot]
     public var overviewPoints: [StructuredPointSnapshot]?
+    public var terms: [StructuredTermSnapshot]?
 }
 
 public struct SummarySnapshot: Codable, Equatable, Identifiable, Sendable {

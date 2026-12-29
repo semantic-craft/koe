@@ -1,6 +1,8 @@
 use crate::command::source_ref;
 use crate::KoeRuntime;
-use koe_engine::product::{ProductError, RecordOrigin, SpeakerName, TranscriptEditReceipt};
+use koe_engine::product::{
+    ProductError, RecordOrigin, SpeakerName, TermAdoptionReceipt, TranscriptEditReceipt,
+};
 
 impl KoeRuntime {
     pub(crate) fn record_custody_busy_reason(&self, id: &str) -> Option<&'static str> {
@@ -103,6 +105,29 @@ impl KoeRuntime {
                 target.as_str()
             ));
         }
+        Ok(receipt)
+    }
+
+    pub(crate) fn adopt_minute_term(
+        &mut self,
+        record_id: &str,
+        term: &str,
+    ) -> Result<TermAdoptionReceipt, String> {
+        self.ensure_record_editable(record_id)?;
+        let receipt = self.commit_record(record_id, |w| w.adopt_minute_term(record_id, term))?;
+        self.clear_error();
+        if receipt.updated_segments > 0 {
+            let _ = self.reclaim_stale_summaries();
+            self.drive_analysis_queue();
+        }
+        self.notice = Some(match (receipt.updated_segments, receipt.vocabulary_added) {
+            (n, true) if n > 0 => format!("已修正 {n} 处原文并将「{}」加入热词", receipt.canonical_term),
+            (n, false) if n > 0 => {
+                format!("已修正 {n} 处原文（「{}」已在热词中）", receipt.canonical_term)
+            }
+            (0, true) => format!("已将「{}」加入热词", receipt.canonical_term),
+            _ => format!("「{}」已在热词中", receipt.canonical_term),
+        });
         Ok(receipt)
     }
 }
