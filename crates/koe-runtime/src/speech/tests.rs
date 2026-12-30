@@ -1382,26 +1382,27 @@ fn offline_residency_engine_switch_preserves_download_and_admits_next_window() {
             .unwrap();
         runtime.speech.ensure_worker().unwrap();
         runtime.mark_downloaded_model_ready_for_test(id);
-        runtime.configure_speech(target, None).unwrap();
-        let model = &runtime.speech.models[id];
-        assert_eq!(model.state, if rollback { "ready" } else { "downloaded" });
-        assert_eq!(model.bytes, 1);
-        assert_eq!(runtime.speech.loaded_model_id.is_some(), rollback);
+        for _ in 0..2 {
+            runtime.configure_speech(target, None).unwrap();
+            let model = &runtime.speech.models[id];
+            assert_eq!(model.state, if rollback { "ready" } else { "downloaded" });
+            assert_eq!(model.bytes, 1);
+            assert_eq!(runtime.speech.loaded_model_id.is_some(), rollback);
 
-        runtime
-            .configure_speech("downloaded", Some(id.into()))
-            .unwrap();
-        assert!(runtime.speech.preparation.is_none());
-        assert!(runtime.can_admit_local_file_speech(&SpeechEngine::Downloaded(id.into())));
+            runtime
+                .configure_speech("downloaded", Some(id.into()))
+                .unwrap();
+            assert!(runtime.speech.preparation.is_none());
+            assert!(runtime.can_admit_local_file_speech(&SpeechEngine::Downloaded(id.into())));
+        }
         seed_record(&mut runtime);
-        runtime
-            .feed_speech(
-                RECORD,
-                &vec![1; 15 * 32_000],
-                Some(CaptureOrigin::Microphone),
-            )
-            .unwrap();
-        assert_eq!(runtime.speech.tracked_downloaded_operation_count(), 1);
+        let window = vec![1; 15 * 32_000];
+        for count in 1..=4 {
+            runtime
+                .feed_speech(RECORD, &window, Some(CaptureOrigin::Microphone))
+                .unwrap();
+            assert_eq!(runtime.speech.tracked_downloaded_operation_count(), count);
+        }
     }
 }
 

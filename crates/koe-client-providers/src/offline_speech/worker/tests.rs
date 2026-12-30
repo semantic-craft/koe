@@ -107,15 +107,13 @@ fn cancelled_queued_prepare_preserves_previously_loaded_session() {
     let stale_epoch = *worker.control.epoch.borrow();
     worker.cancel();
     {
-        let mut events = lock_unpoisoned(&worker.events);
-        worker
-            .commands
-            .try_send(Command {
-                epoch: stale_epoch,
-                task: Task::Prepare("sensevoice-small".into()),
-            })
-            .unwrap();
-        events.outstanding += 1;
+        let mut state = lock_unpoisoned(&worker.control.state);
+        state.commands.push_back(Command {
+            epoch: stale_epoch,
+            task: Task::Prepare("sensevoice-small".into()),
+        });
+        state.outstanding += 1;
+        worker.control.command_ready.notify_one();
     }
     assert!(matches!(
         &terminal(&worker)[..],
@@ -520,6 +518,167 @@ fn runtime_metal_backend_or_oom_error_reloads_cpu_and_retries_once() {
 }
 
 #[test]
+fn cancelled_prepare_after_idle_timeout_reloads_previous_model() {
+    for stale_at_submit in [true, false] {
+        let control = Control::new();
+        lock_unpoisoned(&control.state).outstanding = 3;
+        let mut steps = [
+            Some(Task::Prepare("A".into())),
+            None,
+            Some(Task::Prepare("B".into())),
+            Some(Task::Transcribe(42, vec![123], vec![])),
+        ]
+        .into_iter();
+        run_worker(
+            &control,
+            &WakeupSignal::new(),
+            |ttl| {
+                let Some(step) = steps.next() else {
+                    control.stopped.store(true, Ordering::Release);
+                    return None;
+                };
+                let Some(task) = step else {
+                    assert_eq!(ttl, Some(IDLE_TTL));
+                    return control.receive(Some(Duration::ZERO));
+                };
+                if matches!(&task, Task::Prepare(id) if id == "B") {
+                    let (ready, change) = lock_unpoisoned(&control.state).drain();
+                    assert_eq!(
+                        ready,
+                        [OperationEvent::Ready {
+                            model_id: "A".into()
+                        }]
+                    );
+                    assert_eq!(change, Some(("A".into(), false)));
+                    if stale_at_submit {
+                        control.cancel();
+                    }
+                    return Some(Command { task, epoch: 0 });
+                }
+                Some(Command {
+                    task,
+                    epoch: *control.epoch.borrow(),
+                })
+            },
+            |id, _| Ok(PathBuf::from(id)),
+            |id, path| {
+                if id == "B" {
+                    assert!(!stale_at_submit);
+                    control.cancel();
+                }
+                Ok(LoadedSession {
+                    model_id: id.into(),
+                    path,
+                    backend: Backend::Cpu,
+                    session: (),
+                })
+            },
+            |loaded, _, _, control, epoch| {
+                control.check(epoch)?;
+                let entry = loaded.as_ref().ok_or("model is not ready")?;
+                Ok((entry.model_id.clone(), vec![]))
+            },
+        );
+        let (results, residency) = lock_unpoisoned(&control.state).drain();
+        assert!(
+            matches!(
+                &results[..],
+                [OperationEvent::PreparationFailed { model_id, error },
+                 OperationEvent::Transcribed { operation_id: 42, text, .. }]
+                    if model_id == "B" && error.contains("cancelled") && text == "A"
+            ),
+            "{results:?}"
+        );
+        assert_eq!(residency, Some(("A".into(), true)));
+    }
+}
+
+#[test]
+fn repeated_engine_switches_after_ready_preserve_four_audio_windows() {
+    use std::sync::mpsc;
+
+    let (notified, notifications) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let wakeup = WakeupSignal::new();
+    let paused = Mutex::new(Some(paused));
+    assert!(wakeup.set(Arc::new(move || {
+        let _ = notified.send(());
+        // Hold the worker inside its Ready notification until all four submissions.
+        if let Some(wait) = lock_unpoisoned(&paused).take() {
+            let _ = wait.recv();
+        }
+    })));
+    let worker = OfflineSpeechWorker::spawn(
+        wakeup,
+        || true,
+        |control, wakeup| {
+            run_worker(
+                control,
+                wakeup,
+                |ttl| control.receive(ttl),
+                |id, _| Ok(PathBuf::from(id)),
+                |id, path| {
+                    Ok(LoadedSession {
+                        model_id: id.into(),
+                        path,
+                        backend: Backend::Cpu,
+                        session: (),
+                    })
+                },
+                |loaded, pcm, _, control, epoch| {
+                    control.check(epoch)?;
+                    let entry = loaded.as_ref().ok_or("model is not ready")?;
+                    assert_eq!(pcm.len(), 15 * 16_000);
+                    Ok((format!("{}-{}", entry.model_id, pcm[0]), vec![]))
+                },
+            );
+        },
+    )
+    .unwrap();
+    worker.prepare("sensevoice-small").unwrap();
+    notifications.recv_timeout(timeout).unwrap();
+    assert!(matches!(&worker.poll()[..], [OperationEvent::Ready { .. }]));
+    // Each downloaded -> cloud -> downloaded requests unload on departure
+    // and reuses the same prepared model on return.
+    for _ in 0..2 {
+        assert!(worker.unload());
+    }
+    for id in 1..=4 {
+        assert_eq!(worker.outstanding(), id - 1);
+        worker
+            .transcribe(id as u64, vec![id as i16; 15 * 16_000])
+            .unwrap();
+    }
+    resume.send(()).unwrap();
+    for _ in 0..4 {
+        notifications.recv_timeout(timeout).unwrap();
+    }
+    let (results, residency) = worker.poll_with_residency();
+    assert_eq!(results.len(), 4);
+    for (id, event) in (1..=4).zip(results) {
+        assert_eq!(
+            event,
+            OperationEvent::Transcribed {
+                operation_id: id,
+                text: format!("sensevoice-small-{id}"),
+                segments: vec![],
+            }
+        );
+    }
+    assert_eq!(residency, Some(("sensevoice-small".into(), true)));
+    assert_eq!(worker.outstanding(), 0);
+
+    // A subsequent switch without new work must still wake and unload.
+    assert!(worker.unload());
+    notifications.recv_timeout(timeout).unwrap();
+    assert_eq!(
+        worker.poll_with_residency(),
+        (vec![], Some(("sensevoice-small".into(), false)))
+    );
+}
+
+#[test]
 fn offline_residency_rollback_parity() {
     measure_residency(true);
 }
@@ -546,27 +705,29 @@ fn measure_residency(rollback: bool) {
         unload_enabled: if rollback { || false } else { || true },
         ..Control::new()
     };
-    let events = Mutex::new(Events::default());
     let mut samples = Vec::new();
     let mut empty_timers = 0;
     let mut timeouts = 0;
     let model = "sensevoice-small";
     let mut changes = Vec::new();
+    enum Step {
+        Work(Task),
+        Idle,
+        Switch,
+    }
     let mut steps = [
-        Some(Task::Prepare(model.into())),
-        None, // Simulate an idle interval after cancellation.
-        Some(Task::Transcribe(1, vec![123], vec![])),
-        Some(Task::Unload),
-        Some(Task::Transcribe(2, vec![123], vec![])),
-        Some(Task::Stop),
+        Step::Work(Task::Prepare(model.into())),
+        Step::Idle,
+        Step::Work(Task::Transcribe(1, vec![123], vec![])),
+        Step::Switch,
+        Step::Work(Task::Transcribe(2, vec![123], vec![])),
     ]
     .into_iter();
     run_worker(
         &control,
-        &events,
         &WakeupSignal::new(),
         |ttl| {
-            let mut events = lock_unpoisoned(&events);
+            let mut events = lock_unpoisoned(&control.state);
             let (results, change) = events.drain();
             assert_eq!(events.outstanding, 0);
             assert!(results.iter().all(|e| matches!(
@@ -582,20 +743,26 @@ fn measure_residency(rollback: bool) {
             }
             loop {
                 samples.push((live.get(), live.get() * BYTES));
-                if let Some(task) = steps.next().unwrap() {
-                    if matches!(task, Task::Prepare(_) | Task::Transcribe(..)) {
+                match steps.next() {
+                    Some(Step::Work(task)) => {
                         events.outstanding += 1;
+                        return Some(Command {
+                            task,
+                            epoch: *control.epoch.borrow(),
+                        });
                     }
-                    return Ok(Command {
-                        task,
-                        epoch: *control.epoch.borrow(),
-                    });
+                    Some(Step::Switch) => return None,
+                    Some(Step::Idle) => {}
+                    None => {
+                        control.stopped.store(true, Ordering::Release);
+                        return None;
+                    }
                 }
                 control.cancel();
                 if let Some(ttl) = ttl {
                     assert_eq!(ttl, Duration::from_secs(300));
                     timeouts += 1;
-                    return Err(mpsc::RecvTimeoutError::Timeout);
+                    return None;
                 }
             }
         },
