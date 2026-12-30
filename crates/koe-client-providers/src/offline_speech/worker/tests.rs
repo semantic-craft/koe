@@ -6,13 +6,13 @@ fn root() -> PathBuf {
     std::env::temp_dir().join(format!("koe-offline-worker-{}", uuid::Uuid::new_v4()))
 }
 
-fn terminal(worker: &OfflineSpeechWorker) -> Vec<OfflineSpeechEvent> {
+fn terminal(worker: &OfflineSpeechWorker) -> Vec<OperationEvent> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let events = worker.poll();
         if events
             .iter()
-            .any(|event| !matches!(event, OfflineSpeechEvent::Preparing { .. }))
+            .any(|event| !matches!(event, OperationEvent::Preparing { .. }))
         {
             return events;
         }
@@ -30,7 +30,7 @@ fn transcription_without_preparation_reports_the_original_operation() {
     let worker = OfflineSpeechWorker::new(root.clone(), WakeupSignal::new()).unwrap();
     worker.transcribe(42, vec![123; 16_000]).unwrap();
     assert!(
-        matches!(&terminal(&worker)[..], [OfflineSpeechEvent::TranscriptionFailed { operation_id: 42, error }] if error.contains("not ready"))
+        matches!(&terminal(&worker)[..], [OperationEvent::TranscriptionFailed { operation_id: 42, error }] if error.contains("not ready"))
     );
     drop(worker);
     std::fs::remove_dir(root).unwrap();
@@ -93,7 +93,7 @@ fn cancelled_queued_prepare_preserves_previously_loaded_session() {
 
     assert!(matches!(
         event,
-        OfflineSpeechEvent::PreparationFailed { ref model_id, ref error }
+        OperationEvent::PreparationFailed { ref model_id, ref error }
             if model_id == "sensevoice-small" && error.contains("cancelled")
     ));
     assert_eq!(
@@ -119,7 +119,7 @@ fn cancelled_queued_prepare_preserves_previously_loaded_session() {
     }
     assert!(matches!(
         &terminal(&worker)[..],
-        [OfflineSpeechEvent::PreparationFailed { model_id, error }]
+        [OperationEvent::PreparationFailed { model_id, error }]
             if model_id == "sensevoice-small" && error.contains("cancelled")
     ));
     assert!(std::fs::read_dir(&root).unwrap().next().is_none());
@@ -143,7 +143,7 @@ fn failed_or_mid_download_cancelled_prepare_preserves_previously_loaded_session(
     );
     assert!(matches!(
         failed,
-        OfflineSpeechEvent::PreparationFailed { ref model_id, ref error }
+        OperationEvent::PreparationFailed { ref model_id, ref error }
             if model_id == "qwen3-asr-0.6b" && error == "download failed"
     ));
     assert_eq!(
@@ -165,7 +165,7 @@ fn failed_or_mid_download_cancelled_prepare_preserves_previously_loaded_session(
     );
     assert!(matches!(
         cancelled_mid_download,
-        OfflineSpeechEvent::PreparationFailed { ref model_id, ref error }
+        OperationEvent::PreparationFailed { ref model_id, ref error }
             if model_id == "qwen3-asr-0.6b" && error.contains("cancelled")
     ));
     assert_eq!(
@@ -517,4 +517,116 @@ fn runtime_metal_backend_or_oom_error_reloads_cpu_and_retries_once() {
         loaded_reload_fail.is_none(),
         "failed Cpu reload must not leave broken Metal session cached"
     );
+}
+
+#[test]
+fn offline_residency_rollback_parity() {
+    measure_residency(true);
+}
+
+#[test]
+fn offline_residency_drops_idle_and_switched_models() {
+    measure_residency(false);
+}
+
+fn measure_residency(rollback: bool) {
+    use std::cell::Cell;
+
+    const BYTES: usize = 64 * 1024 * 1024;
+    struct MockSession<'a>(&'a Cell<usize>);
+    impl Drop for MockSession<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+
+    let live = Cell::new(0);
+    let loads = Cell::new(0);
+    let control = Control {
+        unload_enabled: if rollback { || false } else { || true },
+        ..Control::new()
+    };
+    let events = Mutex::new(Events::default());
+    let mut samples = Vec::new();
+    let mut empty_timers = 0;
+    let mut timeouts = 0;
+    let model = "sensevoice-small";
+    let mut changes = Vec::new();
+    let mut steps = [
+        Some(Task::Prepare(model.into())),
+        None, // Simulate an idle interval after cancellation.
+        Some(Task::Transcribe(1, vec![123], vec![])),
+        Some(Task::Unload),
+        Some(Task::Transcribe(2, vec![123], vec![])),
+        Some(Task::Stop),
+    ]
+    .into_iter();
+    run_worker(
+        &control,
+        &events,
+        &WakeupSignal::new(),
+        |ttl| {
+            let mut events = lock_unpoisoned(&events);
+            let (results, change) = events.drain();
+            assert_eq!(events.outstanding, 0);
+            assert!(results.iter().all(|e| matches!(
+                e,
+                OperationEvent::Ready { .. } | OperationEvent::Transcribed { .. }
+            )));
+            if let Some((id, resident)) = change {
+                assert_eq!(id, model);
+                changes.push(resident);
+            }
+            if live.get() == 0 && ttl.is_some() {
+                empty_timers += 1;
+            }
+            loop {
+                samples.push((live.get(), live.get() * BYTES));
+                if let Some(task) = steps.next().unwrap() {
+                    if matches!(task, Task::Prepare(_) | Task::Transcribe(..)) {
+                        events.outstanding += 1;
+                    }
+                    return Ok(Command {
+                        task,
+                        epoch: *control.epoch.borrow(),
+                    });
+                }
+                control.cancel();
+                if let Some(ttl) = ttl {
+                    assert_eq!(ttl, Duration::from_secs(300));
+                    timeouts += 1;
+                    return Err(mpsc::RecvTimeoutError::Timeout);
+                }
+            }
+        },
+        |_, _| Ok(PathBuf::from("fixture.gguf")),
+        |id, path| {
+            live.set(live.get() + 1);
+            loads.set(loads.get() + 1);
+            Ok(LoadedSession {
+                model_id: id.into(),
+                path,
+                backend: Backend::Metal,
+                session: MockSession(&live),
+            })
+        },
+        |loaded, pcm, _, _, _| {
+            assert_eq!(loaded.as_ref().unwrap().model_id, model);
+            assert_eq!(pcm, [123]);
+            Ok((String::new(), Vec::new()))
+        },
+    );
+    println!("rollback={rollback} (sessions, bytes)={samples:?} loads={} timeouts={timeouts} empty_timers={empty_timers}", loads.get());
+    let hot = (1, BYTES);
+    let cold = if rollback { hot } else { (0, 0) };
+    assert_eq!(samples, [(0, 0), hot, cold, hot, cold, hot]);
+    assert_eq!(loads.get(), if rollback { 1 } else { 3 });
+    assert_eq!(timeouts, usize::from(!rollback));
+    if rollback {
+        assert!(changes.is_empty());
+    } else {
+        assert_eq!(changes, [false, true, false, true]);
+    }
+    assert_eq!(empty_timers, 0);
+    assert_eq!(live.get(), 0);
 }

@@ -402,6 +402,7 @@ pub(crate) struct SpeechState {
     worker_error: Option<String>,
     worker_started: bool,
     loaded_model_id: Option<String>,
+    unloaded_model_id: Option<String>,
     preparation: Option<ModelPreparation>,
     apple_owner: Option<u64>,
     models: BTreeMap<String, ModelState>,
@@ -422,6 +423,7 @@ impl SpeechState {
             worker_error: None,
             worker_started: false,
             loaded_model_id: None,
+            unloaded_model_id: None,
             preparation: None,
             apple_owner: None,
             models: BTreeMap::new(),
@@ -437,7 +439,15 @@ impl SpeechState {
     pub(super) fn ensure_worker(&mut self) -> Result<&OfflineSpeechWorker, String> {
         if self.worker.is_none() && !self.worker_started {
             self.worker_started = true;
-            match OfflineSpeechWorker::new(self.models_root.clone(), self.wakeup.clone()) {
+            #[cfg(feature = "offline-speech")]
+            let worker = OfflineSpeechWorker::with_unload_policy(
+                self.models_root.clone(),
+                self.wakeup.clone(),
+                || std::env::var("KOE_NO_OFFLINE_ASR_IDLE_UNLOAD").as_deref() != Ok("1"),
+            );
+            #[cfg(not(feature = "offline-speech"))]
+            let worker = OfflineSpeechWorker::new(self.models_root.clone(), self.wakeup.clone());
+            match worker {
                 Ok(worker) => self.worker = Some(worker),
                 Err(error) => self.worker_error = Some(error),
             }
@@ -643,12 +653,19 @@ impl SpeechState {
             .collect()
     }
 
-    pub(crate) fn speech_ready(&self, engine: &SpeechEngine, cloud_configured: bool, for_file: bool) -> bool {
+    fn model_available(&self, id: &str) -> bool {
+        self.loaded_model_id.as_deref() == Some(id) || self.unloaded_model_id.as_deref() == Some(id)
+    }
+
+    pub(crate) fn speech_ready(
+        &self,
+        engine: &SpeechEngine,
+        cloud_configured: bool,
+        for_file: bool,
+    ) -> bool {
         let ready = match engine {
             SpeechEngine::AppleSpeech => self.local_asr_state == Readiness::Ready,
-            SpeechEngine::Downloaded(id) => {
-                self.loaded_model_id.as_deref() == Some(id.as_str())
-            }
+            SpeechEngine::Downloaded(id) => self.model_available(id),
             SpeechEngine::Cloud => cloud_configured,
         };
         if !for_file {
@@ -1174,7 +1191,7 @@ impl SpeechState {
             SpeechEngine::AppleSpeech if self.local_asr_state == Readiness::Preparing => {
                 "本机语音识别正在准备中，请稍后重试".into()
             }
-            SpeechEngine::Downloaded(id) if self.loaded_model_id.as_deref() != Some(id.as_str()) => {
+            SpeechEngine::Downloaded(id) if !self.model_available(id) => {
                 "请先准备选中的本机语音模型；原始录音已保留".into()
             }
             _ => "已有本机转写正在处理，请稍后重试".into(),
@@ -1221,8 +1238,7 @@ impl SpeechState {
                 self.local_asr_message
             ));
         }
-        if matches!(&engine, SpeechEngine::Downloaded(id) if self.loaded_model_id.as_deref() != Some(id.as_str()))
-        {
+        if matches!(&engine, SpeechEngine::Downloaded(id) if !self.model_available(id)) {
             return Err("请先准备选中的本机语音模型；原始录音已保留".into());
         }
         let cloud_configured = host.cloud_configured;
@@ -1615,6 +1631,7 @@ impl SpeechState {
         let mut changed = self.worker.take().is_some() || preparing;
         self.worker_error = Some(error.into());
         self.loaded_model_id = None;
+        self.unloaded_model_id = None;
         self.preparation = None;
         for model in self
             .models

@@ -3,15 +3,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use tokio::sync::watch;
 use transcribe_cpp::{Backend, BackendMask, CancelToken, Feature, Model, ModelOptions, RunOptions, Session};
 
 use super::artifacts::{artifact_for, ensure_artifact};
-use super::{OfflineSpeechEvent, OfflineSpeechSegment};
+use super::{OfflineSpeechEvent as OperationEvent, OfflineSpeechSegment};
 use crate::wakeup::WakeupSignal;
 
 const MAX_OUTSTANDING: usize = 4;
+const IDLE_TTL: Duration = Duration::from_secs(300);
 
 struct ExitWakeup {
     exited: Arc<AtomicBool>,
@@ -30,6 +32,7 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 pub(super) struct Control {
+    unload_enabled: fn() -> bool,
     epoch: watch::Sender<u64>,
     stopped: AtomicBool,
     inference: Mutex<Option<CancelToken>>,
@@ -38,6 +41,7 @@ pub(super) struct Control {
 impl Control {
     pub(super) fn new() -> Self {
         Self {
+            unload_enabled: || true,
             epoch: watch::channel(0).0,
             stopped: AtomicBool::new(false),
             inference: Mutex::new(None),
@@ -73,29 +77,51 @@ impl Control {
     }
 }
 
+// Residency changes are independent of the public, slot-counted operation results.
+enum OfflineSpeechEvent {
+    Unloaded { model_id: String },
+    Reloaded { model_id: String },
+}
+
 #[derive(Default)]
 struct Events {
-    queue: VecDeque<OfflineSpeechEvent>,
+    residency: Option<OfflineSpeechEvent>,
+    queue: VecDeque<OperationEvent>,
     outstanding: usize,
 }
 
 impl Events {
-    fn push(&mut self, event: OfflineSpeechEvent) {
-        if matches!(event, OfflineSpeechEvent::Preparing { .. })
-            && matches!(
-                self.queue.back(),
-                Some(OfflineSpeechEvent::Preparing { .. })
-            )
+    fn push(&mut self, event: OperationEvent) {
+        if matches!(event, OperationEvent::Preparing { .. })
+            && matches!(self.queue.back(), Some(OperationEvent::Preparing { .. }))
         {
             self.queue.pop_back();
         }
+        if matches!(event, OperationEvent::Ready { .. }) {
+            self.residency = None;
+        }
         self.queue.push_back(event);
+    }
+
+    fn drain(&mut self) -> (Vec<OperationEvent>, Option<(String, bool)>) {
+        let result: Vec<_> = self.queue.drain(..).collect();
+        let completed = result
+            .iter()
+            .filter(|event| !matches!(event, OperationEvent::Preparing { .. }))
+            .count();
+        self.outstanding -= completed;
+        let change = self.residency.take().map(|event| match event {
+            OfflineSpeechEvent::Unloaded { model_id } => (model_id, false),
+            OfflineSpeechEvent::Reloaded { model_id } => (model_id, true),
+        });
+        (result, change)
     }
 }
 
 enum Task {
     Prepare(String),
     Transcribe(u64, Vec<i16>, Vec<String>),
+    Unload,
     Stop,
 }
 
@@ -119,6 +145,15 @@ pub struct OfflineSpeechWorker {
 impl OfflineSpeechWorker {
     /// Creates a worker storing only model artifacts beneath `root` and firing `wakeup` on events or exit.
     pub fn new(root: PathBuf, wakeup: WakeupSignal) -> Result<Self, String> {
+        Self::with_unload_policy(root, wakeup, || true)
+    }
+
+    /// Creates a worker that rechecks the host policy before timing out or unloading.
+    pub fn with_unload_policy(
+        root: PathBuf,
+        wakeup: WakeupSignal,
+        unload_enabled: fn() -> bool,
+    ) -> Result<Self, String> {
         std::fs::create_dir_all(&root)
             .map_err(|error| format!("create model directory: {error}"))?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -126,13 +161,17 @@ impl OfflineSpeechWorker {
             .build()
             .map_err(|error| format!("create model download runtime: {error}"))?;
         let client = crate::http_client::validated_download_client(
-            std::time::Duration::from_secs(30),
-            std::time::Duration::from_secs(30),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
             false,
         )
         .map_err(|error| format!("create model download client: {error}"))?;
-        let (commands, receiver) = mpsc::sync_channel::<Command>(MAX_OUTSTANDING);
-        let control = Arc::new(Control::new());
+        // Reserve one control slot even when all four audio windows are queued.
+        let (commands, receiver) = mpsc::sync_channel::<Command>(MAX_OUTSTANDING + 1);
+        let control = Arc::new(Control {
+            unload_enabled,
+            ..Control::new()
+        });
         let events = Arc::new(Mutex::new(Events::default()));
         let exited = Arc::new(AtomicBool::new(false));
         let worker_control = Arc::clone(&control);
@@ -145,55 +184,29 @@ impl OfflineSpeechWorker {
                     exited: worker_exited,
                     wakeup: wakeup.clone(),
                 };
-                let mut loaded: Option<LoadedSession> = None;
-                while let Ok(command) = receiver.recv() {
-                    if worker_control.stopped.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let event = match command.task {
-                        Task::Stop => break,
-                        Task::Prepare(model_id) => handle_prepare(
-                            &mut loaded,
+                run_worker(
+                    &worker_control,
+                    &worker_events,
+                    &wakeup,
+                    |ttl| match ttl {
+                        Some(ttl) => receiver.recv_timeout(ttl),
+                        None => receiver.recv().map_err(Into::into),
+                    },
+                    |id, epoch| {
+                        fetch_artifact(
+                            &root,
+                            id,
+                            &runtime,
+                            &client,
                             &worker_control,
-                            command.epoch,
-                            model_id,
-                            |id| {
-                                fetch_artifact(
-                                    &root,
-                                    id,
-                                    &runtime,
-                                    &client,
-                                    &worker_control,
-                                    command.epoch,
-                                    &worker_events,
-                                    &wakeup,
-                                )
-                            },
-                            load_session,
-                        ),
-                        Task::Transcribe(operation_id, pcm16, vocabulary) => {
-                            match transcribe(
-                                &mut loaded,
-                                &pcm16,
-                                &vocabulary,
-                                &worker_control,
-                                command.epoch,
-                            ) {
-                                Ok((text, segments)) => OfflineSpeechEvent::Transcribed {
-                                    operation_id,
-                                    text,
-                                    segments,
-                                },
-                                Err(error) => OfflineSpeechEvent::TranscriptionFailed {
-                                    operation_id,
-                                    error,
-                                },
-                            }
-                        }
-                    };
-                    lock_unpoisoned(&worker_events).push(event);
-                    wakeup.notify();
-                }
+                            epoch,
+                            &worker_events,
+                            &wakeup,
+                        )
+                    },
+                    load_session,
+                    transcribe,
+                );
             })
             .map_err(|error| format!("start offline speech worker: {error}"))?;
         Ok(Self {
@@ -267,9 +280,21 @@ impl OfflineSpeechWorker {
     }
 
     /// Cancels current and queued operations without waiting for native code.
-    /// The loaded model remains available for subsequently submitted audio.
+    /// Cancellation leaves a prepared model available for subsequent audio.
     pub fn cancel(&self) {
         self.control.cancel();
+    }
+
+    /// Queues a release without occupying a transcription slot. Returns whether it was queued.
+    pub fn unload(&self) -> bool {
+        (self.control.unload_enabled)()
+            && self
+                .commands
+                .try_send(Command {
+                    epoch: *self.control.epoch.borrow(),
+                    task: Task::Unload,
+                })
+                .is_ok()
     }
 
     /// Requests shutdown without joining the worker.
@@ -287,26 +312,106 @@ impl OfflineSpeechWorker {
     /// Reports whether any progress or terminal event is queued for [`OfflineSpeechWorker::poll`].
     #[must_use]
     pub fn has_pending_events(&self) -> bool {
-        !lock_unpoisoned(&self.events).queue.is_empty()
+        let events = lock_unpoisoned(&self.events);
+        !events.queue.is_empty() || events.residency.is_some()
     }
 
     /// Takes current progress and terminal events and releases their queue slots.
     #[must_use]
-    pub fn poll(&self) -> Vec<OfflineSpeechEvent> {
-        let mut events = lock_unpoisoned(&self.events);
-        let result: Vec<_> = events.queue.drain(..).collect();
-        let completed = result
-            .iter()
-            .filter(|event| !matches!(event, OfflineSpeechEvent::Preparing { .. }))
-            .count();
-        events.outstanding -= completed;
-        result
+    pub fn poll(&self) -> Vec<OperationEvent> {
+        self.poll_with_residency().0
+    }
+
+    /// Drains operations and the latest residency change (model ID, currently loaded).
+    #[must_use]
+    pub fn poll_with_residency(&self) -> (Vec<OperationEvent>, Option<(String, bool)>) {
+        lock_unpoisoned(&self.events).drain()
     }
 }
 
 impl Drop for OfflineSpeechWorker {
     fn drop(&mut self) {
         self.request_stop();
+    }
+}
+
+fn run_worker<S>(
+    control: &Control,
+    events: &Mutex<Events>,
+    wakeup: &WakeupSignal,
+    mut receive: impl FnMut(Option<Duration>) -> Result<Command, mpsc::RecvTimeoutError>,
+    fetch: impl Fn(&str, u64) -> Result<PathBuf, String>,
+    load: impl Fn(&str, PathBuf) -> Result<LoadedSession<S>, String>,
+    recognize: impl Fn(
+        &mut Option<LoadedSession<S>>,
+        &[i16],
+        &[String],
+        &Control,
+        u64,
+    ) -> Result<(String, Vec<OfflineSpeechSegment>), String>,
+) {
+    let mut loaded: Option<LoadedSession<S>> = None;
+    let mut unloaded: Option<String> = None;
+    loop {
+        let ttl = (loaded.is_some() && (control.unload_enabled)()).then_some(IDLE_TTL);
+        let Command { task, epoch } = match receive(ttl) {
+            Ok(command) => command,
+            Err(mpsc::RecvTimeoutError::Timeout) => Command {
+                task: Task::Unload,
+                epoch: 0,
+            },
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if control.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let fetch = |id: &str| fetch(id, epoch);
+        let event = match task {
+            Task::Stop => break,
+            Task::Unload => {
+                if !(control.unload_enabled)() {
+                    continue;
+                }
+                if let Some(model_id) = loaded.take().map(|entry| entry.model_id) {
+                    unloaded = Some(model_id.clone());
+                    lock_unpoisoned(events).residency =
+                        Some(OfflineSpeechEvent::Unloaded { model_id });
+                    wakeup.notify();
+                }
+                continue;
+            }
+            Task::Prepare(id) => {
+                unloaded = None;
+                handle_prepare(&mut loaded, control, epoch, id, fetch, &load)
+            }
+            Task::Transcribe(operation_id, pcm16, vocabulary) => {
+                // A window may already be queued when the host learns about the timeout.
+                let reload = match unloaded.as_deref() {
+                    Some(id) => prepare_session(&mut loaded, control, epoch, id, fetch, &load),
+                    None => Ok(()),
+                };
+                let result = reload.and_then(|()| {
+                    if let Some(model_id) = unloaded.take() {
+                        lock_unpoisoned(events).residency =
+                            Some(OfflineSpeechEvent::Reloaded { model_id });
+                    }
+                    recognize(&mut loaded, &pcm16, &vocabulary, control, epoch)
+                });
+                match result {
+                    Ok((text, segments)) => OperationEvent::Transcribed {
+                        operation_id,
+                        text,
+                        segments,
+                    },
+                    Err(error) => OperationEvent::TranscriptionFailed {
+                        operation_id,
+                        error,
+                    },
+                }
+            }
+        };
+        lock_unpoisoned(events).push(event);
+        wakeup.notify();
     }
 }
 
@@ -317,25 +422,29 @@ fn handle_prepare<P, S>(
     model_id: String,
     fetch: impl FnOnce(&str) -> Result<P, String>,
     load: impl FnOnce(&str, P) -> Result<S, String>,
-) -> OfflineSpeechEvent {
-    let artifact = match control.check(epoch).and_then(|()| fetch(&model_id)) {
-        Ok(artifact) => artifact,
-        Err(error) => return OfflineSpeechEvent::PreparationFailed { model_id, error },
-    };
-    if let Err(error) = control.check(epoch) {
-        return OfflineSpeechEvent::PreparationFailed { model_id, error };
+) -> OperationEvent {
+    match prepare_session(loaded, control, epoch, &model_id, fetch, load) {
+        Ok(()) => OperationEvent::Ready { model_id },
+        Err(error) => OperationEvent::PreparationFailed { model_id, error },
     }
+}
+
+fn prepare_session<P, S>(
+    loaded: &mut Option<S>,
+    control: &Control,
+    epoch: u64,
+    model_id: &str,
+    fetch: impl FnOnce(&str) -> Result<P, String>,
+    load: impl FnOnce(&str, P) -> Result<S, String>,
+) -> Result<(), String> {
+    control.check(epoch)?;
+    let artifact = fetch(model_id)?;
+    control.check(epoch)?;
     *loaded = None;
-    match load(&model_id, artifact).and_then(|session| {
-        control.check(epoch)?;
-        Ok(session)
-    }) {
-        Ok(session) => {
-            *loaded = Some(session);
-            OfflineSpeechEvent::Ready { model_id }
-        }
-        Err(error) => OfflineSpeechEvent::PreparationFailed { model_id, error },
-    }
+    let session = load(model_id, artifact)?;
+    control.check(epoch)?;
+    *loaded = Some(session);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -358,7 +467,7 @@ fn fetch_artifact(
         || control.check(epoch),
         control.cancelled(epoch),
         |downloaded_bytes| {
-            lock_unpoisoned(events).push(OfflineSpeechEvent::Preparing {
+            lock_unpoisoned(events).push(OperationEvent::Preparing {
                 model_id: model_id.into(),
                 downloaded_bytes,
                 total_bytes: artifact.bytes,
