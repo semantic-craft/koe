@@ -70,6 +70,23 @@ impl DualTranscriptionPlan {
         }
     }
 
+    pub(super) fn asr_window(&self) -> (usize, Option<&TrackTranscriptionSpec>, u64) {
+        match &self.mode {
+            MultiStepTranscriptionMode::FixedTracks {
+                tracks,
+                current_offset_ms,
+                ..
+            } => (
+                self.current_index,
+                tracks.get(self.current_index),
+                *current_offset_ms,
+            ),
+            MultiStepTranscriptionMode::Windows {
+                current_offset_ms, ..
+            } => (0, None, *current_offset_ms),
+        }
+    }
+
     pub(super) fn completed_fallback(&self) -> Option<Vec<TranscriptSegment>> {
         if self.collected.is_empty() {
             return None;
@@ -86,6 +103,7 @@ impl DualTranscriptionPlan {
         device: &DeviceHub,
         root: &Path,
         segments: Vec<TranscriptSegment>,
+        allow_partial: bool,
     ) -> Result<MultiStepOutcome, String> {
         for segment in &segments {
             self.transcript_bytes = self.transcript_bytes.saturating_add(segment.text.len());
@@ -146,7 +164,7 @@ impl DualTranscriptionPlan {
                             }
                             return Ok(MultiStepOutcome::NextPcm(pcm16));
                         }
-                        Err(error) if !self.collected.is_empty() => {
+                        Err(error) if allow_partial && !self.collected.is_empty() => {
                             notice = Some(format!(
                                 "另一路音轨读取失败（{error}），已保留已完成音轨的转写结果"
                             ));
@@ -181,7 +199,7 @@ impl DualTranscriptionPlan {
                             }
                             *has_more = false;
                         }
-                        Err(error) if !self.collected.is_empty() => {
+                        Err(error) if allow_partial && !self.collected.is_empty() => {
                             *has_more = false;
                             notice = Some(format!(
                                 "后续分段读取失败（{error}），已保留已完成分段的转写结果"

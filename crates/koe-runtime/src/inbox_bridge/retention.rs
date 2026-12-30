@@ -34,6 +34,7 @@ pub(crate) enum RetentionGuardUpdate<'a> {
 #[serde(default, rename_all = "camelCase")]
 struct RetentionDiskState {
     configured_retention_days: Option<u32>,
+    library_restored_at: u64,
     evicted_bean_file_ids: BTreeSet<u32>,
     manually_restored_bean_at: BTreeMap<u32, u64>,
     incomplete_transcription_ids: BTreeSet<String>,
@@ -125,16 +126,10 @@ fn header_has_local_audio_file(audio_dir: &Path, header: &RecordHeader) -> bool 
     if !audio_dir.is_dir() {
         return false;
     }
-    header.owned_audio_filenames().into_iter().any(|name| {
-        let candidate = audio_dir.join(&name);
-        if candidate.is_file() {
-            return true;
-        }
-        if let Some(stem) = name.strip_suffix(".wav") {
-            return audio_dir.join(format!("{stem}.opus")).is_file();
-        }
-        false
-    })
+    header
+        .owned_audio_filenames()
+        .into_iter()
+        .any(|name| audio_dir.join(name).is_file())
 }
 
 impl RetentionState {
@@ -177,6 +172,24 @@ impl RetentionState {
         self.disk
             .configured_retention_days
             .unwrap_or_else(|| platform_default_days(platform_kind))
+    }
+
+    pub(crate) fn incomplete_transcription_ids(&self) -> &BTreeSet<String> {
+        &self.disk.incomplete_transcription_ids
+    }
+
+    pub(crate) fn settings_after_restore(
+        &self,
+        now: u64,
+        incomplete_transcription_ids: &BTreeSet<String>,
+    ) -> Result<Vec<u8>, String> {
+        let fresh = RetentionDiskState {
+            configured_retention_days: self.disk.configured_retention_days,
+            library_restored_at: now,
+            incomplete_transcription_ids: incomplete_transcription_ids.clone(),
+            ..Default::default()
+        };
+        serde_json::to_vec(&fresh).map_err(|_| "无法保留本机音频设置".into())
     }
 
     pub(crate) fn evicted_bean_file_ids(&self) -> &BTreeSet<u32> {
@@ -453,7 +466,10 @@ impl RetentionState {
                 .get(&header.file_id())
                 .copied()
                 .unwrap_or(0);
-            let created = header.created_at_epoch_sec().max(manual_anchor);
+            let created = header
+                .created_at_epoch_sec()
+                .max(manual_anchor)
+                .max(self.disk.library_restored_at);
             if created > 0 && now >= created.saturating_add(window_sec) {
                 expired_candidates.push(header.id().to_owned());
             } else {
@@ -586,6 +602,7 @@ impl RetentionState {
                         }
                     }
                     if removed > 0 {
+                        crate::processing::cloud_asr::clear(root, id);
                         summary.evicted_records += 1;
                         summary.removed_files += removed;
                         summary.reclaimed_bytes = summary.reclaimed_bytes.saturating_add(bytes);

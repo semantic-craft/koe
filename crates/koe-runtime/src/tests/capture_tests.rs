@@ -52,7 +52,7 @@ pub(super) fn command(runtime: &mut KoeRuntime, value: Value) -> Value {
 }
 
 pub(super) fn poll_until(runtime: &mut KoeRuntime, done: impl Fn(&KoeRuntime) -> bool) {
-    common::poll_until(runtime, 0, NOW, Duration::from_secs(5), done);
+    common::poll_timers_until(runtime, 0, NOW, Duration::from_secs(5), done);
 }
 
 pub(super) fn rx(command: u8, payload: &[u8]) -> Vec<u8> {

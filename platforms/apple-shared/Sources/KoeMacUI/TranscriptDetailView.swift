@@ -79,8 +79,10 @@ struct TranscriptDetailView: View {
                                     }
                                 } label: {
                                     HStack(spacing: AppSpacing.md) {
-                                        Text(TimeLabel.duration(chapter.startMs)).monospacedDigit()
-                                        Text(chapter.title)
+                                        if detail.segments.first(where: { $0.id == chapter.segmentId })?.timed != false {
+                                            Text(TimeLabel.duration(chapter.startMs)).monospacedDigit()
+                                        }
+                                        Text(chapter.title).multilineTextAlignment(.leading)
                                     }
                                 }
                                 .buttonStyle(.link)
@@ -89,7 +91,7 @@ struct TranscriptDetailView: View {
                         }
                     }
                 }
-                if detail.minutesStale {
+                if detail.minutesStale && detail.writing?.review == nil {
                     StaleMinutesBanner(recordId: detail.id, isProcessing: detail.isProcessing, store: store)
                 }
                 if !detail.canEditTranscript {
@@ -132,11 +134,11 @@ struct TranscriptDetailView: View {
                         Spacer()
                     }
                     if detail.canRetranscribe {
-                        KoeActionButton("重新转写完整录音", systemImage: "arrow.clockwise") {
+                        KoeActionButton(detail.transcriptionRetryHint == nil ? "重新转写完整录音" : "重试转写", systemImage: "arrow.clockwise") {
                             store.send(.transcribe(recordId: detail.id))
                         }
                         .disabled(detail.isProcessing)
-                        .help("保留原记录和来源，在新副本中重新转写完整录音")
+                        .help(detail.transcriptionRetryHint ?? "保留原记录和来源，在新副本中重新转写完整录音")
                         .accessibilityIdentifier(KoeAccessibilityID.Transcript.retranscribeButton)
                     }
                 }

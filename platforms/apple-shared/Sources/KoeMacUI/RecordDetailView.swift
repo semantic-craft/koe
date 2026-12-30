@@ -47,6 +47,7 @@ struct RecordDetailView: View {
     @State private var tab = "summary"
     @State private var returnTab: String?
     @State private var selectedHighlightID: String?
+    @State private var review: RecordingReviewPreview?
     @State private var renaming = false
     @State private var titleDraft = ""
     @State private var highlightJumpGeneration: UInt64 = 0
@@ -141,7 +142,14 @@ struct RecordDetailView: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.page)
+            .sheet(item: $review) { preview in
+                RecordingReviewSheet(preview: preview, store: store) { segment in
+                    jump(preview.detail.openSourceCommand(for: segment), segmentID: segment.id)
+                }
+                .tint(AppColors.brandAccent)
+            }
             .onChange(of: detail.id) { _, _ in
+                review = nil
                 renaming = false
                 returnTab = nil
                 selectedHighlightID = nil
@@ -166,10 +174,46 @@ struct RecordDetailView: View {
 
     private func heading(_ detail: RecordDetailSnapshot) -> some View {
         VStack(alignment: .leading, spacing: AppSpacing.md) {
-            Text(TimeLabel.date(detail.createdAtEpochSec))
-                .font(.system(size: AppFontSizes.xs))
-                .foregroundStyle(AppColors.textMuted)
-                .monospacedDigit()
+            HStack(spacing: AppSpacing.md) {
+                Text(TimeLabel.date(detail.createdAtEpochSec))
+                    .font(.system(size: AppFontSizes.xs))
+                    .foregroundStyle(AppColors.textMuted)
+                    .monospacedDigit()
+                Spacer()
+                let pending = store.recordDetail.pendingRecording
+                if let pending, pending.reason != detail.status {
+                    Text(pending.reason)
+                        .font(.system(size: AppFontSizes.sm))
+                        .foregroundStyle(AppColors.textSecondary)
+                }
+                if let preview = RecordingReviewPreview(detail) {
+                    KoeActionButton("查看新稿", isPrimary: true) { review = preview }
+                        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.reviewWritingButton)
+                } else if let action = pending?.processingAction {
+                    KoeActionButton(action.title, isPrimary: true) { store.send(action.command) }
+                        .disabled(detail.isProcessing)
+                        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.processPendingButton)
+                } else if detail.currentMinutes != nil && pending == nil {
+                    KoeActionButton("重新整理纪要", systemImage: "arrow.clockwise") {
+                        store.send(.summarize(recordId: detail.id))
+                    }
+                    .disabled(detail.isProcessing || detail.segments.isEmpty)
+                    .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.summarizeButton)
+                }
+                if let next = store.recordDetail.nextPending {
+                    KoeActionButton("下一条", systemImage: "arrow.right") { store.send(next) }
+                        .help("跳过当前录音，打开下一条待处理录音")
+                        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.nextPendingButton)
+                }
+            }
+
+            if let hint = detail.transcriptionRetryHint {
+                Text(hint)
+                    .font(.system(size: AppFontSizes.xs))
+                    .foregroundStyle(AppColors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("record-cloud-retry-hint")
+            }
 
             HStack(spacing: AppSpacing.sm) {
                 if renaming {
@@ -412,13 +456,21 @@ struct RecordDetailView: View {
     }
 
     @ViewBuilder private func summary(_ detail: RecordDetailSnapshot) -> some View {
-        if detail.minutesStale {
+        if let writing = detail.writing {
+            KoeCard {
+                RecordingWritingView(writing: writing, detail: detail, store: store) { segment in
+                    jump(detail.openSourceCommand(for: segment), segmentID: segment.id)
+                }
+                .id(detail.id)
+            }
+        }
+        if detail.minutesStale && detail.writing?.review == nil {
             StaleMinutesBanner(recordId: detail.id, isProcessing: detail.isProcessing, store: store)
         }
         if let original = detail.shortOriginal {
             Text("原话").font(.headline)
             Text(original).textSelection(.enabled)
-            if detail.currentMinutes == nil && !detail.minutesStale {
+            if detail.currentMinutes == nil && !detail.minutesStale && detail.writing?.review == nil && store.recordDetail.pendingRecording == nil {
                 KoeActionButton("整理纪要", systemImage: "text.alignleft") {
                     store.send(.summarize(recordId: detail.id))
                 }
@@ -436,14 +488,16 @@ struct RecordDetailView: View {
             ) { segment, mark in
                 jump(detail.openSourceCommand(for: segment, markMs: mark), segmentID: segment.id)
             }
-        } else if detail.showsEmptyMinutes {
+        } else if detail.showsEmptyMinutes && detail.writing == nil {
             VStack(spacing: AppSpacing.md) {
                 EmptyState(icon: "text.alignleft", title: "纪要还没有生成", detail: "原始内容已保留，整理后可查看结论与原话。")
-                KoeActionButton("整理纪要", systemImage: "text.alignleft", isPrimary: true) {
-                    store.send(.summarize(recordId: detail.id))
+                if store.recordDetail.pendingRecording == nil {
+                    KoeActionButton("整理纪要", systemImage: "text.alignleft", isPrimary: true) {
+                        store.send(.summarize(recordId: detail.id))
+                    }
+                    .disabled(detail.segments.isEmpty || detail.isProcessing)
+                    .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.summarizeButton)
                 }
-                .disabled(detail.segments.isEmpty || detail.isProcessing)
-                .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.summarizeButton)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, AppSpacing.lg)

@@ -474,6 +474,14 @@ fn build_synthetic_btsnoop(records: &[(bool, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
+fn staged_part(root: &std::path::Path) -> std::path::PathBuf {
+    fs::read_dir(root.join(".bean-pull-staging"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "part"))
+        .expect("staged audio prefix")
+}
+
 fn handshake_ble_runtime(
     runtime: &mut KoeRuntime,
     connection_id: &str,
@@ -594,7 +602,10 @@ fn wifi_wss_pinned_cert_full_transfer_stages_decrypts_verifies_custody_and_udp_k
 
     let record = runtime.record(saved_id).unwrap();
     assert_eq!(record.aggregate.bookmarks, vec![200, 2_000, 3_900]);
-    assert!(!dir.0.join(format!(".bean-pull-staging/{file_id}.part")).exists());
+    assert!(fs::read_dir(dir.0.join(".bean-pull-staging"))
+        .unwrap()
+        .next()
+        .is_none());
 }
 
 #[test]
@@ -642,6 +653,8 @@ fn wifi_wss_mismatched_tls_cert_rejected_before_sending_1a07() {
 fn wifi_wss_mid_transfer_drop_resumes_seamlessly_over_ble_part_with_zero_duplicates() {
     let dir = Sandbox::new("wifi-ble-resume");
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    // Only an identified device may resume its Wi-Fi prefix over a new BLE link.
+    handshake_ble_runtime(&mut runtime, "ble-before-wifi", b"04.92");
     let cert = generate_expired_self_signed_p256_cert(0x31);
     let pin = cert.sha256_pin;
 
@@ -680,13 +693,17 @@ fn wifi_wss_mid_transfer_drop_resumes_seamlessly_over_ble_part_with_zero_duplica
         "unexpected error: {err}"
     );
 
-    let part_path = dir.0.join(format!(".bean-pull-staging/{file_id}.part"));
+    let part_path = staged_part(&dir.0);
     assert_eq!(
         fs::metadata(&part_path).unwrap().len(),
         u64::from(half_slices) * OPUS_FRAME_BYTES as u64,
         "durable .part prefix must hold exact 50% slices"
     );
 
+    runtime.dispatch_json(
+        r#"{"type":"device_event","event":"disconnected","connectionId":"ble-before-wifi"}"#,
+        NOW,
+    );
     let (ble_session_key, _) = handshake_ble_runtime(&mut runtime, "ble-resume-1", b"04.92");
 
     let mut cat_payload = Vec::new();
@@ -980,7 +997,7 @@ fn d3200_wifi_wss_throughput_benchmark() {
         assert_eq!(transfer.received_slices, TOTAL_SLICES);
         total_udp_sent += transfer.udp_keepalives_sent;
 
-        let part_path = dir.0.join(format!(".bean-pull-staging/{file_id}.part"));
+        let part_path = staged_part(&dir.0);
         let opus_path = dir.0.join(format!("bench-{round}.opus"));
         let mut reader = BufReader::with_capacity(64 * 1024, File::open(&part_path).unwrap());
         let out_file = File::create(&opus_path).unwrap();

@@ -203,3 +203,22 @@ fn old_live_response_cannot_overwrite_or_fail_a_final_summary() {
         }
     );
 }
+
+#[test]
+fn final_publication_proposes_actions_even_when_live_prefix_already_covers_the_last_line() {
+    let (mut w, asr) = recording();
+    let snapshot = w.record("a").unwrap().aggregate.spine.clone();
+    let live = w.begin_live_summary("a").unwrap();
+    w.complete_live_summary(&live, &snapshot, minutes(&snapshot))
+        .unwrap();
+    assert!(w.items().is_empty());
+    w.finish_transcription(&asr).unwrap();
+    let key = w.begin_analysis("a", AnalysisStage::Summarizing).unwrap();
+    let mut reopened = ProductWorkspace::restore(w.export_state()).unwrap();
+    reopened.complete_summary(&key, minutes(&snapshot)).unwrap();
+    assert_eq!(reopened.items().len(), 1);
+    assert_eq!(
+        reopened.record("a").unwrap().live_summary,
+        AnalysisState::Idle
+    );
+}

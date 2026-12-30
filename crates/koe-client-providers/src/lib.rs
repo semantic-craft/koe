@@ -18,7 +18,8 @@ mod http_client;
 mod network;
 mod wakeup;
 pub use network::{
-    parse_release_payload, validate_remote_http_url, validate_update_endpoint, AsrTransportMode,
+    parse_release_payload, validate_remote_http_url, validate_update_endpoint, AsrCheckpoint, AsrChunk,
+    AsrTransportMode,
     LiveEvent, LiveTranscription, ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput,
     ProviderPool, ProviderRequest, ProviderTask, ReleaseAsset, RemoteRelease, ThinkingMode,
     TranscriptSegment, UpdateCheckOutcome, DASHSCOPE_ASR_ENDPOINT, DASHSCOPE_ASR_MODEL,

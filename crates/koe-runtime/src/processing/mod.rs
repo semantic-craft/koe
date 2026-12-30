@@ -1,13 +1,14 @@
 mod app_update;
-mod asr_route;
 mod audio_policy;
 pub mod credentials;
 pub(crate) mod daily_rollup;
+pub(crate) mod cloud_asr;
 mod dual_lane;
 mod pool;
 mod provider_settings;
 mod voice_note;
 mod voice_queue;
+pub(crate) mod writing;
 use pool::LazyProviderPool;
 use voice_queue::{minutes_system_prompt, NoteRequest};
 
@@ -17,21 +18,19 @@ pub(crate) use provider_settings::ConfigureProviderParams;
 use crate::command::{JobSequence, TrackTranscriptionSpec};
 use crate::device::{DeviceHub, DjiRecordingSource};
 use crate::{KoeRuntime, RuntimeError};
-use asr_route::resolve_batch_asr_route;
 use dual_lane::{DualTranscriptionPlan, MultiStepOutcome, MultiStepTranscriptionMode};
 use koe_client_providers::{
     ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput, ProviderRequest,
     ProviderTask, ThinkingMode, WakeupSignal, MAX_AUDIO_CONCURRENCY,
 };
 use koe_client_services::product_store::{ProductStore, RecordHeader, StoreError};
-use koe_engine::domain::SegmentId;
 use koe_engine::minutes::{
     build_meeting_minutes_system_prompt, parse_meeting_minutes_json, MinutesStyle,
     MinutesValidationError,
 };
 use koe_engine::product::{
     AllDaySegment, AnalysisStage, AnalysisState, LlmProvider, ProductError, RecordMode,
-    RecordOrigin, RequestKey, SearchScope, SpeechEngine, TranscriptFinal,
+    RecordOrigin, RequestKey, SearchScope, SpeechEngine,
 };
 use koe_engine::wav::TRANSCRIPTION_WINDOW_MS;
 use serde_json::{json, Value};
@@ -529,6 +528,16 @@ impl ProcessingHub {
                 }))
     }
 
+    pub(crate) fn reset_library_state(&mut self, root: &Path) -> Result<(), String> {
+        self.auto_transcribe.clear();
+        self.auto_summarize.clear();
+        self.local_opus_windows.clear();
+        self.dual_transcriptions.clear();
+        self.summary_validation_retried.clear();
+        self.daily_rollups = daily_rollup::DailyRollupStore::open(root)?;
+        Ok(())
+    }
+
     pub(crate) fn detach_records(&mut self, removed_ids: &BTreeSet<String>) {
         for id in removed_ids {
             self.auto_transcribe.remove(id);
@@ -723,18 +732,6 @@ impl ProcessingHub {
         Ok(())
     }
 
-    fn batch_asr_config(&self, store: &ProductStore) -> ProviderConfig {
-        let cfg = store.state().provider;
-        let route = resolve_batch_asr_route(cfg);
-        ProviderConfig::new(
-            route.endpoint,
-            route.model,
-            self.active_asr_key_for(store).to_owned(),
-        )
-        .with_asr_mode(route.mode)
-        .with_vocabulary(&cfg.minutes_vocabulary)
-    }
-
     fn chat_config(&self, store: &ProductStore) -> ProviderConfig {
         let cfg = store.state().provider;
         let thinking = match cfg.llm_provider {
@@ -796,49 +793,6 @@ impl ProcessingHub {
         Ok(())
     }
 
-    fn submit_cloud_transcription(
-        &mut self,
-        store: &mut ProductStore,
-        job_seq: &mut JobSequence,
-        replay_mode: bool,
-        id: &str,
-        pcm16: Vec<u8>,
-        multi_step: Option<MultiStepTranscriptionMode>,
-    ) -> Result<(), StartError> {
-        let timeout = Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
-        let key = self.commit_provider_record(store, id, |w| {
-            w.bind_speech_engine(id, SpeechEngine::Cloud)?;
-            w.begin_analysis(id, AnalysisStage::Transcribing)
-        })?;
-        if let Some(mode) = multi_step {
-            self.dual_transcriptions.insert(
-                (key.record_id.clone(), key.attempt),
-                DualTranscriptionPlan::new(mode, &pcm16),
-            );
-        }
-        let frozen = Arc::new(self.batch_asr_config(store));
-        let config = (*frozen).clone();
-        let result = self.submit(
-            job_seq,
-            replay_mode,
-            ProviderJobSpec {
-                id,
-                config,
-                task: ProviderTask::TranscribePcm16 { pcm16 },
-                timeout,
-                pending: PendingWork::Transcription(key.clone(), frozen.clone()),
-            },
-        );
-        if let Err(error) = &result {
-            self.dual_transcriptions
-                .remove(&(key.record_id.clone(), key.attempt));
-            self.defer_failure(job_seq, id, PendingWork::Transcription(key, frozen), error);
-        } else {
-            self.auto_transcribe.remove(id);
-        }
-        result.map_err(StartError::Other)
-    }
-
     fn start_summary_job(
         &mut self,
         store: &mut ProductStore,
@@ -849,6 +803,13 @@ impl ProcessingHub {
     ) -> Result<(), StartError> {
         if replay_mode {
             return Ok(());
+        }
+        let entry = store.voice_note_entry_id(id).unwrap_or(id);
+        if store
+            .record_header(entry)
+            .is_some_and(|header| writing::has_review(store, header))
+        {
+            return Err("请先查看或放弃已有新稿".into());
         }
         self.ensure_configured(store)?;
         let record = store
@@ -1223,28 +1184,6 @@ impl ProcessingHub {
         changed
     }
 
-    fn persist_cloud_transcript(
-        ctx: &mut PollContext<'_>,
-        key: &RequestKey,
-        provider_tag: &str,
-        segments: &[koe_client_providers::TranscriptSegment],
-        notice: Option<String>,
-    ) -> Result<(), CompletionError> {
-        if segments.is_empty() {
-            ctx.store
-                .transact_record(&key.record_id, |w| w.finish_transcription_no_speech(key))?;
-            *ctx.notice = Some(notice.unwrap_or_else(|| "未识别到语音，原始录音已保留".into()));
-            return Ok(());
-        }
-        for (index, segment) in segments.iter().enumerate() {
-            accept_transcript_segment(ctx.store, key, &index.to_string(), segment, provider_tag)?;
-        }
-        ctx.store
-            .transact_record(&key.record_id, |w| w.finish_transcription(key))?;
-        *ctx.notice = Some(notice.unwrap_or_else(|| "转写完成".into()));
-        Ok(())
-    }
-
     fn apply_work_error(
         &mut self,
         ctx: &mut PollContext<'_>,
@@ -1259,6 +1198,7 @@ impl ProcessingHub {
             if let Some(fallback) = self
                 .dual_transcriptions
                 .get(&dual_key)
+                .filter(|_| frozen.asr_source() != "deepseek")
                 .and_then(DualTranscriptionPlan::completed_fallback)
             {
                 Self::persist_cloud_transcript(
@@ -1291,13 +1231,19 @@ impl ProcessingHub {
                 let dual_key = (key.record_id.clone(), key.attempt);
                 if let Some(mut plan) = self.dual_transcriptions.get(&dual_key).cloned() {
                     match plan
-                        .advance(ctx.device, ctx.root, segments)
+                        .advance(
+                            ctx.device,
+                            ctx.root,
+                            segments,
+                            frozen.asr_source() != "deepseek",
+                        )
                         .map_err(CompletionError::Invalid)?
                     {
                         MultiStepOutcome::NextPcm(pcm16) => {
                             let timeout =
                                 Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
-                            let config = (**frozen).clone();
+                            let config =
+                                cloud_asr::attach(ctx.root, id, (**frozen).clone(), Some(&plan));
                             if let Err(error) = self.submit(
                                 ctx.job_seq,
                                 ctx.replay_mode,
@@ -1312,7 +1258,10 @@ impl ProcessingHub {
                                     ),
                                 },
                             ) {
-                                if let Some(fallback) = plan.completed_fallback() {
+                                if let Some(fallback) = plan
+                                    .completed_fallback()
+                                    .filter(|_| frozen.asr_source() != "deepseek")
+                                {
                                     Self::persist_cloud_transcript(
                                         ctx,
                                         key,
@@ -1372,9 +1321,15 @@ impl ProcessingHub {
                 }
                 let minutes = parse_meeting_minutes_json(&text, &record.aggregate.spine)
                     .map_err(invalid_minutes)?;
-                ctx.store
-                    .transact_record(&key.record_id, |w| w.complete_summary(key, minutes))?;
-                *ctx.notice = Some("整理完成，待办与记忆等待你的确认".into());
+                if record.published_minutes().is_some() || record.writing.edited.is_some() {
+                    ctx.store
+                        .transact_record(id, |w| w.stage_summary_review(key, None, minutes))?;
+                    *ctx.notice = Some("新稿已生成，请对照原稿复核".into());
+                } else {
+                    ctx.store
+                        .transact_record(id, |w| w.complete_summary(key, minutes))?;
+                    *ctx.notice = Some("整理完成，待办与记忆等待你的确认".into());
+                }
             }
             (PendingWork::LiveSummary { key, sources }, ProviderOutput::Chat { text })
                 if id == key.record_id =>
@@ -1551,28 +1506,6 @@ impl ProcessingHub {
     }
 }
 
-fn accept_transcript_segment(
-    store: &mut ProductStore,
-    key: &RequestKey,
-    delivery: &str,
-    segment: &koe_client_providers::TranscriptSegment,
-    provider: &str,
-) -> Result<SegmentId, StoreError> {
-    store.transact_record(&key.record_id, |w| {
-        w.accept_transcript_with_speaker(
-            key,
-            TranscriptFinal {
-                final_id: delivery,
-                text: &segment.text,
-                start_ms: segment.start_ms,
-                end_ms: segment.end_ms,
-                provider,
-                speaker: segment.speaker.as_deref(),
-            },
-        )
-    })
-}
-
 impl KoeRuntime {
     pub(crate) fn reclaim_stale_summaries(&mut self) -> Result<(), String> {
         self.processing.reclaim_stale_summaries(&mut self.store).map_err(|e| e.to_string())
@@ -1589,65 +1522,83 @@ impl KoeRuntime {
         if self.device.awaiting_bean_original(&self.store, id) {
             return Err("正在核对录音豆原音，请稍后再转写".into());
         }
-        self.try_start_transcription(id).map_err(|e| e.message())
+        self.try_start_transcription(id, true)
+            .map_err(|e| e.message())
     }
 
-    fn try_start_transcription(&mut self, id: &str) -> Result<(), StartError> {
-        if self.record_speech_engine(id) != SpeechEngine::Cloud {
-            let record = self.store.record_header(id).ok_or("记录不存在")?;
-            record.ensure_live().map_err(|e| e.to_string())?;
-            if record.is_analysis_pending() {
-                return Err("这条记录仍在处理中".into());
+    fn start_local_transcription(&mut self, id: &str) -> Result<(), StartError> {
+        let record = self.store.record_header(id).ok_or("记录不存在")?;
+        record.ensure_live().map_err(|e| e.to_string())?;
+        if record.is_analysis_pending() {
+            return Err("这条记录仍在处理中".into());
+        }
+        if record.segment_count() > 0
+            && !record.is_transcription_interrupted_or_failed()
+            && record.next_track_window_ms().is_none()
+        {
+            return Err("本机转写保留已有原文，请导入新副本后重新转写".into());
+        }
+        if let Some(specs) = self.transcription_tracks(record) {
+            let start = self.local_track_resume_ms(record, &specs)?;
+            if !self.start_local_track_window(id, specs, start)? {
+                return Err("没有可转写的音频轨".into());
             }
-            if record.segment_count() > 0
-                && !record.is_transcription_interrupted_or_failed()
-                && record.next_track_window_ms().is_none()
-            {
-                return Err("本机转写保留已有原文，请导入新副本后重新转写".into());
-            }
-            if let Some(specs) = self.transcription_tracks(record) {
-                let start = self.local_track_resume_ms(record, &specs)?;
-                if !self.start_local_track_window(id, specs, start)? {
-                    return Err("没有可转写的音频轨".into());
-                }
-                self.processing.dequeue_auto_transcribe(id);
-                return Ok(());
-            }
-            let record_duration_ms = record.duration_ms();
-            let has_prior_segments = record.segment_count() > 0;
-            if self
-                .device
-                .needs_windowed_transcription(&self.root, id, record_duration_ms)
-            {
-                let resume_ms = if has_prior_segments {
-                    self.store
-                        .try_record(id)?
-                        .map_or(0, |r| r.aggregate.spine.max_end_ms())
-                } else {
-                    0
-                };
-                let window_ms = self.processing.effective_transcription_window_ms();
-                let win_start = (resume_ms / window_ms) * window_ms;
-                if !self.start_next_local_opus_window(id, win_start, resume_ms)? {
-                    return Err("没有可转写的音频轨".into());
-                }
-                self.processing.dequeue_auto_transcribe(id);
-                return Ok(());
-            }
-            let pcm = self.device.decode_transcription_pcm(&self.root, id)?;
-            self.start_squeezed_single_file_speech(id, pcm)?;
             self.processing.dequeue_auto_transcribe(id);
             return Ok(());
         }
-        if self.env.is_replay_mode() {
+        let record_duration_ms = record.duration_ms();
+        let has_prior_segments = record.segment_count() > 0;
+        if self
+            .device
+            .needs_windowed_transcription(&self.root, id, record_duration_ms)
+        {
+            let resume_ms = if has_prior_segments {
+                self.store
+                    .try_record(id)?
+                    .map_or(0, |r| r.aggregate.spine.max_end_ms())
+            } else {
+                0
+            };
+            let window_ms = self.processing.effective_transcription_window_ms();
+            let win_start = (resume_ms / window_ms) * window_ms;
+            if !self.start_next_local_opus_window(id, win_start, resume_ms)? {
+                return Err("没有可转写的音频轨".into());
+            }
+            self.processing.dequeue_auto_transcribe(id);
             return Ok(());
         }
-        self.ensure_meeting_audio_upload()?;
-        if !self.cloud_asr_configured() {
-            return Err("请先配置云端语音凭据；原始录音已保留".into());
+        let pcm = self.device.decode_transcription_pcm(&self.root, id)?;
+        self.start_squeezed_single_file_speech(id, pcm)?;
+        self.processing.dequeue_auto_transcribe(id);
+        Ok(())
+    }
+
+    fn try_start_transcription(&mut self, id: &str, explicit: bool) -> Result<(), StartError> {
+        let replacement = self
+            .store
+            .record_header(id)
+            .filter(|_| explicit)
+            .and_then(|record| self.retry_engine_override(record))
+            .cloned();
+        if replacement.is_none() && self.record_speech_engine(id) != SpeechEngine::Cloud {
+            return self.start_local_transcription(id);
         }
-        if self.processing.audio_lane_busy() {
-            return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
+        let local = replacement.filter(|engine| *engine != SpeechEngine::Cloud);
+        if let Some(engine) = &local {
+            if !self.can_admit_local_file_speech(engine) {
+                return Err("所选本机语音识别尚未就绪，请稍后重试".into());
+            }
+        } else {
+            if self.env.is_replay_mode() {
+                return Ok(());
+            }
+            self.ensure_meeting_audio_upload()?;
+            if !self.cloud_asr_configured() {
+                return Err("请先配置云端语音凭据；原始录音已保留".into());
+            }
+            if self.processing.audio_lane_busy() {
+                return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
+            }
         }
         let record = self.store.record_header(id).ok_or("记录不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
@@ -1716,6 +1667,17 @@ impl KoeRuntime {
         } else {
             id
         };
+        if let Some(engine) = local {
+            // A fresh copy already follows this host's settings. A file without
+            // text can stay in place and must stop referring to its old engine.
+            if self.record_speech_engine(id) != engine {
+                self.processing
+                    .commit_provider_record(&mut self.store, id, |w| {
+                        w.bind_speech_engine(id, engine)
+                    })?;
+            }
+            return self.start_local_transcription(id);
+        }
         let multi_tracks = self
             .store
             .record_header(id)
@@ -1758,12 +1720,12 @@ impl KoeRuntime {
             })
         };
         self.processing.submit_cloud_transcription(
+            &self.root,
             &mut self.store,
             &mut self.job_seq,
             self.env.is_replay_mode(),
             id,
-            pcm16,
-            multi_step,
+            (pcm16, multi_step),
         )
     }
 
@@ -1941,6 +1903,16 @@ impl KoeRuntime {
                 && if summary {
                     record.segment_count() > 0
                         && (!record.is_analysis_ready_for_current() || record.is_minutes_stale())
+                } else if record.is_transcription_interrupted_or_failed()
+                    && self.record_speech_engine(id) == SpeechEngine::Cloud
+                    && (record.segment_count() == 0
+                        || self.store.state().provider.asr_provider
+                            == koe_engine::product::CloudAsrProvider::DeepSeek)
+                {
+                    // Never re-submit an uncertain batch or a checkpoint on its own.
+                    // A legacy streaming retry already queued with partial text instead
+                    // creates a copy. Pre-submit storage errors must keep it queued.
+                    false
                 } else {
                     record.segment_count() == 0
                         || record.is_transcription_interrupted()
@@ -1952,7 +1924,7 @@ impl KoeRuntime {
         } else if summary {
             self.try_start_summary(id, false)
         } else {
-            self.try_start_transcription(id)
+            self.try_start_transcription(id, false)
         };
         let progressed = self
             .processing

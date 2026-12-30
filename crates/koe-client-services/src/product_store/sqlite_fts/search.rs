@@ -281,11 +281,44 @@ impl<'a> SqlFilter<'a> {
     }
 }
 
-struct TwoStageQuery {
+pub(in crate::product_store) struct TwoStageQuery {
     terms: Vec<String>,
     clause_groups: Vec<Vec<String>>,
     stage1_and: String,
     stage2_or: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::product_store) enum FieldStrength {
+    Missing,
+    Partial,
+    All,
+    Literal,
+}
+
+impl TwoStageQuery {
+    // Use the same stems, Han bigrams and AND/OR clauses as the two FTS stages.
+    // A substring like "art" in "party" cannot turn a title match into a sentence.
+    pub(in crate::product_store) fn field_strength(
+        &self,
+        text: &str,
+        lower_query: &str,
+    ) -> FieldStrength {
+        let indexed = tokenize_for_index(text);
+        let tokens = indexed.split_ascii_whitespace().collect();
+        if matches_all_clause_groups(&tokens, &self.clause_groups) {
+            if text.to_lowercase().contains(lower_query) {
+                FieldStrength::Literal
+            } else {
+                FieldStrength::All
+            }
+        } else if self.stage2_or.is_some() && self.terms.iter().any(|t| tokens.contains(t.as_str()))
+        {
+            FieldStrength::Partial
+        } else {
+            FieldStrength::Missing
+        }
+    }
 }
 
 fn is_cjk_char(ch: char) -> bool {
@@ -305,7 +338,7 @@ fn join_quoted_or(terms: &[String]) -> String {
     out
 }
 
-fn build_two_stage_fts_queries(query: &str) -> Option<TwoStageQuery> {
+pub(in crate::product_store) fn build_two_stage_fts_queries(query: &str) -> Option<TwoStageQuery> {
     let raw_terms = tokenize_for_query(query);
     if raw_terms.is_empty() {
         return None;

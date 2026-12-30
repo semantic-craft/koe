@@ -34,6 +34,31 @@ class HostSessionStoreTest {
     }
 
     @Test
+    fun wholeNoteShowsItemsSourcedOnlyFromALaterPart() {
+        val original = HostJson.json.decodeFromString(HostSnapshot.serializer(), loadRichAndroidSnapshot())
+        val detail = requireNotNull(original.detail)
+        val tail = detail.segments.first().copy(recordId = "tail", segmentId = "S1")
+        val task = original.tasks.first()
+        val memory = original.memories.first()
+        val source = task.sources.first().copy(recordId = "tail")
+        val snapshot = original.copy(
+            detail = detail.copy(segments = detail.segments + tail),
+            tasks = listOf(
+                task.copy(id = "first", state = "accepted", sources = listOf(source.copy(recordId = detail.id))),
+                task.copy(id = "last", state = "proposed", sources = listOf(source)),
+                task.copy(id = "hidden", state = "dismissed", sources = listOf(source)),
+                task.copy(id = "other", state = "proposed", sources = listOf(source.copy(recordId = "other"))),
+            ),
+            memories = listOf(memory.copy(id = "memory", state = "accepted", sources = listOf(source))),
+        )
+        val slice = RecordDetailSlice.from(snapshot)
+        assertEquals(listOf("first", "last"), slice.recordTasks.map { it.id })
+        assertEquals(listOf("memory"), slice.recordMemories.map { it.id })
+        assertEquals("tail", slice.recordTasks.last().sources.single().recordId)
+        assertEquals(listOf("first"), RecordDetailSlice.from(snapshot.copy(detail = detail)).recordTasks.map { it.id })
+    }
+
+    @Test
     fun parsesFullV2RustSnapshotAndPopulatesAllSlices() {
         val richJson = loadRichAndroidSnapshot()
         val bridge = FakeHostBridgeClient(snapshotJson = richJson)

@@ -554,3 +554,637 @@ fn busy_err4_reset_keeps_reconnecting_phase_across_disconnect_until_ready() {
     );
     assert_eq!(after_disc["transferPhase"], "reconnecting");
 }
+
+#[test]
+fn auto_download_setting_is_durable_and_does_not_gate_manual_pulls() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let dev = rt.snapshot(NOW)["device"].clone();
+    assert_eq!(dev["autoDownload"], true);
+    let off = command(
+        &mut rt,
+        json!({"type":"set_bean_auto_download","enabled":false}),
+    );
+    assert_eq!(off["autoDownload"], false);
+    assert_eq!(dev["autoConnect"], off["autoConnect"]);
+    drop(rt);
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let sk = connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[FIRST, SECOND, OLD]);
+    assert_eq!(rt.snapshot(NOW)["device"]["autoDownload"], false);
+    assert!(pulls(&mut rt).is_empty());
+    download(&mut rt, SECOND);
+    assert_eq!(pulls(&mut rt), [(SECOND, 0)]);
+    send_audio(&mut rt, &sk, SECOND, 0, 40);
+    assert!(pulls(&mut rt).is_empty());
+    command(&mut rt, json!({"type":"device_download_all"}));
+    for id in [FIRST, OLD] {
+        assert_eq!(pulls(&mut rt), [(id, 0)]);
+        send_audio(&mut rt, &sk, id, 0, 40);
+    }
+    catalog(&mut rt, &[LONG]);
+    assert!(pulls(&mut rt).is_empty());
+    command(
+        &mut rt,
+        json!({"type":"set_bean_auto_download","enabled":true}),
+    );
+    rt.poll_timers(5, NOW);
+    assert_eq!(pulls(&mut rt), [(LONG, 0)]);
+}
+
+#[test]
+fn auto_download_off_completes_the_in_flight_file_without_starting_another() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let sk = connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[FIRST, SECOND]);
+    assert_eq!(pulls(&mut rt), [(SECOND, 0)]);
+    command(
+        &mut rt,
+        json!({"type":"set_bean_auto_download","enabled":false}),
+    );
+    send_audio(&mut rt, &sk, SECOND, 0, 40);
+    assert!(pulls(&mut rt).is_empty());
+    assert_eq!(rt.store.query_headers(RecordQuery::All).len(), 1);
+}
+
+#[test]
+fn catalog_history_is_scoped_to_identified_devices_and_only_full_lists() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let sk = connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[FIRST, SECOND]);
+    let snapshot = rt.snapshot(NOW);
+    let history = &snapshot["device"]["catalogHistory"];
+    assert_eq!(history["knownCount"], 2);
+    assert_eq!(history["current"], true);
+    assert_eq!(pulls(&mut rt), [(SECOND, 0)]);
+    send_audio(&mut rt, &sk, SECOND, 0, 40);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    interrupt(&mut rt);
+    drop(rt);
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let snapshot = rt.snapshot(NOW);
+    assert_eq!(snapshot["device"]["catalogHistory"]["current"], false);
+    let telemetry = common::build_telemetry_rx_with(b"D3200COLLAR00002", 8, 0, 0);
+    common::connect_simulated_bean_raw(&mut rt, "bean", NOW, Some(&telemetry), false, false);
+    assert!(rt.snapshot(NOW)["device"]["catalogHistory"].is_null());
+    catalog(&mut rt, &[OLD]);
+    assert_eq!(
+        rt.snapshot(NOW)["device"]["catalogHistory"]["knownCount"],
+        1
+    );
+    interrupt(&mut rt);
+    connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &(1..=10).map(|i| OLD - i).collect::<Vec<_>>());
+    let snap = rt.snapshot(NOW);
+    let last = &snap["device"]["catalogHistory"];
+    assert_eq!(last["current"], false);
+    assert_eq!(last["notListedCount"], 0);
+    catalog(&mut rt, &[]);
+    let snap = rt.snapshot(NOW);
+    let h = &snap["device"]["catalogHistory"];
+    assert_eq!(h["current"], true);
+    assert_eq!(h["notListedCount"], 2);
+    assert_eq!(h["neverSavedCount"], 1);
+    assert_eq!(h["knownCount"], 12);
+    let second = h["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == SECOND)
+        .unwrap();
+    assert_eq!(second["saved"], true);
+    assert!(second["recordId"].is_string());
+}
+
+#[test]
+fn catalog_history_ignores_malformed_lists_and_locally_deleted_originals() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let sk = connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[FIRST]);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    send_audio(&mut rt, &sk, FIRST, 0, 40);
+    rt.ingest_ble_chunk(&build_rx_frame(0x1b, 0x0e, &[1, 0, 2]), NOW);
+    let snap = rt.snapshot(NOW);
+    assert_eq!(snap["device"]["catalogHistory"]["current"], false);
+    assert_eq!(snap["device"]["catalogHistory"]["notListedCount"], 0);
+    catalog(&mut rt, &[]);
+    interrupt(&mut rt);
+    let snap = rt.snapshot(NOW);
+    let history = &snap["device"]["catalogHistory"];
+    assert_eq!(history["entries"][0]["status"], "上次未列出 · 曾保存到本机");
+    let id = history["entries"][0]["recordId"].as_str().unwrap();
+    for action in ["trash_record", "purge_record"] {
+        let dev = command(&mut rt, json!({"type":action,"recordId":id}));
+        assert_eq!(dev["catalogHistory"]["knownCount"], 0);
+        assert_eq!(dev["catalogHistory"]["notListedCount"], 0);
+    }
+}
+
+#[test]
+fn catalog_history_excludes_originals_trashed_before_first_listing() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.commit(|w| {
+        w.insert_record(
+            "gone".into(),
+            "Bean".into(),
+            koe_engine::product::RecordOrigin::Bean,
+            FIRST,
+            NOW,
+            800,
+        )?;
+        w.trash_record("gone", NOW * 1000)
+    })
+    .unwrap();
+    connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[FIRST]);
+    assert_eq!(
+        rt.snapshot(NOW)["device"]["catalogHistory"]["knownCount"],
+        0
+    );
+    catalog(&mut rt, &[]);
+    assert_eq!(
+        rt.snapshot(NOW)["device"]["catalogHistory"]["notListedCount"],
+        0
+    );
+    rt.commit(|w| w.restore_record("gone")).unwrap();
+    assert_eq!(
+        rt.snapshot(NOW)["device"]["catalogHistory"]["knownCount"],
+        1
+    );
+}
+
+#[test]
+fn catalog_history_same_number_on_another_device_requires_its_own_receipt() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let sk = connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[FIRST]);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    send_audio(&mut rt, &sk, FIRST, 0, 40);
+    let snap = rt.snapshot(NOW);
+    let original = &snap["device"]["catalogHistory"]["entries"][0];
+    assert_eq!(original["saved"], true);
+    command(
+        &mut rt,
+        json!({"type":"set_bean_auto_download","enabled":false}),
+    );
+    interrupt(&mut rt);
+    drop(rt);
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let sk = connect_other_bean(&mut rt);
+    catalog(&mut rt, &[FIRST]);
+    let dev = &rt.snapshot(NOW)["device"];
+    let other = &dev["catalogHistory"]["entries"][0];
+    assert_eq!(other["saved"], false);
+    assert!(other["recordId"].is_null());
+    assert_eq!(dev["files"][0]["synced"], false);
+    download(&mut rt, FIRST);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    send_audio(&mut rt, &sk, FIRST, 0, 40);
+    let snap = rt.snapshot(NOW);
+    let checked = &snap["device"]["catalogHistory"]["entries"][0];
+    assert_eq!(checked["saved"], true);
+    assert_eq!(checked["recordId"], original["recordId"]);
+    assert_eq!(rt.store.query_headers(RecordQuery::All).len(), 1);
+
+    // Both receipts now identify the same local audio. Restore from trash
+    // must work until expiry, then neither device should flag it as missing.
+    let id = checked["recordId"].as_str().unwrap();
+    command(&mut rt, json!({"type":"trash_record","recordId":id}));
+    let restored = command(&mut rt, json!({"type":"restore_record","recordId":id}));
+    assert_eq!(restored["catalogHistory"]["entries"][0]["recordId"], id);
+    command(&mut rt, json!({"type":"trash_record","recordId":id}));
+    rt.poll_timers(250, NOW + 31 * 86_400);
+    assert!(rt.record(id).is_none());
+    assert_eq!(
+        rt.snapshot(NOW)["device"]["catalogHistory"]["knownCount"],
+        0
+    );
+    interrupt(&mut rt);
+    connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[]);
+    assert_eq!(
+        rt.snapshot(NOW)["device"]["catalogHistory"]["knownCount"],
+        0
+    );
+}
+
+#[test]
+fn auto_download_off_resumes_only_the_interrupted_file_on_a_new_link() {
+    for download_all in [false, true] {
+        let dir = Sandbox::new();
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        let sk = connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+        let pause = json!({"type":"set_bean_auto_download","enabled":false});
+        if download_all {
+            command(&mut rt, pause.clone());
+        }
+        catalog(&mut rt, &[FIRST, SECOND]);
+        if download_all {
+            command(&mut rt, json!({"type":"device_download_all"}));
+        } else {
+            command(&mut rt, pause);
+        }
+        assert_eq!(pulls(&mut rt), [(SECOND, 0)]);
+        send_audio(&mut rt, &sk, SECOND, 0, 20);
+        interrupt(&mut rt);
+        let sk = connect_simulated_bean_raw(&mut rt, "reconnected", NOW, 0);
+        assert_eq!(
+            pulls(&mut rt),
+            [(SECOND, 20 * 166)],
+            "download_all={download_all}"
+        );
+        catalog(&mut rt, &[FIRST, SECOND]);
+        send_audio(&mut rt, &sk, SECOND, 20, 40);
+        assert_eq!(rt.query_headers(RecordQuery::All).len(), 1);
+        assert!(pulls(&mut rt).is_empty());
+    }
+}
+
+fn connect_other_bean(rt: &mut KoeRuntime) -> [u8; 32] {
+    let telemetry = common::build_telemetry_rx_with(b"D3200COLLAR00002", 8, 0, 0);
+    common::connect_simulated_bean_raw(rt, "bean", NOW, Some(&telemetry), false, false)
+}
+
+#[test]
+fn bean_identity_new_link_does_not_inherit_suspended_pulls_or_manual_queue() {
+    for manual in [false, true] {
+        let dir = Sandbox::new();
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        let sk = connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+        catalog(&mut rt, &[FIRST, SECOND]);
+        assert_eq!(pulls(&mut rt), [(SECOND, 0)]);
+        command(
+            &mut rt,
+            json!({"type":"set_bean_auto_download","enabled":false}),
+        );
+        if manual {
+            download(&mut rt, SECOND);
+            download(&mut rt, FIRST);
+        }
+        send_audio(&mut rt, &sk, SECOND, 0, 20);
+        interrupt(&mut rt);
+        // The new handshake precedes fresh telemetry. The previous serial is stale.
+        let other = common::connect_simulated_bean_raw(&mut rt, "bean", NOW, None, false, false);
+        assert_eq!(
+            pulls(&mut rt),
+            [],
+            "no pull until this link supplies a serial"
+        );
+        let telemetry = common::build_telemetry_rx_with(b"D3200COLLAR00002", 8, 0, 0);
+        rt.ingest_ble_chunk(&telemetry, NOW);
+        catalog(&mut rt, &[FIRST, SECOND]);
+        assert!(pulls(&mut rt).is_empty());
+        download(&mut rt, SECOND);
+        assert_eq!(pulls(&mut rt), [(SECOND, 0)]);
+        send_audio(&mut rt, &other, SECOND, 0, 40);
+        assert!(
+            pulls(&mut rt).is_empty(),
+            "the first device owns the queued pull"
+        );
+        interrupt(&mut rt);
+        connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+        catalog(&mut rt, &[SECOND]);
+        download(&mut rt, SECOND);
+        assert_eq!(pulls(&mut rt), [(SECOND, 20 * 166)]);
+    }
+}
+
+#[test]
+fn bean_identity_disk_progress_and_marks_are_scoped_after_reopen() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let sk = connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[FIRST]);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    send_audio(&mut rt, &sk, FIRST, 0, 20);
+    interrupt(&mut rt);
+    drop(rt);
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let other = connect_other_bean(&mut rt);
+    catalog(&mut rt, &[FIRST]);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    assert_eq!(rt.device.test_session().transfer.mark_count, 0);
+    send_audio(&mut rt, &other, FIRST, 0, 12);
+    interrupt(&mut rt);
+    drop(rt);
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[FIRST]);
+    assert_eq!(pulls(&mut rt), [(FIRST, 20 * 166)]);
+    assert_eq!(rt.device.test_session().transfer.mark_count, 1);
+    interrupt(&mut rt);
+    connect_other_bean(&mut rt);
+    catalog(&mut rt, &[FIRST]);
+    assert_eq!(pulls(&mut rt), [(FIRST, 12 * 166)]);
+}
+
+#[test]
+fn bean_identity_unattributed_progress_is_never_adopted_by_another_link() {
+    let dir = Sandbox::new();
+    let staging = dir.0.join(".bean-pull-staging");
+    fs::create_dir_all(&staging).unwrap();
+    let legacy = staging.join(format!("{FIRST}.part"));
+    let bytes = vec![33; 20 * OPUS_FRAME_BYTES];
+    fs::write(&legacy, &bytes).unwrap();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let unknown = common::build_telemetry_rx_with(b"0000000000000000", 8, 0, 0);
+    let sk = common::connect_simulated_bean_raw(&mut rt, "bean", NOW, Some(&unknown), false, false);
+    catalog(&mut rt, &[FIRST]);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    send_audio(&mut rt, &sk, FIRST, 0, 10);
+    interrupt(&mut rt);
+    connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    assert!(pulls(&mut rt).is_empty());
+    catalog(&mut rt, &[FIRST]);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    assert_eq!(fs::read(legacy).unwrap(), bytes);
+}
+
+#[test]
+fn bean_identity_long_recording_does_not_claim_another_devices_number() {
+    use koe_client_services::recording_assets::opus_path;
+
+    for (second_duration, different_audio) in
+        [(400, false), (600, false), (800, true), (800, false)]
+    {
+        let dir = Sandbox::new();
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        rt.set_offline_all_day_min_duration_ms(600);
+        let first_id = save_first_on_original_bean(&mut rt);
+        let first_note = rt.store.voice_note_for_record(&first_id).unwrap().clone();
+        let first_path = opus_path(&dir.0, &first_id).unwrap();
+        let first_audio = fs::read(&first_path).unwrap();
+        let sk = connect_other_bean(&mut rt);
+        rt.ingest_ble_chunk(
+            &build_catalog_1b0e_rx(&[(FIRST, second_duration, NOW as u32)]),
+            NOW,
+        );
+        assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+        let slices = second_duration / 20;
+        let mut packet = REAL_OPUS_20MS_440HZ_PACKET;
+        if different_audio {
+            packet[8] ^= 1;
+        }
+        let receive = |rt: &mut KoeRuntime, sk: &[u8; 32]| {
+            rt.ingest_ble_chunk(&build_head_rx(sk, FIRST, slices * 166, &KEY, &NONCE), NOW);
+            rt.ingest_ble_chunk(
+                &build_encrypted_custom_slices_rx(&KEY, &NONCE, 0, slices, &packet, None),
+                NOW,
+            );
+            rt.ingest_ble_chunk(&build_rx_frame(0x1a, 0x0a, &FIRST.to_le_bytes()), NOW);
+        };
+        receive(&mut rt, &sk);
+        assert_eq!(
+            rt.query_headers(RecordQuery::All).len(),
+            2,
+            "{:?}",
+            rt.error_str()
+        );
+        let snap = rt.snapshot(NOW);
+        let other_id = snap["device"]["catalogHistory"]["entries"][0]["recordId"]
+            .as_str()
+            .unwrap();
+        assert_ne!(first_id, other_id);
+        let note = rt.store.voice_note_for_record(other_id).cloned();
+        assert_eq!(note.is_some(), second_duration >= 600);
+        if let Some(note) = &note {
+            assert_ne!(note.batch_id, first_note.batch_id);
+        }
+        catalog(&mut rt, &[SECOND]);
+        assert_eq!(
+            pulls(&mut rt),
+            [(SECOND, 0)],
+            "subsequent downloads still work"
+        );
+        interrupt(&mut rt);
+        drop(rt);
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        let sk = connect_other_bean(&mut rt);
+        rt.ingest_ble_chunk(
+            &build_catalog_1b0e_rx(&[(FIRST, second_duration, NOW as u32)]),
+            NOW,
+        );
+        assert!(pulls(&mut rt).is_empty());
+        let snap = rt.snapshot(NOW);
+        let listed = snap["device"]["catalogHistory"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == FIRST)
+            .unwrap();
+        assert_eq!(listed["recordId"], other_id);
+        assert_eq!(listed["saved"], true);
+        // A repeated transfer must still reuse B's cuts under the default
+        // duration threshold, even when both notes contain identical audio.
+        rt.device
+            .test_session_mut()
+            .begin_offline_pull(FIRST, second_duration);
+        receive(&mut rt, &sk);
+        assert_eq!(rt.query_headers(RecordQuery::All).len(), 2);
+        assert!(rt.error_str().is_none(), "{:?}", rt.error_str());
+        assert_eq!(rt.store.voice_note_for_record(other_id), note.as_ref());
+        interrupt(&mut rt);
+        connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+        catalog(&mut rt, &[FIRST]);
+        assert!(pulls(&mut rt).is_empty());
+        assert_eq!(
+            rt.snapshot(NOW)["device"]["catalogHistory"]["entries"][0]["recordId"],
+            first_id
+        );
+        assert_eq!(rt.store.voice_note_for_record(&first_id), Some(&first_note));
+        assert_eq!(fs::read(first_path).unwrap(), first_audio);
+    }
+}
+
+#[test]
+fn bean_identity_duplicate_terminal_page_does_not_erase_the_full_listing() {
+    for tail in [vec![], vec![FIRST]] {
+        let dir = Sandbox::new();
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        command(
+            &mut rt,
+            json!({"type":"set_bean_auto_download","enabled":false}),
+        );
+        connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+        catalog(&mut rt, &(1..=10).map(|i| OLD - i).collect::<Vec<_>>());
+        catalog(&mut rt, &tail);
+        assert_eq!(
+            rt.snapshot(NOW)["device"]["catalogHistory"]["knownCount"],
+            10 + tail.len()
+        );
+        catalog(&mut rt, &tail);
+        let device = &rt.snapshot(NOW)["device"];
+        assert_eq!(device["catalogHistory"]["notListedCount"], 0);
+        assert_eq!(device["files"].as_array().unwrap().len(), 10 + tail.len());
+        command(&mut rt, json!({"type":"device_refresh"}));
+        catalog(&mut rt, &tail);
+        assert_eq!(
+            rt.snapshot(NOW)["device"]["catalogHistory"]["notListedCount"],
+            10
+        );
+    }
+}
+
+fn save_first_on_original_bean(rt: &mut KoeRuntime) -> String {
+    let sk = connect_simulated_bean_raw(rt, "bean", NOW, 0);
+    catalog(rt, &[FIRST]);
+    assert_eq!(pulls(rt), [(FIRST, 0)]);
+    send_audio(rt, &sk, FIRST, 0, 40);
+    let id = rt.query_headers(RecordQuery::All)[0].id().to_owned();
+    interrupt(rt);
+    id
+}
+
+#[test]
+fn catalog_purge_protects_only_its_device_across_restarts_and_another_manual_download() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let id = save_first_on_original_bean(&mut rt);
+    command(
+        &mut rt,
+        json!({"type":"set_bean_auto_download","enabled":false}),
+    );
+    command(&mut rt, json!({"type":"trash_record","recordId":id}));
+    command(&mut rt, json!({"type":"purge_record","recordId":id}));
+    drop(rt);
+
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let sk = connect_other_bean(&mut rt);
+    catalog(&mut rt, &[FIRST]);
+    catalog(&mut rt, &[]);
+    let snap = rt.snapshot(NOW);
+    let other = &snap["device"]["catalogHistory"];
+    assert_eq!(other["knownCount"], 1);
+    assert_eq!(other["neverSavedCount"], 1);
+    assert!(other["entries"][0]["recordId"].is_null());
+    catalog(&mut rt, &[FIRST]);
+    download(&mut rt, FIRST);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    send_audio(&mut rt, &sk, FIRST, 0, 40);
+    assert_eq!(
+        rt.snapshot(NOW)["device"]["catalogHistory"]["entries"][0]["saved"],
+        true
+    );
+    interrupt(&mut rt);
+    drop(rt);
+
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[]);
+    assert_eq!(
+        rt.snapshot(NOW)["device"]["catalogHistory"]["knownCount"],
+        0
+    );
+    catalog(&mut rt, &[FIRST]);
+    command(
+        &mut rt,
+        json!({"type":"set_bean_auto_download","enabled":true}),
+    );
+    assert!(pulls(&mut rt).is_empty());
+}
+
+#[test]
+fn catalog_purge_preserves_another_record_with_the_same_number() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let id = save_first_on_original_bean(&mut rt);
+    let sk = connect_other_bean(&mut rt);
+    rt.ingest_ble_chunk(&build_catalog_1b0e_rx(&[(FIRST, 400, NOW as u32)]), NOW);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    rt.ingest_ble_chunk(&build_head_rx(&sk, FIRST, 20 * 166, &KEY, &NONCE), NOW);
+    rt.ingest_ble_chunk(
+        &build_encrypted_custom_slices_rx(&KEY, &NONCE, 0, 20, &REAL_OPUS_20MS_440HZ_PACKET, None),
+        NOW,
+    );
+    rt.ingest_ble_chunk(&build_rx_frame(0x1a, 0x0a, &FIRST.to_le_bytes()), NOW);
+    assert_eq!(rt.query_headers(RecordQuery::All).len(), 2);
+    let snap = rt.snapshot(NOW);
+    let other_id = snap["device"]["catalogHistory"]["entries"][0]["recordId"]
+        .as_str()
+        .unwrap();
+    assert_ne!(other_id, id);
+    command(&mut rt, json!({"type":"trash_record","recordId":id}));
+    let dev = command(&mut rt, json!({"type":"empty_trash"}));
+    assert_eq!(dev["catalogHistory"]["entries"][0]["recordId"], other_id);
+    interrupt(&mut rt);
+    drop(rt);
+
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let sk = connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[FIRST]);
+    assert_eq!(
+        rt.snapshot(NOW)["device"]["catalogHistory"]["knownCount"],
+        0
+    );
+    assert!(pulls(&mut rt).is_empty());
+    download(&mut rt, FIRST);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    send_audio(&mut rt, &sk, FIRST, 0, 40);
+    assert_eq!(
+        rt.snapshot(NOW)["device"]["catalogHistory"]["entries"][0]["recordId"],
+        id
+    );
+    assert_eq!(rt.query_headers(RecordQuery::All).len(), 2);
+}
+
+#[test]
+fn catalog_purge_without_a_device_receipt_keeps_the_legacy_download_guard() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.commit(|w| {
+        w.record_purged_bean_file_id(FIRST);
+        Ok(())
+    })
+    .unwrap();
+    connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[FIRST]);
+    assert!(pulls(&mut rt).is_empty());
+    assert_eq!(
+        rt.snapshot(NOW)["device"]["catalogHistory"]["knownCount"],
+        0
+    );
+    download(&mut rt, FIRST);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+}
+
+#[test]
+fn catalog_retry_keeps_prior_history_until_a_fresh_complete_listing() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    command(
+        &mut rt,
+        json!({"type":"set_bean_auto_download","enabled":false}),
+    );
+    connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    catalog(&mut rt, &[FIRST, SECOND]);
+    interrupt(&mut rt);
+    drop(rt);
+
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    let files: Vec<_> = (FIRST..FIRST + 10)
+        .map(|id| (id, 800, NOW as u32))
+        .collect();
+    let first_page = build_catalog_1b0e_rx(&files);
+    rt.ingest_ble_chunk(&first_page, NOW);
+    rt.poll_timers(3_000, NOW + 3);
+    rt.ingest_ble_chunk(&build_catalog_1b0e_rx(&[(OLD, 800, NOW as u32)]), NOW + 3);
+    let snap = rt.snapshot(NOW + 3);
+    let history = &snap["device"]["catalogHistory"];
+    assert_eq!(history["current"], false);
+    assert_eq!(history["knownCount"], 2);
+    assert_eq!(history["notListedCount"], 0);
+
+    rt.ingest_ble_chunk(&first_page, NOW + 4);
+    rt.ingest_ble_chunk(&build_catalog_1b0e_rx(&[]), NOW + 4);
+    let snap = rt.snapshot(NOW + 4);
+    let history = &snap["device"]["catalogHistory"];
+    assert_eq!(history["current"], true);
+    assert_eq!(history["knownCount"], 10);
+    assert_eq!(history["notListedCount"], 0);
+}

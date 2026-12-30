@@ -223,7 +223,7 @@ struct RecordListView: View {
             EmptyState(
                 icon: "magnifyingglass",
                 title: "没有匹配的记录",
-                detail: "已检索全部历史标题与转写内容，尝试更换关键词或切换筛选条件。"
+                detail: "已搜索全部历史记录，尝试更换关键词或筛选条件。"
             )
         } else {
             LazyVStack(spacing: 0) {
@@ -334,7 +334,7 @@ struct RecordListView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
-                    TextField("搜索标题、原文或项目", text: $searchQuery)
+                    TextField("搜索全部历史记录", text: $searchQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: AppFontSizes.sm))
                         .foregroundStyle(AppColors.textPrimary)

@@ -124,3 +124,55 @@ fn a_long_take_cannot_crowd_another_record_out_of_exact_or_partial_matches() {
         );
     }
 }
+
+#[test]
+fn search_fields_verify_token_boundaries_and_time_on_a_cold_read() {
+    use koe_client_services::product_store::RecordSearchCategory;
+    use koe_engine::product::ItemKind;
+
+    let dir = support::Directory::new("search-fields");
+    let mut store = dir.open();
+    store
+        .transact(|ws| {
+            for id in ["one", "two"] {
+                ws.insert_record(id.into(), "art".into(), RecordOrigin::Note, 0, 100, 1000)?;
+                let segment_id = ws.append_transcript(id, "party details", 0, 0, "local")?;
+                let source = SourceRef {
+                    record_id: id.into(),
+                    segment_id,
+                };
+                ws.set_segment_speaker(&source, Some("Lin"))?;
+                ws.set_record_project(id, Some("details review"))?;
+                ws.propose_item(ItemKind::Task, "reschedule", vec![source])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let store = dir.open();
+    let search = |query| store.search_record_fields_filtered(query, &SearchFilter::default(), 1);
+    let hits = search("art");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].category == RecordSearchCategory::Title);
+    assert_eq!(hits[0].text, "art");
+    assert!(hits[0].segment.is_none());
+
+    let hits = search("Lin");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].category == RecordSearchCategory::Transcript);
+    assert!(hits[0].text.contains("Lin"));
+    assert_eq!(hits[0].segment, Some((SegmentId::new(1).unwrap(), None)));
+
+    let hits = search("details review");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].category == RecordSearchCategory::Project);
+    assert_eq!(hits[0].text, "details review");
+    assert!(hits[0].segment.is_none());
+
+    let hits = search("reschedule");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].category == RecordSearchCategory::Item);
+    assert_eq!(hits[0].segment, Some((SegmentId::new(1).unwrap(), None)));
+    assert_eq!(store.hydrated_cache_len(), 0);
+    assert_eq!(store.full_hydration_count(), 0);
+}

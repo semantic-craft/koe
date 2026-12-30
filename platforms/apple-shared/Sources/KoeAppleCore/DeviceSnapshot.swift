@@ -44,6 +44,25 @@ public struct DeviceFileSnapshot: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct DeviceCatalogHistory: Codable, Equatable, Sendable {
+    public struct Entry: Codable, Equatable, Identifiable, Sendable {
+        public let id: UInt32
+        public let durationMs: UInt64
+        public let lastSeenEpochSec: UInt64
+        public let listed: Bool
+        public let saved: Bool
+        public let recordId: String?
+        public let status: String
+    }
+
+    public let current: Bool
+    public let lastCheckedEpochSec: UInt64
+    public let knownCount: Int
+    public let notListedCount: Int
+    public let neverSavedCount: Int
+    public let entries: [Entry]
+}
+
 public struct DeviceGuideSnapshot: Codable, Equatable, Sendable {
     public let mode: String
     public let step: Int
@@ -82,6 +101,8 @@ public struct DeviceSnapshot: Codable, Equatable, Sendable {
     public var liveBytes: UInt64
     public var liveRecordId: String?
     public let autoConnect: Bool
+    public let autoDownload: Bool
+    public let catalogHistory: DeviceCatalogHistory?
     public let explicitDisconnectCount: UInt64
     public let teardownStopFramesHex: [String]
 
@@ -90,7 +111,7 @@ public struct DeviceSnapshot: Codable, Equatable, Sendable {
         case batteryPercent, charging, boxBatteryPercent, boxCharging
         case serialNumber, firmwareVersion, storageLabel, storageUsedRatio, files, progress, guide
         case transferPhase, transferErrorCode, audioDecryptReady, liveDurationMs, liveBytes, liveRecordId
-        case autoConnect, explicitDisconnectCount, teardownStopFramesHex
+        case autoConnect, autoDownload, catalogHistory, explicitDisconnectCount, teardownStopFramesHex
     }
 
     public init(
@@ -120,6 +141,8 @@ public struct DeviceSnapshot: Codable, Equatable, Sendable {
         liveBytes: UInt64,
         liveRecordId: String?,
         autoConnect: Bool,
+        autoDownload: Bool = true,
+        catalogHistory: DeviceCatalogHistory? = nil,
         explicitDisconnectCount: UInt64 = 0,
         teardownStopFramesHex: [String]
     ) {
@@ -149,6 +172,8 @@ public struct DeviceSnapshot: Codable, Equatable, Sendable {
         self.liveBytes = liveBytes
         self.liveRecordId = liveRecordId
         self.autoConnect = autoConnect
+        self.autoDownload = autoDownload
+        self.catalogHistory = catalogHistory
         self.explicitDisconnectCount = explicitDisconnectCount
         self.teardownStopFramesHex = teardownStopFramesHex
     }
@@ -235,6 +260,8 @@ extension DeviceSnapshot {
         liveBytes = try c.decodeIfPresent(UInt64.self, forKey: .liveBytes) ?? 0
         liveRecordId = try c.decodeIfPresent(String.self, forKey: .liveRecordId)
         autoConnect = try c.decodeIfPresent(Bool.self, forKey: .autoConnect) ?? true
+        autoDownload = try c.decodeIfPresent(Bool.self, forKey: .autoDownload) ?? true
+        catalogHistory = try c.decodeIfPresent(DeviceCatalogHistory.self, forKey: .catalogHistory)
         explicitDisconnectCount = try c.decodeIfPresent(UInt64.self, forKey: .explicitDisconnectCount) ?? 0
         teardownStopFramesHex = try c.decodeIfPresent([String].self, forKey: .teardownStopFramesHex) ?? []
     }

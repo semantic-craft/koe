@@ -795,6 +795,7 @@ impl KoeRuntime {
                     .map(|m| m.overview)
                     .filter(|s| !s.is_empty());
                 let can_summarize = configured
+                    && !self.has_summary_review(record)
                     && record.segment_count() > 0
                     && !record.is_analysis_pending()
                     && self.voice_note_members_ready(rec_id);

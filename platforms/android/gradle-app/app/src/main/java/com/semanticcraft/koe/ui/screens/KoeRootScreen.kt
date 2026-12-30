@@ -144,6 +144,7 @@ fun KoeRootScreen(
     }
 
     var openSourceGeneration by remember(store) { mutableLongStateOf(0L) }
+    var advancingPending by remember(store) { mutableStateOf(false) }
     val currentStack = tabStacks[selectedTab].orEmpty()
     val topRoute = currentStack.lastOrNull()
 
@@ -154,6 +155,11 @@ fun KoeRootScreen(
 
     fun popCurrentTab() {
         openSourceGeneration++
+        if (topRoute is AndroidDetailRoute.Record &&
+            store.recordDetail.value.pendingQueue?.currentId == topRoute.recordId
+        ) {
+            store.send(HostCommand.Back)
+        }
         if (topRoute is AndroidDetailRoute.Workspace) workspaceState.removeState(topRoute.route.name)
         if (currentStack.isNotEmpty()) tabStacks[selectedTab] = currentStack.dropLast(1)
     }
@@ -168,21 +174,34 @@ fun KoeRootScreen(
     }
 
     val scope = rememberCoroutineScope()
-    fun openSourceCommand(detailId: String, command: HostCommand) {
+    fun openDetailCommand(detailId: String, command: HostCommand) {
         val origin = selectedTab
-        val destination = AndroidDetailRoute.Record(detailId)
+        val advancing = command is HostCommand.NextPending
+        if (advancing && advancingPending) return
         val request = ++openSourceGeneration
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val error = store.sendReturningErrorAsync(command)
+            if (advancing) advancingPending = true
+            val error = try {
+                store.sendReturningErrorAsync(command)
+            } finally {
+                if (advancing) advancingPending = false
+            }
             if (error != null || request != openSourceGeneration || selectedTab != origin) return@launch
-            if (store.recordDetail.value.detail?.id != detailId) return@launch
-            // Read the live stack after suspension, not the one captured by composition.
-            if (tabStacks[origin]?.lastOrNull() != destination) pushRoute(destination)
+            val detail = store.recordDetail.value
+            val stack = tabStacks[origin].orEmpty()
+            if (advancing) {
+                // Rust may advance to a different record if the preview changed while we were waiting.
+                val id = detail.pendingQueue?.currentId ?: return@launch
+                if (id == detailId || stack.lastOrNull() != AndroidDetailRoute.Record(detailId)) return@launch
+                tabStacks[origin] = stack.dropLast(1) + AndroidDetailRoute.Record(id)
+            } else if (detail.detail?.id == detailId && stack.lastOrNull() != AndroidDetailRoute.Record(detailId)) {
+                pushRoute(AndroidDetailRoute.Record(detailId))
+            }
         }
     }
 
     fun openSource(source: SourceSnapshot) =
-        openSourceCommand(source.recordId, HostCommand.OpenSource(source.recordId, source.segmentId))
+        openDetailCommand(source.recordId, HostCommand.OpenSource(source.recordId, source.segmentId))
 
     val topTitle = when (topRoute) {
         is AndroidDetailRoute.Record -> navigation.detailTitle ?: "记录详情"
@@ -198,7 +217,12 @@ fun KoeRootScreen(
         )
         val openTab: (AndroidAppTab) -> Unit = { tab ->
             openSourceGeneration++
-            if (selectedTab == tab) tabStacks[tab] = emptyList() else selectedTab = tab
+            if (selectedTab == tab) {
+                if (topRoute is AndroidDetailRoute.Record) popCurrentTab()
+                tabStacks[tab] = emptyList()
+            } else {
+                selectedTab = tab
+            }
         }
 
         Row(modifier = Modifier.fillMaxSize()) {
@@ -294,6 +318,7 @@ fun KoeRootScreen(
                         when (topRoute) {
                             is AndroidDetailRoute.Record -> RecordDetailScreen(
                                 store, topRoute.recordId, compact = compactLandscape, onOpenSource = ::openSource, onTrashed = ::popCurrentTab,
+                                onNextPending = { id -> openDetailCommand(id, HostCommand.NextPending(id)) },
                                 onAsk = { question ->
                                     suggestedQuestion = question
                                     openSourceGeneration++
@@ -307,7 +332,7 @@ fun KoeRootScreen(
                                     route = topRoute.route,
                                     onSelectRecord = ::openRecord,
                                     onOpenSource = ::openSource,
-                                    onOpenVoiceSource = ::openSourceCommand,
+                                    onOpenVoiceSource = ::openDetailCommand,
                                     onOpenCaptureSource = { activeSheet = AndroidRootSheet.CAPTURE_SOURCE },
                                     onOpenSettings = { activeSheet = AndroidRootSheet.SETTINGS },
                                 )
@@ -315,6 +340,7 @@ fun KoeRootScreen(
                             null -> when (selectedTab) {
                                 AndroidAppTab.TODAY -> TodayScreen(
                                     store = store,
+                                    onOpenRecording = ::openDetailCommand,
                                     onOpenDevice = { activeSheet = AndroidRootSheet.DEVICE },
                                     onOpenCaptureSource = { activeSheet = AndroidRootSheet.CAPTURE_SOURCE },
                                     onOpenWorkspace = { route -> pushRoute(AndroidDetailRoute.Workspace(route)) },

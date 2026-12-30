@@ -1,8 +1,10 @@
+mod history;
 mod inventory;
 mod staging;
 #[cfg(test)]
 mod tests;
 
+pub(super) use history::{CatalogDto, CatalogHistory};
 pub(super) use self::inventory::AudioInventoryCache;
 use self::inventory::{PullCandidate, HAS_OPUS, HAS_WAV};
 use self::staging::{
@@ -88,11 +90,12 @@ fn fnv_str(mut hash: u64, text: &str) -> u64 {
 }
 
 pub(super) struct CatalogRecord<'a> {
-    file: &'a OfflineFileEntry,
+    pub(super) file: &'a OfflineFileEntry,
     pub(super) synced: bool,
     // None means there is no matching Bean record in the store.
     only_trashed: Option<bool>,
     pub(super) latest_record: Option<&'a RecordHeader>,
+    pub(super) trashed_id: Option<&'a str>,
 }
 
 pub(crate) struct SavedBeanRecording {
@@ -120,6 +123,15 @@ pub(crate) struct SaveRecordingResult {
 }
 
 impl DeviceHub {
+    pub(crate) fn is_offline_bean_batch(batch: &str, id: u32) -> bool {
+        let base = format!("bean-offline-{id}");
+        batch == base
+            || batch
+                .strip_prefix(&base)
+                .and_then(|suffix| suffix.strip_prefix('-'))
+                .is_some_and(koe_engine::hash::is_valid_sha256_hex)
+    }
+
     pub(super) fn offline_staging_handle(
         &self,
         root: &Path,
@@ -129,7 +141,10 @@ impl DeviceHub {
     }
 
     fn ensure_offline_staging(&self, root: &Path) -> Option<Arc<DiskBeanPullStaging>> {
-        let Some(staging) = self.audio_inventory_cache.ensure_staging(root) else {
+        let Some(staging) = self
+            .audio_inventory_cache
+            .ensure_staging(root, &self.catalog_history.staging_owner)
+        else {
             if self.session.offline_staging().is_some() {
                 self.session.set_offline_staging(None);
             }
@@ -175,6 +190,18 @@ impl DeviceHub {
             }
         }
         (format!("single:{}", record.id()), 0)
+    }
+
+    fn other_device_record(&self, store: &ProductStore, record: &RecordHeader) -> bool {
+        self.catalog_history
+            .belongs_elsewhere(record.file_id(), |id| {
+                record.id() == id
+                    || (Self::is_offline_bean_all_day_segment(record)
+                        && store.record_header(id).is_some_and(|other| {
+                            Self::offline_bean_all_day_batch_key(record)
+                                == Self::offline_bean_all_day_batch_key(other)
+                        }))
+            })
     }
 
     fn non_grouped_bean_matches_synced(
@@ -342,6 +369,13 @@ impl DeviceHub {
             targets_len: targets.len(),
             targets_hash,
         }
+    }
+
+    pub(crate) fn reset_library_custody(&mut self) {
+        self.invalidate_audio_inventory_cache();
+        self.clear_pull_requests();
+        self.auto_pull_attempted.clear();
+        self.session.retain_custody_receipts(|_| false);
     }
 
     pub(crate) fn invalidate_audio_inventory(&self) {
@@ -567,13 +601,23 @@ impl DeviceHub {
         self.auto_pull_idle_key = None;
     }
 
-    pub(crate) fn discard_purged_pulls(&mut self, store: &ProductStore) {
+    pub(crate) fn discard_purged_pulls(
+        &mut self,
+        root: &Path,
+        store: &ProductStore,
+        removed: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let saved = self.catalog_history.remember_purges(root, store, removed);
+        self.auto_pull_idle_key = None;
+        self.session
+            .retain_custody_receipts(|fid| !self.catalog_history.purged(store, fid));
         self.manual_pull_durations
-            .retain(|&fid, _| !store.state().is_bean_file_purged(fid));
+            .retain(|&fid, _| !self.catalog_history.purged(store, fid));
         self.manual_pull_known_trashed
             .retain(|fid, _| self.manual_pull_durations.contains_key(fid));
         self.manual_pull_queue
             .retain(|fid| self.manual_pull_durations.contains_key(fid));
+        saved
     }
 
     pub(crate) fn retain_custody_receipts(&mut self, purged_bean_ids: &BTreeSet<u32>) {
@@ -751,7 +795,8 @@ impl DeviceHub {
             || !is_synced_epoch_file_id(fid)
             || record.is_all_day_grouped()
             || record.is_trashed()
-            || store.state().is_bean_file_purged(fid)
+            || self.catalog_history.purged(store, fid)
+            || self.other_device_record(store, record)
         {
             return false;
         }
@@ -765,6 +810,12 @@ impl DeviceHub {
             return true;
         }
         if self.session.has_disk_custody(fid) {
+            return false;
+        }
+        if !self.catalog_history.auto_download()
+            && !self.allow_historical_auto_pull
+            && !self.manual_pull_queue.contains(&fid)
+        {
             return false;
         }
         // A manual pull may temporarily own the link while this preview still needs its original,
@@ -883,6 +934,7 @@ impl DeviceHub {
                 record.origin() == RecordOrigin::Bean
                     && !record.is_all_day_grouped()
                     && record.file_id() == file_id
+                    && !self.other_device_record(store, record)
                     && !self.has_saved_audio_with_inventory(root, inventory, record, file)
             })
             .max_by_key(|record| record.created_at_epoch_sec())
@@ -918,6 +970,9 @@ impl DeviceHub {
         let inventory = self.audio_inventory(root);
         let mut grouped_batches: HashMap<(String, u64), u64> = HashMap::new();
         for record in store.query_headers(RecordQuery::All) {
+            if record.file_id() != file_id || self.other_device_record(store, record) {
+                continue;
+            }
             if self.non_grouped_bean_matches_synced(
                 root,
                 inventory.as_deref(),
@@ -967,6 +1022,7 @@ impl DeviceHub {
                         synced: session.has_disk_custody(file.file_id),
                         only_trashed: None,
                         latest_record: None,
+                        trashed_id: None,
                     },
                 )
             })
@@ -983,6 +1039,12 @@ impl DeviceHub {
             let Some(entry) = index.get_mut(&record.file_id()) else {
                 continue;
             };
+            if self.other_device_record(store, record) {
+                continue;
+            }
+            if record.is_trashed() {
+                entry.trashed_id = Some(record.id());
+            }
             entry.only_trashed = Some(entry.only_trashed.unwrap_or(true) && record.is_trashed());
             if record.is_all_day_grouped() {
                 if Self::is_offline_bean_all_day_segment(record)
@@ -1068,7 +1130,7 @@ impl DeviceHub {
         while let Some(fid) = self.manual_pull_queue.pop_front() {
             let known_trashed = self.manual_pull_known_trashed.remove(&fid).unwrap_or(0);
             let newly_trashed = Self::bean_trashed_count(store, fid) > known_trashed;
-            let skip = store.state().is_bean_file_purged(fid)
+            let skip = self.catalog_history.purged(store, fid)
                 || newly_trashed
                 || self.is_device_file_synced(root, store, fid);
             let Some(duration_ms) = self.manual_pull_durations.remove(&fid) else {
@@ -1090,10 +1152,12 @@ impl DeviceHub {
         store: &ProductStore,
         evicted_bean_file_ids: &BTreeSet<u32>,
         auto_sync_cutoff_epoch_sec: Option<u64>,
-        quitting: bool,
+        quit_salvage: Option<&[(String, u32)]>,
         queues: (&BTreeMap<u32, String>, &VecDeque<(u32, String)>),
         now: u64,
     ) -> (bool, Option<String>) {
+        let quitting = quit_salvage.is_some();
+        let pending = quit_salvage.unwrap_or_default();
         let (active, targets) = queues;
         let staging = self.ensure_offline_staging(root);
         let status = self.session.status();
@@ -1119,6 +1183,18 @@ impl DeviceHub {
         // P0 uses the duration captured at click time, even before catalog page one.
         if !pulling && !quitting && self.start_queued_pull(root, store, now) {
             return (true, None);
+        }
+
+        let paused = !self.catalog_history.auto_download() && !self.allow_historical_auto_pull;
+        if paused {
+            // A link reset never revokes the file already in progress, including
+            // the interrupted head of a download-all request.
+            if suspended {
+                return (self.resume_suspended_pull(), None);
+            }
+            if pulling || pending.is_empty() {
+                return (false, None);
+            }
         }
 
         let transfer = self.session.transfer;
@@ -1201,7 +1277,10 @@ impl DeviceHub {
             let file_id = entry.file_id;
             if Some(file_id) == in_flight
                 || self.auto_pull_attempted.contains(&file_id)
-                || store.state().is_bean_file_purged(file_id)
+                // With automatic downloads off, only the capture blocking this
+                // shutdown may use the sealed original. Older previews must wait.
+                || (paused && !pending.iter().any(|(_, fid)| *fid == file_id))
+                || self.catalog_history.purged(store, file_id)
                 || evicted_bean_file_ids.contains(&file_id)
                 || index
                     .get(&file_id)
@@ -1325,6 +1404,7 @@ impl DeviceHub {
                         .find(|r| {
                             r.origin() == RecordOrigin::Bean
                                 && r.file_id() == entry.id
+                                && !self.other_device_record(ctx.store, r)
                                 && r.id().starts_with("live-")
                                 && !r.id().contains("-retry-")
                                 && !r.is_all_day_grouped()
@@ -1364,7 +1444,7 @@ impl DeviceHub {
             let offline_vad_cfg = self.effective_offline_all_day_vad_config();
             // A transfer owns its source timeline. The all-day run below is a
             // legacy storage index, never evidence that two pulls belong together.
-            let batch_id = format!("bean-offline-{}", entry.id);
+            let batch_id = self.catalog_history.offline_batch_id(ctx.store, entry.id);
             let previous = ctx.store.voice_note_for_batch(&batch_id);
             if !is_realtime
                 && capture_id.is_none()
@@ -1472,8 +1552,8 @@ impl DeviceHub {
                             save_raw_reader_opus_slice_range_auto_id(
                                 ctx.root,
                                 entry.id,
-                                idx,
-                                total_segments,
+                                &batch_id,
+                                (idx, total_segments),
                                 &mut reader,
                                 s_start,
                                 s_end,
@@ -1484,8 +1564,8 @@ impl DeviceHub {
                             save_raw_reader_opus_slice_range_auto_id(
                                 ctx.root,
                                 entry.id,
-                                idx,
-                                total_segments,
+                                &batch_id,
+                                (idx, total_segments),
                                 &mut cursor,
                                 s_start,
                                 s_end,
@@ -1637,13 +1717,16 @@ impl DeviceHub {
                     && base_slice_offset == 0
                     && !self.session.is_file_paused_on_device(entry.id)
                     && !self.session.is_device_recording_paused()
-                {
-                    self.session.confirm_disk_custody(CustodyReceipt {
+                    && self.session.confirm_disk_custody(CustodyReceipt {
                         file_id: entry.id,
                         byte_count: total_byte_count,
                         sha256_hex: receipt_digest,
                         fsynced_at_epoch_sec: ctx.now,
-                    });
+                    })
+                {
+                    if let Some(last) = saved_items.back() {
+                        self.catalog_history.received_record(entry.id, &last.id);
+                    }
                 }
                 if is_disk_staged {
                     if let Some(st) = staging.as_ref() {
@@ -1831,8 +1914,9 @@ impl DeviceHub {
                     .store
                     .record_header(&id)
                     .is_none_or(|r| !r.is_all_day_grouped())
+                && self.session.confirm_disk_custody(receipt)
             {
-                self.session.confirm_disk_custody(receipt);
+                self.catalog_history.received_record(entry.id, &id);
             }
             if is_disk_staged {
                 if let Some(st) = staging.as_ref() {

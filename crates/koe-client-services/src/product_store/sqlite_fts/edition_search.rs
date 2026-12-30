@@ -15,7 +15,7 @@ fn malformed() -> StoreError {
     invalid("invalid voice note publication")
 }
 
-fn decode(raw: &str) -> Result<Value, StoreError> {
+pub(in crate::product_store) fn decode(raw: &str) -> Result<Value, StoreError> {
     let value: Value = serde_json::from_str(raw).map_err(|_| malformed())?;
     if value["version"] != 1 {
         return Err(malformed());
@@ -102,7 +102,7 @@ pub(in crate::product_store) fn reindex_after_rename(
     Ok(())
 }
 
-pub(super) fn for_record(
+pub(in crate::product_store) fn for_record(
     conn: &Connection,
     notes: &VoiceNotes,
     grouped: bool,
@@ -125,7 +125,19 @@ fn tokens(edition: &Value, grouped: bool) -> Result<BTreeMap<&str, String>, Stor
     let mut lines = vec![String::new(); sources.len()];
     // The first record hosts note-wide text for discovery only. Evidence
     // must have a unique citation or come from the transcript itself.
-    append_text(&edition["minutes"], grouped.then_some(0), grouped, &mut lines)?;
+    visit_fields(
+        &edition["minutes"],
+        Citation::default(),
+        false,
+        &mut |text, citation, _| {
+            if grouped || citation.unique {
+                let line = lines.get_mut(citation.first).ok_or_else(malformed)?;
+                line.push(' ');
+                line.push_str(&tokenize_for_index(text));
+            }
+            Ok(())
+        },
+    )?;
     let mut by_record = BTreeMap::<&str, Vec<&str>>::new();
     for (source, line) in sources.iter().zip(&lines) {
         if line.is_empty() {
@@ -149,25 +161,40 @@ fn tokens(edition: &Value, grouped: bool) -> Result<BTreeMap<&str, String>, Stor
         .collect())
 }
 
-// The edition codec stores global S1..Sn references. A child can have
-// its own citation even when it shares a topic with an earlier statement.
-fn append_text(
-    value: &Value,
-    inherited: Option<usize>,
-    grouped: bool,
-    lines: &mut [String],
+// Discovery may use the first source as an index location, even for note-wide
+// text. Navigation requires a single actual citation on this field or its parent.
+#[derive(Clone, Copy, Default)]
+pub(in crate::product_store) struct Citation {
+    pub(in crate::product_store) first: usize,
+    pub(in crate::product_store) unique: bool,
+}
+
+pub(in crate::product_store) fn visit_fields<'a>(
+    value: &'a Value,
+    inherited: Citation,
+    is_item: bool,
+    visit: &mut impl FnMut(&'a str, Citation, bool) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    let index = match value["sources"].get(0) {
-        Some(_) if !grouped && value["sources"].as_array().is_some_and(|s| s.len() > 1) => None,
-        Some(first) => Some(
-            first
+    let citation = match value["sources"].as_array().filter(|s| !s.is_empty()) {
+        Some(sources) => Citation {
+            first: sources[0]
                 .as_str()
                 .and_then(|s| s.strip_prefix('S'))
                 .and_then(|s| s.parse::<usize>().ok())
                 .and_then(|s| s.checked_sub(1))
                 .ok_or_else(malformed)?,
-        ),
-        None => inherited,
+            unique: sources.len() == 1,
+        },
+        None => match value["start"]
+            .as_str()
+            .and_then(koe_engine::domain::SegmentId::parse_citation)
+        {
+            Some(id) => Citation {
+                first: id.zero_based_index(),
+                unique: true,
+            },
+            None => inherited,
+        },
     };
     let Some(fields) = value.as_object() else {
         return Ok(());
@@ -188,15 +215,13 @@ fn append_text(
                         | "detail"
                 ) =>
             {
-                let Some(index) = index else { continue };
-                let line = lines.get_mut(index).ok_or_else(malformed)?;
-                line.push(' ');
-                line.push_str(&tokenize_for_index(text));
+                visit(text, citation, is_item)?;
             }
-            Value::Object(_) => append_text(field, index, grouped, lines)?,
+            Value::Object(_) => visit_fields(field, citation, is_item, visit)?,
             Value::Array(items) if name != "sources" => {
+                let is_item = is_item || matches!(name.as_str(), "actions" | "decisions");
                 for item in items {
-                    append_text(item, index, grouped, lines)?;
+                    visit_fields(item, citation, is_item, visit)?;
                 }
             }
             _ => {}

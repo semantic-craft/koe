@@ -157,6 +157,8 @@ fn grounding() -> Grounding {
         fishbones: vec![],
         terms: vec![],
         custom_sections: vec![],
+        chapters: vec![],
+        organized: vec![],
         review_items: vec![],
     };
     let citation = |id| SegmentId::new(id).unwrap_or_else(|| panic!("invalid fixture S{id}"));
@@ -337,6 +339,7 @@ fn dedup_eval() -> (usize, usize, usize) {
         sources: Vec::new(),
         review: ReviewState::Proposed,
         completed: false,
+        user_edited: false,
         due: None,
     };
     let cases = [

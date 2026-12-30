@@ -9,7 +9,10 @@ use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Transaction};
 use super::error::{invalid, map_open_error, map_write_error, StoreError};
 
 pub(super) use edition_search::title_tokens;
-pub(super) use search::{search_hits_two_stage, FtsSearchOptions};
+pub(super) use search::{
+    build_two_stage_fts_queries, search_hits_two_stage, FieldStrength, FtsSearchOptions,
+    TwoStageQuery,
+};
 
 pub(super) const MAX_INDEXED_TITLE_CHARS: usize = 4_096;
 

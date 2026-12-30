@@ -55,7 +55,8 @@ struct IOSRootTabView: View {
                     onOpenDevice: { showingDeviceSheet = true },
                     onOpenWorkspace: { route in
                         todayPath.append(IOSDetailRoute.workspace(route))
-                    }
+                    },
+                    onOpenRecording: openTodayRecording
                 )
             }
             .tabItem {
@@ -109,6 +110,11 @@ struct IOSRootTabView: View {
             }
             .tag(IOSAppTab.ask)
         }
+        .onChange(of: todayPath) { previous, current in
+            guard current.isEmpty, case .record(let id) = previous.first,
+                  store.navigation.detailId == id, store.navigation.canGoBack else { return }
+            store.send(.back)
+        }
         .onChange(of: store.navigation.notice) { dismissedNotice = nil }
         .tint(IOSColors.brand)
         .sheet(isPresented: $showingDeviceSheet, onDismiss: {
@@ -154,7 +160,10 @@ struct IOSRootTabView: View {
                     .navigationDestination(for: IOSDetailRoute.self) { route in
                         switch route {
                         case .record(let recordId):
-                            IOSRecordDetailView(store: store, recordId: recordId, onOpenRelatedSource: openSource, onAsk: openAsk)
+                            IOSRecordDetailView(
+                                store: store, recordId: recordId, onOpenRelatedSource: openSource,
+                                onAsk: openAsk, onNextPending: openTodayRecording
+                            )
                         case .workspace(let modeRoute):
                             IOSModeWorkspacesView(
                                 store: store,
@@ -329,6 +338,13 @@ struct IOSRootTabView: View {
     private func openAsk() {
         askPath.removeAll()
         selectedTab = .ask
+    }
+
+    private func openTodayRecording(_ command: HostCommand) {
+        guard store.sendReturningError(command) == nil,
+              let id = store.navigation.detailId, store.navigation.section == "detail" else { return }
+        // Rust selects the next record. Replace this detail so Back returns directly to Today.
+        todayPath = [.record(id)]
     }
 
     private func openRecordInCurrentTab(_ recordId: String) {

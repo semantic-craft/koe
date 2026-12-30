@@ -112,6 +112,7 @@ impl TransportSession {
         self.staged_with_end_time = false;
         self.has_complete_catalog = false;
         self.catalog_timed_out = false;
+        self.timed_out_catalog_head = None;
         self.catalog_timeout_retries = 0;
         self.catalog_refresh_queued = false;
         self.catalog_started_for_subscribe = false;
@@ -159,6 +160,9 @@ impl TransportSession {
 
     /// Transitions the transport session into `Connecting` to a discovered D3200 peripheral.
     pub fn on_connecting(&mut self) {
+        // A new connection must provide its own telemetry. Its first reply may
+        // arrive before the serial, while a previous download is suspended.
+        self.telemetry = None;
         self.connection_phase = ConnectionPhaseTag::Connecting;
     }
 
@@ -286,6 +290,9 @@ impl TransportSession {
                 now_epoch_sec,
             );
             if self.catalog_page_elapsed_ms >= 3_000 {
+                if matches!(self.catalog_load_phase, CatalogLoadPhase::Paginating { .. }) {
+                    self.timed_out_catalog_head = self.staged_first_page_head;
+                }
                 self.catalog_load_phase = CatalogLoadPhase::Idle;
                 self.catalog_page_elapsed_ms = 0;
                 self.catalog_activity_epoch_sec = None;

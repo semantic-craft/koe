@@ -268,12 +268,22 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
     public var ordinal: UInt64?
     public let segments: [SegmentSnapshot]
     public var structuredMinutes: StructuredMinutesSnapshot?
+    public var writing: RecordingWritingSnapshot?
     public let summary: [SummarySnapshot]
     public let highlights: [SourceSnapshot]
     public let inputVersion: UInt64?
     public let unalignedMarksMs: [UInt64]
     public let audioPath: String?
     public let canRetranscribe: Bool
+    public let completedCloudChunks: UInt64
+    private let retryEngineHint: String?
+
+    public var transcriptionRetryHint: String? {
+        if let retryEngineHint { return retryEngineHint }
+        guard completedCloudChunks > 0 else { return nil }
+        return "已保存 \(completedCloudChunks) 段转写。重试会复用原音和配置仍匹配的片段。其余片段会重新上传，可能再次计费。"
+    }
+
     public let isProcessing: Bool
     public let canTrash: Bool
     public let minutesStale: Bool
@@ -283,8 +293,8 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, title, createdAtEpochSec, durationMs, source, status, archived, mode, project, runId, ordinal
-        case segments, structuredMinutes, summary, highlights, audioPath, canRetranscribe, isProcessing, canTrash
-        case minutesStale, canEditTranscript, speakers, captureLanes, inputVersion, unalignedMarksMs
+        case segments, structuredMinutes, writing, summary, highlights, audioPath, canRetranscribe, isProcessing, canTrash
+        case minutesStale, canEditTranscript, speakers, captureLanes, inputVersion, unalignedMarksMs, completedCloudChunks, retryEngineHint
     }
 
     public init(id: String, title: String, createdAtEpochSec: UInt64, durationMs: UInt64,
@@ -292,7 +302,8 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
                 project: String? = nil, runId: String? = nil, ordinal: UInt64? = nil,
                 segments: [SegmentSnapshot],
                 summary: [SummarySnapshot], highlights: [SourceSnapshot], audioPath: String? = nil,
-                canRetranscribe: Bool = false, isProcessing: Bool = false, canTrash: Bool? = nil,
+                canRetranscribe: Bool = false, completedCloudChunks: UInt64 = 0, retryEngineHint: String? = nil,
+                isProcessing: Bool = false, canTrash: Bool? = nil,
                 minutesStale: Bool = false, canEditTranscript: Bool = false,
                 speakers: [SpeakerSummarySnapshot] = [],
                 captureLanes: [CaptureLaneDetailSnapshot] = [], inputVersion: UInt64? = nil,
@@ -302,6 +313,8 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
         self.runId = runId; self.ordinal = ordinal
         self.segments = segments; self.summary = summary; self.highlights = highlights; self.audioPath = audioPath
         self.canRetranscribe = canRetranscribe; self.isProcessing = isProcessing
+        self.completedCloudChunks = completedCloudChunks
+        self.retryEngineHint = retryEngineHint
         self.canTrash = canTrash ?? (!archived && !isProcessing)
         self.minutesStale = minutesStale; self.canEditTranscript = canEditTranscript
         self.speakers = speakers; self.captureLanes = captureLanes
@@ -326,12 +339,15 @@ extension RecordDetailSnapshot {
         ordinal = try c.decodeIfPresent(UInt64.self, forKey: .ordinal)
         segments = try c.decode([SegmentSnapshot].self, forKey: .segments)
         structuredMinutes = try c.decodeIfPresent(StructuredMinutesSnapshot.self, forKey: .structuredMinutes)
+        writing = try c.decodeIfPresent(RecordingWritingSnapshot.self, forKey: .writing)
         summary = try c.decode([SummarySnapshot].self, forKey: .summary)
         highlights = try c.decode([SourceSnapshot].self, forKey: .highlights)
         inputVersion = try c.decodeIfPresent(UInt64.self, forKey: .inputVersion)
         unalignedMarksMs = try c.decodeIfPresent([UInt64].self, forKey: .unalignedMarksMs) ?? []
         audioPath = try c.decodeIfPresent(String.self, forKey: .audioPath)
         canRetranscribe = try c.decode(Bool.self, forKey: .canRetranscribe)
+        completedCloudChunks = try c.decodeIfPresent(UInt64.self, forKey: .completedCloudChunks) ?? 0
+        retryEngineHint = try c.decodeIfPresent(String.self, forKey: .retryEngineHint)
         let decodedProcessing = try c.decode(Bool.self, forKey: .isProcessing)
         isProcessing = decodedProcessing
         canTrash = try c.decodeIfPresent(Bool.self, forKey: .canTrash) ?? (!decodedArchived && !decodedProcessing)
@@ -515,12 +531,15 @@ public struct HostSnapshot: Codable, Equatable, Sendable {
     public var capture: CaptureStudioSnapshot = .empty
     public var dji: DjiSnapshot = .empty
     public var inboxSync: InboxSyncSnapshot = .empty
+    public var libraryBackup: LibraryBackupSnapshot?
     public var lifecycle: LifecycleSnapshot?
     public var activeCapture: ActiveCaptureSnapshot?
     public var workspaces: ModeWorkspacesSnapshot?
     public var reviewCounts: ReviewCountsSnapshot?
     public var recordWindow: RecordWindowSnapshot?
     public var recordSearch: RecordSearchSnapshot = .empty
+    public var pendingQueue: PendingQueueSnapshot = .empty
+    public var resumeListening: ResumeListeningSnapshot?
     public let version: UInt32
     public let generation: UInt64
     public let section: String
@@ -541,8 +560,8 @@ public struct HostSnapshot: Codable, Equatable, Sendable {
     public let notice: String?
 
     private enum CodingKeys: String, CodingKey {
-        case platform, liveCaption, speech, appUpdate
-        case activeCapture, workspaces, reviewCounts, recordWindow, recordSearch, dji, inboxSync
+        case platform, liveCaption, speech, appUpdate, pendingQueue, resumeListening
+        case activeCapture, workspaces, reviewCounts, recordWindow, recordSearch, dji, inboxSync, libraryBackup
         case microphone, capture, lifecycle, version, generation, section, canGoBack
         case selectedRecordId, focusSegmentId, records
         case trashRecords, undoTrash, detail, tasks, memories, ask
@@ -572,6 +591,7 @@ extension HostSnapshot {
         capture = try c.decodeIfPresent(CaptureStudioSnapshot.self, forKey: .capture) ?? .empty
         dji = try c.decodeIfPresent(DjiSnapshot.self, forKey: .dji) ?? .empty
         inboxSync = try c.decodeIfPresent(InboxSyncSnapshot.self, forKey: .inboxSync) ?? .empty
+        libraryBackup = try c.decodeIfPresent(LibraryBackupSnapshot.self, forKey: .libraryBackup)
         lifecycle = try c.decodeIfPresent(LifecycleSnapshot.self, forKey: .lifecycle)
         activeCapture = try c.decodeIfPresent(ActiveCaptureSnapshot.self, forKey: .activeCapture)
         workspaces = try c.decodeIfPresent(ModeWorkspacesSnapshot.self, forKey: .workspaces)
@@ -587,6 +607,8 @@ extension HostSnapshot {
         recordWindow = try c.decodeIfPresent(RecordWindowSnapshot.self, forKey: .recordWindow)
             ?? RecordWindowSnapshot.fallback(for: decodedRecords)
         recordSearch = try c.decodeIfPresent(RecordSearchSnapshot.self, forKey: .recordSearch) ?? .empty
+        pendingQueue = try c.decodeIfPresent(PendingQueueSnapshot.self, forKey: .pendingQueue) ?? .empty
+        resumeListening = try c.decodeIfPresent(ResumeListeningSnapshot.self, forKey: .resumeListening)
         trashRecords = try c.decodeIfPresent([TrashRecordSnapshot].self, forKey: .trashRecords) ?? []
         undoTrash = try c.decodeIfPresent(UndoTrashSnapshot.self, forKey: .undoTrash)
         detail = try c.decodeIfPresent(RecordDetailSnapshot.self, forKey: .detail)

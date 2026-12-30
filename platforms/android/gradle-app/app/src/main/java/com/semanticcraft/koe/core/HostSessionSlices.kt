@@ -254,6 +254,8 @@ data class TodaySlice(
     val deviceState: String,
     val captureSelectedBadge: String,
     val captureSelectedLabel: String,
+    val pendingQueue: PendingQueueSnapshot,
+    val resumeListening: ResumeListeningSnapshot?,
 ) {
     companion object {
         val empty = from(HostSnapshot.empty)
@@ -272,6 +274,8 @@ data class TodaySlice(
                 deviceState = snapshot.device.state,
                 captureSelectedBadge = snapshot.capture.selectedBadge,
                 captureSelectedLabel = snapshot.capture.selectedLabel,
+                pendingQueue = snapshot.pendingQueue,
+                resumeListening = snapshot.resumeListening,
             )
         }
     }
@@ -282,31 +286,32 @@ data class RecordDetailSlice(
     val focusSegmentId: String?,
     val recordTasks: List<TaskSnapshot>,
     val recordMemories: List<MemorySnapshot>,
+    val pendingQueue: PendingQueueSnapshot?,
 ) {
     companion object {
         val empty = from(HostSnapshot.empty)
 
         fun from(snapshot: HostSnapshot): RecordDetailSlice {
-            val detailId = snapshot.detail?.id
-            val detailTasks = if (detailId != null) {
-                snapshot.tasks.filter { task ->
-                    task.state != "dismissed" && task.sources.any { it.recordId == detailId }
+            val detail = snapshot.detail
+                ?: return RecordDetailSlice(null, snapshot.focusSegmentId, emptyList(), emptyList(), null)
+            val recordIds = buildSet {
+                add(detail.id)
+                if (snapshot.tasks.isNotEmpty() || snapshot.memories.isNotEmpty()) {
+                    detail.segments.mapNotNullTo(this) { it.recordId }
                 }
-            } else {
-                emptyList()
             }
-            val detailMemories = if (detailId != null) {
-                snapshot.memories.filter { memory ->
-                    memory.state != "dismissed" && memory.sources.any { it.recordId == detailId }
-                }
-            } else {
-                emptyList()
+            val detailTasks = snapshot.tasks.filter { task ->
+                task.state != "dismissed" && task.sources.any { it.recordId in recordIds }
+            }
+            val detailMemories = snapshot.memories.filter { memory ->
+                memory.state != "dismissed" && memory.sources.any { it.recordId in recordIds }
             }
             return RecordDetailSlice(
-                detail = snapshot.detail,
+                detail = detail,
                 focusSegmentId = snapshot.focusSegmentId,
                 recordTasks = detailTasks,
                 recordMemories = detailMemories,
+                pendingQueue = snapshot.pendingQueue.takeIf { it.currentId == detail.id },
             )
         }
     }
@@ -332,6 +337,7 @@ data class SettingsSlice(
     val provider: ProviderSnapshot,
     val appUpdate: AppUpdateSnapshot,
     val inboxSync: InboxSyncSnapshot = InboxSyncSnapshot.empty,
+    val libraryBackup: LibraryBackupSnapshot? = null,
 ) {
     companion object {
         val empty = from(HostSnapshot.empty)
@@ -342,6 +348,7 @@ data class SettingsSlice(
                 provider = snapshot.provider,
                 appUpdate = snapshot.appUpdate,
                 inboxSync = snapshot.inboxSync,
+                libraryBackup = snapshot.libraryBackup,
             )
     }
 }

@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
@@ -112,8 +113,8 @@ internal fun WorkspaceExport(
     var analysis by rememberSaveable(recordId, date) { mutableStateOf(true) }
     var sources by rememberSaveable(recordId, date) { mutableStateOf(true) }
     KoeCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        ExportSwitch("附带 AI 分析", analysis) { analysis = it }
-        ExportSwitch("附带来源引用", sources) { sources = it }
+        WorkspaceSwitch("附带 AI 分析", analysis) { analysis = it }
+        WorkspaceSwitch("附带来源引用", sources) { sources = it }
         KoePrimaryButton(title, {
             store.bridgeActions.requestExportWorkspace(recordId, date, filename, WorkspaceExportOptions(analysis, sources))
         }, Modifier.testTag(tag), isPrimary = false)
@@ -121,23 +122,26 @@ internal fun WorkspaceExport(
 }
 
 @Composable
-private fun ExportSwitch(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun WorkspaceSwitch(
+    title: String, checked: Boolean, description: String? = null, enabled: Boolean = true, onChange: (Boolean) -> Unit,
+) {
     val colors = KoeTheme.colors
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .toggleable(checked, role = Role.Switch, onValueChange = onChange)
+            .toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
+            .heightIn(min = 48.dp)
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(
-            text = title,
-            color = colors.textPrimary,
-            fontSize = KoeFontSizes.sm,
-            modifier = Modifier.weight(1f),
-        )
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, color = if (enabled) colors.textPrimary else colors.textMuted, fontSize = KoeFontSizes.sm)
+            if (description != null) Text(description, color = colors.textSecondary, fontSize = KoeFontSizes.xs)
+        }
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = null,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,

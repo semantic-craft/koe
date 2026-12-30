@@ -130,6 +130,27 @@ data class DeviceFileSnapshot(
 )
 
 @Serializable
+data class BeanCatalogEntrySnapshot(
+    val id: Long,
+    val durationMs: Long,
+    val lastSeenEpochSec: Long,
+    val listed: Boolean,
+    val saved: Boolean,
+    val recordId: String? = null,
+    val status: String,
+)
+
+@Serializable
+data class BeanCatalogSnapshot(
+    val current: Boolean,
+    val lastCheckedEpochSec: Long,
+    val knownCount: Int,
+    val notListedCount: Int,
+    val neverSavedCount: Int,
+    val entries: List<BeanCatalogEntrySnapshot> = emptyList(),
+)
+
+@Serializable
 data class DeviceGuideSnapshot(
     val mode: String,
     val step: Int,
@@ -169,6 +190,8 @@ data class DeviceSnapshot(
     val liveBytes: Long = 0L,
     val liveRecordId: String? = null,
     val autoConnect: Boolean = true,
+    val autoDownload: Boolean = true,
+    val catalogHistory: BeanCatalogSnapshot? = null,
     val explicitDisconnectCount: Long = 0L,
     val teardownStopFramesHex: List<String> = emptyList(),
 ) {

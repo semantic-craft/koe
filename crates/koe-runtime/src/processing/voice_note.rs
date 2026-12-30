@@ -24,7 +24,7 @@ pub(super) enum Grant {
 pub(super) enum Step {
     Request { user: String, progress: Value },
     Paused(Value),
-    Complete(MeetingMinutes),
+    Complete(Box<MeetingMinutes>),
 }
 
 #[derive(Debug)]
@@ -210,11 +210,13 @@ impl<'a> Plan<'a> {
         }
         if self.blocks.len() == 1 {
             return parse_meeting_minutes_json(raw, &self.rec.spine)
-                .map(Step::Complete)
+                .map(|m| Step::Complete(Box::new(m)))
                 .map_err(Error::Invalid);
         }
         let Some(block) = self.blocks.get(p.drafts.len()) else {
-            return Ok(Step::Complete(self.assembly(&p)?.finish(Some(raw))));
+            return Ok(Step::Complete(Box::new(
+                self.assembly(&p)?.finish(Some(raw)),
+            )));
         };
         let draft = parse_meeting_minutes_json(raw, &block.spine).map_err(Error::Invalid)?;
         p.drafts.push(encode_meeting_minutes_json(&draft));
@@ -258,7 +260,7 @@ impl<'a> Plan<'a> {
             let edit = self.assembly(&p)?;
             let warning = if self.gap { GAP_WARNING } else { "" };
             let Some(user) = edit.prompt(USER_CHARS - warning.chars().count()) else {
-                return Ok(Step::Complete(edit.finish(None)));
+                return Ok(Step::Complete(Box::new(edit.finish(None))));
             };
             format!("{warning}{user}")
         };

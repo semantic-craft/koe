@@ -31,6 +31,8 @@ use crate::domain::*;
             fishbones: Vec::new(),
             terms: Vec::new(),
             custom_sections: Vec::new(),
+            chapters: vec![],
+            organized: vec![],
             review_items: Vec::new(),
         }
     }

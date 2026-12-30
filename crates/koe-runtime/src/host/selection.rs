@@ -13,6 +13,7 @@ pub(crate) struct WorkspaceSelection {
     pub location: Location,
     pub back: Vec<Location>,
     pub playback: Playback,
+    pub pending_id: Option<String>,
     pub selected_quick_note_record: Option<String>,
     pub selected_all_day_date: Option<String>,
     pub selected_live_minutes_record: Option<String>,
@@ -27,6 +28,7 @@ impl Default for WorkspaceSelection {
             location: Location::default(),
             back: Vec::new(),
             playback: Playback::default(),
+            pending_id: None,
             selected_quick_note_record: None,
             selected_all_day_date: None,
             selected_live_minutes_record: None,
@@ -89,6 +91,9 @@ impl WorkspaceSelection {
             self.playback.request_id = self.playback.request_id.saturating_add(1);
             self.playback.position_ms = 0;
             self.playback.playing = false;
+        }
+        if location.page != Page::Detail || location.record != self.location.record {
+            self.pending_id = None;
         }
         self.location = location;
     }

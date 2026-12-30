@@ -13,7 +13,9 @@ use std::{
     fs,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
-    thread,
+    io::Read,
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
 
@@ -54,24 +56,87 @@ pub(super) fn command_at(runtime: &mut KoeRuntime, value: Value, now: u64) -> Va
     result
 }
 
-pub(super) fn poll_until(
+/// Wait for the actual condition. Provider callbacks wake us immediately.
+/// Loopback sockets and a worker exiting after its callback still need a timer tick.
+#[track_caller]
+pub(super) fn poll_until<T>(
+    runtime: &mut KoeRuntime,
+    timeout: Duration,
+    mut step: impl FnMut(&mut KoeRuntime) -> Option<T>,
+) -> T {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let wake = runtime.wakeup_signal();
+    assert!(wake.set(Arc::new(move || {
+        let _ = tx.try_send(());
+    })));
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(result) = step(runtime) {
+            wake.clear();
+            return result;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out: {:?}", runtime.error_str());
+        let _ = rx.recv_timeout(remaining.min(Duration::from_millis(5)));
+    }
+}
+
+pub(super) fn poll_timers_until(
     runtime: &mut KoeRuntime,
     elapsed_ms: u64,
     now: u64,
     timeout: Duration,
     done: impl Fn(&KoeRuntime) -> bool,
 ) -> Value {
-    let deadline = Instant::now() + timeout;
-    loop {
-        runtime.poll_timers(elapsed_ms, now);
-        let snapshot = runtime.snapshot(now);
+    poll_until(runtime, timeout, |rt| {
+        rt.poll_timers(elapsed_ms, now);
+        let snapshot = rt.snapshot(now);
         assert!(snapshot["error"].is_null(), "{}", snapshot["error"]);
-        if done(runtime) {
-            return snapshot;
+        done(rt).then_some(snapshot)
+    })
+}
+
+pub(super) fn accept_provider_request(rt: &mut KoeRuntime, listener: &TcpListener) -> TcpStream {
+    let stream = poll_until(rt, Duration::from_secs(12), |runtime| {
+        runtime.poll_provider();
+        match listener.accept() {
+            Ok((stream, _)) => Some(stream),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+            Err(e) => panic!("loopback accept failed: {e}"),
         }
-        assert!(Instant::now() < deadline, "timed out: {snapshot}");
-        thread::sleep(Duration::from_millis(5));
+    });
+    stream.set_nonblocking(false).unwrap();
+    stream
+}
+
+pub(super) fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let hdrs = std::str::from_utf8(&buf[..pos]).unwrap();
+            let len: usize = hdrs
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            if buf.len() >= pos + 4 + len {
+                break;
+            }
+        }
     }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 pub(super) fn build_rx_frame(cmd_type: u8, cmd_id: u8, payload: &[u8]) -> Vec<u8> {

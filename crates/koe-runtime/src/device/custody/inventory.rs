@@ -107,18 +107,22 @@ pub(in crate::device) struct AudioInventoryCache {
 }
 
 impl AudioInventoryCache {
-    pub(super) fn ensure_staging(&self, root: &Path) -> Option<Arc<DiskBeanPullStaging>> {
+    pub(super) fn ensure_staging(
+        &self,
+        root: &Path,
+        owner: &str,
+    ) -> Option<Arc<DiskBeanPullStaging>> {
         #[cfg(test)]
         if self.disable_disk_staging.get() {
             self.staging.borrow_mut().take();
             return None;
         }
         if let Some((cached_root, staging)) = self.staging.borrow().as_ref() {
-            if cached_root == root {
+            if cached_root == root && staging.owner == owner {
                 return Some(Arc::clone(staging));
             }
         }
-        let created = Arc::new(DiskBeanPullStaging::new(root.to_path_buf()));
+        let created = Arc::new(DiskBeanPullStaging::new(root.to_path_buf(), owner));
         *self.staging.borrow_mut() = Some((root.to_path_buf(), Arc::clone(&created)));
         Some(created)
     }

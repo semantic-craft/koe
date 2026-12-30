@@ -23,6 +23,15 @@ fn is_valid_import_asset_id(id: &str) -> bool {
 }
 
 impl CaptureLaneRecord {
+    /// Primary and auxiliary assets can each be a WAV, compacted Opus, or both.
+    #[must_use]
+    pub fn owned_audio_filenames(record_id: &str, lanes: &[Self]) -> BTreeSet<String> {
+        std::iter::once(record_id)
+            .chain(lanes.iter().filter_map(|lane| lane.asset_id.as_deref()))
+            .flat_map(|id| [format!("{id}.wav"), format!("{id}.opus")])
+            .collect()
+    }
+
     /// True for both historical slotless backups and explicitly keyed backups.
     pub fn is_dji_backup(&self) -> bool {
         matches!(self.lane.as_str(), "dji_backup" | "dji_backup_tx1" | "dji_backup_tx2")
@@ -105,16 +114,7 @@ impl ProductRecord {
     /// Returns all candidate audio basenames owned by this recording.
     #[must_use]
     pub fn owned_audio_filenames(&self) -> BTreeSet<String> {
-        let mut files = BTreeSet::new();
-        let id = &self.aggregate.recording_id;
-        files.insert(format!("{id}.wav"));
-        files.insert(format!("{id}.opus"));
-        for lane in &self.capture_lanes {
-            if let Some(asset_id) = &lane.asset_id {
-                files.insert(format!("{asset_id}.wav"));
-            }
-        }
-        files
+        CaptureLaneRecord::owned_audio_filenames(&self.aggregate.recording_id, &self.capture_lanes)
     }
 }
 impl ProductWorkspace {

@@ -1,11 +1,12 @@
 use super::super::*;
+use super::common::read_http_request;
 use crate::observability::env::RuntimeEnvMetadata;
 use crate::speech::LocalSpeechJobView;
 use koe_client_services::recording_assets;
 use koe_engine::product::{AnalysisStage, AnalysisState, RecordOrigin, SpeechEngine};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -69,36 +70,6 @@ fn seed_bean_record(runtime: &mut KoeRuntime, root: &Path, id: &str, file_id: u3
     if with_wav {
         save_test_wav(root, id, 1_600);
     }
-}
-
-pub(super) fn read_http_request(stream: &mut std::net::TcpStream) -> String {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = stream.read(&mut chunk).unwrap();
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let hdrs = std::str::from_utf8(&buf[..pos]).unwrap();
-            let len: usize = hdrs
-                .lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse().unwrap())
-                })
-                .unwrap_or(0);
-            if buf.len() >= pos + 4 + len {
-                break;
-            }
-        }
-    }
-    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn write_minutes_response(stream: &mut std::net::TcpStream, title: &str, overview: &str) {
@@ -1837,3 +1808,5 @@ fn reopen_handles_legacy_interrupted_json_without_stage_safely() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+mod deepseek;

@@ -54,6 +54,8 @@ import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.VoiceSource
 import com.semanticcraft.koe.core.voiceSource
 import com.semanticcraft.koe.core.HostSessionStore
+import com.semanticcraft.koe.core.OrganizedWritingSnapshot
+import com.semanticcraft.koe.core.PendingQueueSnapshot
 import com.semanticcraft.koe.core.RecordDetailSnapshot
 import com.semanticcraft.koe.core.SourceSnapshot
 import com.semanticcraft.koe.core.SummarySectionItem
@@ -98,6 +100,7 @@ fun RecordDetailScreen(
     onTrashed: () -> Unit = {},
     onAsk: (String) -> Unit = {},
     compact: Boolean = false,
+    onNextPending: (String) -> Unit = { store.send(HostCommand.NextPending(it)) },
 ) {
     val slice by store.recordDetail.collectAsStateWithLifecycle()
     val records by store.records.collectAsStateWithLifecycle()
@@ -121,6 +124,14 @@ fun RecordDetailScreen(
     }
 
     val detail = slice.detail?.takeIf { it.id == recordId }
+    // The visible recording can be a later audio part. Rust addresses edits
+    // and review commands to the owner of the whole note.
+    val writing = detail?.writing
+    val reviewPending = writing?.review != null ||
+        slice.pendingQueue?.items?.any { it.recordId == recordId && it.action == "review" } == true
+    // Keep the version the user actually opened while Rust publishes newer snapshots.
+    var editing by remember(recordId) { mutableStateOf<OrganizedWritingSnapshot?>(null) }
+    var reviewing by remember(recordId) { mutableStateOf<RecordDetailSnapshot?>(null) }
     val summaryState = rememberLazyListState()
     val transcriptState = rememberLazyListState()
     val highlightsState = rememberLazyListState()
@@ -194,6 +205,17 @@ fun RecordDetailScreen(
     }
     val fallbackRecord = records.firstOrNull { it.id == recordId }
 
+    editing?.let { original ->
+        WritingEditor(original, store) { editing = null }
+    }
+    reviewing?.let { preview ->
+        SummaryReviewSheet(preview, store, onDismiss = { reviewing = null }) { id ->
+            val line = preview.voiceSource(id) ?: return@SummaryReviewSheet
+            reviewing = null
+            openLine(line)
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -260,11 +282,17 @@ fun RecordDetailScreen(
         ) {
             if (detail != null) {
                 item(key = "detail-header") {
-                    DetailHeaderCard(detail, store, onTrashed) { onAsk("") }
+                    DetailHeaderCard(
+                        detail, store, slice.pendingQueue, onNextPending, onTrashed,
+                        reviewPending, onReview = { reviewing = detail.takeIf { writing?.review != null } },
+                    ) { onAsk("") }
                 }
 
                 when (selectedTab) {
                     DetailTab.SUMMARY -> {
+                        if (writing != null) item(key = "writing") {
+                            WritingCard(detail, writing, onEdit = { editing = writing }, jump = ::jumpTo)
+                        }
                         if (detail.minutesStale) item {
                             KoeCard {
                                 Text(
@@ -272,7 +300,9 @@ fun RecordDetailScreen(
                                     color = colors.textSecondary,
                                     fontSize = KoeFontSizes.sm,
                                 )
-                                KoePrimaryButton("重新整理", { store.send(HostCommand.Summarize(detail.id)) })
+                                if (!reviewPending) KoePrimaryButton(
+                                    "重新整理", { store.send(HostCommand.Summarize(detail.id)) }, enabled = !detail.isProcessing,
+                                )
                             }
                         }
                         if (minutes != null) {
@@ -544,11 +574,17 @@ internal fun ManualMarks(line: VoiceSource?, marks: StableList<Long>, open: (Lon
 private fun DetailHeaderCard(
     detail: RecordDetailSnapshot,
     store: HostSessionStore,
+    queue: PendingQueueSnapshot?,
+    onNextPending: (String) -> Unit,
     onTrashed: () -> Unit,
+    reviewPending: Boolean,
+    onReview: () -> Unit,
     onAsk: () -> Unit,
 ) {
     val navigation by store.navigation.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    val pending = queue?.items?.firstOrNull { it.recordId == detail.id }
+    val needsTranscription = pending?.action == "transcribe"
     var renaming by rememberSaveable(detail.id) { mutableStateOf(false) }
     var actionInFlight by remember(detail.id) { mutableStateOf(false) }
     if (renaming) TextEditorDialog("记录名称", detail.title, { renaming = false }, { value ->
@@ -587,6 +623,16 @@ private fun DetailHeaderCard(
                 fontSize = KoeFontSizes.xs,
                 style = TextStyle(fontFeatureSettings = KoeTabularDigits),
             )
+            val retryHint = detail.retryEngineHint ?: detail.completedCloudChunks.takeIf { it > 0 }?.let {
+                "已保存 ${it} 段转写。重试会复用原音和配置仍匹配的片段。其余片段会重新上传，可能再次计费。"
+            }
+            if (retryHint != null && !detail.isProcessing && (needsTranscription || detail.canRetranscribe)) {
+                Text(
+                    text = retryHint,
+                    color = colors.textSecondary,
+                    fontSize = KoeFontSizes.sm,
+                )
+            }
 
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
@@ -594,10 +640,23 @@ private fun DetailHeaderCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 KoePrimaryButton(
-                    title = "整理纪要",
-                    isPrimary = true,
-                    onClick = { store.send(HostCommand.Summarize(detail.id)) },
+                    title = when {
+                        reviewPending -> "查看新稿"
+                        needsTranscription -> "转写录音"
+                        else -> "整理纪要"
+                    },
+                    enabled = !detail.isProcessing && (!reviewPending || detail.writing?.review != null),
+                    onClick = {
+                        when {
+                            reviewPending -> onReview()
+                            needsTranscription -> store.send(HostCommand.Transcribe(detail.id))
+                            else -> store.send(HostCommand.Summarize(detail.id))
+                        }
+                    },
                 )
+                if (queue?.nextId != null) {
+                    KoePrimaryButton("下一条", { onNextPending(detail.id) }, isPrimary = false)
+                }
                 KoePrimaryButton("问这条记录", {
                     if (actionInFlight) return@KoePrimaryButton
                     actionInFlight = true
@@ -625,7 +684,7 @@ private fun DetailHeaderCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 KoePrimaryButton("重命名", { renaming = true }, Modifier.testTag("detail-rename"), isPrimary = false)
-                if (detail.canRetranscribe) {
+                if (detail.canRetranscribe && !needsTranscription) {
                     KoePrimaryButton(
                         title = "重新转写",
                         isPrimary = false,

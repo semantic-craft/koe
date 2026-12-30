@@ -33,7 +33,7 @@ final class IOSFileActionsTests: XCTestCase {
         }
     }
 
-    private func writeWAV(to url: URL) throws {
+    private func writeWAV(to url: URL, sample: Int16 = 123) throws {
         let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000,
                                                  channels: 1, interleaved: true))
         let file = try AVAudioFile(forWriting: url, settings: format.settings,
@@ -41,7 +41,7 @@ final class IOSFileActionsTests: XCTestCase {
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000))
         buffer.frameLength = 16_000
         let channel = try XCTUnwrap(buffer.int16ChannelData?.pointee)
-        channel.update(repeating: 123, count: Int(buffer.frameLength))
+        channel.update(repeating: sample, count: Int(buffer.frameLength))
         try file.write(from: buffer)
     }
 
@@ -285,5 +285,187 @@ final class IOSFileActionsTests: XCTestCase {
         XCTAssertTrue(f.files.exportURLs.isEmpty)
         XCTAssertNil(f.store.navigation.effectiveError)
         try assertClean(f.staging)
+    }
+}
+
+extension IOSFileActionsTests {
+    func testLibraryBackupPickerKeepsOriginalAndCannotImportAsRecord() async throws {
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let staging = root.appendingPathComponent("stage", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let backup = root.appendingPathComponent("synthetic.koebackup")
+        let pack = root.appendingPathComponent("synthetic.koepack")
+        let data = Data("synthetic archive".utf8)
+        try data.write(to: backup)
+        try data.write(to: pack)
+        do {
+            _ = try await IOSFileActions.stage(backup, in: staging, kind: .record)
+            XCTFail("Record import accepted a whole-library backup")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Koe 资料包"))
+        }
+        do {
+            _ = try await IOSFileActions.stage(pack, in: staging, kind: .libraryBackup)
+            XCTFail("Backup preview accepted an inbox package")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(".koebackup"))
+        }
+        try assertClean(staging)
+        let copy = try await IOSFileActions.stage(backup, in: staging, kind: .libraryBackup)
+        XCTAssertEqual(copy.lastPathComponent, backup.lastPathComponent)
+        XCTAssertEqual(try Data(contentsOf: copy), data)
+        try fm.removeItem(at: staging)
+        XCTAssertEqual(try Data(contentsOf: backup), data)
+    }
+}
+
+extension IOSFileActionsTests {
+    func testQueueSearchAndListeningPositionSurviveReopeningTheSandbox() async throws {
+        let fixture = try fixture()
+        let store = fixture.store
+        defer { store.shutdown() }
+        for (index, title) in ["春季访谈", "秋季访谈"].enumerated() {
+            let source = fixture.source.appendingPathComponent(title + ".wav")
+            try writeWAV(to: source, sample: Int16(100 + index))
+            await fixture.files.importFile(source)
+        }
+        XCTAssertNil(store.sendReturningError(.searchRecords(query: "春季")))
+        let match = try XCTUnwrap(store.recordSearch.hits.first)
+        XCTAssertEqual(match.record.title, "春季访谈")
+        XCTAssertEqual(match.category, "title")
+        XCTAssertNil(store.sendReturningError(.navigate(section: "today")))
+        let queue = store.today.pendingQueue.items
+        XCTAssertEqual(queue.count, 2)
+        let first = try XCTUnwrap(queue.first)
+        let last = try XCTUnwrap(queue.last)
+        XCTAssertNil(store.sendReturningError(.openPending(recordId: first.recordId)))
+        XCTAssertNil(store.sendReturningError(try XCTUnwrap(store.recordDetail.nextPending)))
+        XCTAssertEqual(store.navigation.detailId, last.recordId)
+        XCTAssertNil(store.recordDetail.nextPending)
+        XCTAssertFalse(store.recentTraceEntries.contains { ["transcribe", "summarize"].contains($0.name) })
+
+        // Report the playback position directly to Rust, without starting a device audio player.
+        XCTAssertNil(store.sendReturningError(.playback(isPlaying: true)))
+        store.reportPlaybackProgress(recordId: last.recordId, requestId: store.playback.requestId,
+                                     positionMs: 400, isPlaying: true)
+        XCTAssertNil(store.sendReturningError(.playback(isPlaying: false)))
+        XCTAssertEqual(store.today.resumeListening?.positionMs, 400)
+        store.shutdown()
+
+        let reopened = HostSessionStore(workspacePath: store.workspacePath, credentials: NativeCredentialsiOS(forceIsolated: true))
+        defer { reopened.shutdown() }
+        let resume = try XCTUnwrap(reopened.today.resumeListening)
+        XCTAssertEqual(resume.recordId, last.recordId)
+        XCTAssertFalse(reopened.playback.isPlaying)
+        XCTAssertNil(reopened.sendReturningError(.resumeListening(recordId: resume.recordId)))
+        XCTAssertEqual(reopened.playback.positionMs, 400)
+        XCTAssertTrue(reopened.playback.isPlaying)
+    }
+
+    func testRealLibraryBackupPreviewRetainsStagingUntilRustFinishesAndCancelPreservesRecords() async throws {
+        let fixture = try fixture()
+        let store = fixture.store
+        defer { store.shutdown() }
+        let source = fixture.source.appendingPathComponent("sample.wav")
+        try writeWAV(to: source)
+        await fixture.files.importFile(source)
+        let record = try XCTUnwrap(store.records.first)
+        XCTAssertEqual(store.today.pendingQueue.items.first?.recordId, record.id)
+        XCTAssertNil(store.sendReturningError(.openPending(recordId: record.id)))
+        XCTAssertEqual(store.navigation.detailId, record.id)
+        XCTAssertEqual(store.recordDetail.pendingRecording?.recordId, record.id)
+        let autoConnect = store.device.autoConnect
+        XCTAssertNil(store.sendReturningError(.setBeanAutoDownload(enabled: false)))
+        XCTAssertFalse(store.device.autoDownload)
+        XCTAssertEqual(store.device.autoConnect, autoConnect)
+        XCTAssertNil(store.sendReturningError(.configureLibraryBackup(intervalDays: 0, keepCount: 5, includeAudio: true)))
+        XCTAssertEqual(store.settings.libraryBackup?.keepCount, 5)
+        XCTAssertNil(store.sendReturningError(.createLibraryBackup))
+        try await waitForLibraryBackup(store)
+        let entry = try XCTUnwrap(store.settings.libraryBackup?.entries.first, store.navigation.effectiveError ?? "")
+        XCTAssertEqual(entry.recordCount, 1)
+        XCTAssertEqual(entry.audioCount, 1)
+        let local = URL(fileURLWithPath: entry.path)
+        let external = fixture.source.appendingPathComponent("external.koebackup")
+        try LibraryBackupFile.copy(local, to: external)
+        await fixture.files.previewLibraryBackup(external)
+        if store.settings.libraryBackup?.busy == true {
+            XCTAssertFalse(try fm.contentsOfDirectory(atPath: fixture.staging.path).isEmpty)
+        }
+        try await waitForLibraryBackup(store)
+        let preview = try XCTUnwrap(store.settings.libraryBackup?.preview, store.navigation.effectiveError ?? "")
+        XCTAssertEqual(preview.recordCount, 1)
+        XCTAssertEqual(preview.currentRecordCount, 1)
+        XCTAssertEqual(preview.audioCount, 1)
+        XCTAssertFalse(preview.token.isEmpty)
+        try assertClean(fixture.staging)
+        XCTAssertNil(store.sendReturningError(.cancelLibraryRestore))
+        XCTAssertNil(store.settings.libraryBackup?.preview)
+        XCTAssertEqual(store.records.map(\.id), [record.id])
+        XCTAssertTrue(fm.fileExists(atPath: local.path))
+        XCTAssertTrue(fm.fileExists(atPath: external.path))
+        XCTAssertNil(store.sendReturningError(.deleteLibraryBackup(id: entry.id)))
+        try await waitForLibraryBackup(store)
+        XCTAssertFalse(fm.fileExists(atPath: local.path))
+        XCTAssertTrue(fm.fileExists(atPath: external.path))
+        XCTAssertEqual(store.records.map(\.id), [record.id])
+    }
+
+    func testConfirmedRestoreReplacesTheDestinationAndReopensWithSearchableAudio() async throws {
+        let origin = try fixture()
+        defer { origin.store.shutdown() }
+        let source = origin.source.appendingPathComponent("晨间访谈.wav")
+        try writeWAV(to: source)
+        await origin.files.importFile(source)
+        XCTAssertNil(origin.store.sendReturningError(.configureLibraryBackup(intervalDays: 0, keepCount: 3, includeAudio: true)))
+        XCTAssertNil(origin.store.sendReturningError(.createLibraryBackup))
+        try await waitForLibraryBackup(origin.store)
+        let entry = try XCTUnwrap(origin.store.settings.libraryBackup?.entries.first)
+
+        let target = try fixture()
+        let store = target.store
+        defer { store.shutdown() }
+        store.send(.createNote(title: "替换前", text: "仅限测试"))
+        let external = target.source.appendingPathComponent("transfer.koebackup")
+        try LibraryBackupFile.copy(URL(fileURLWithPath: entry.path), to: external)
+        await target.files.previewLibraryBackup(external)
+        try await waitForLibraryBackup(store)
+        let preview = try XCTUnwrap(store.settings.libraryBackup?.preview)
+        XCTAssertEqual(preview.currentRecordCount, 1)
+        XCTAssertEqual(store.records.map(\.title), ["替换前"])
+        try assertClean(target.staging)
+        try fm.removeItem(at: external)
+        XCTAssertNil(store.sendReturningError(.confirmLibraryRestore(token: preview.token)))
+        try await waitForLibraryBackup(store)
+        XCTAssertNil(store.settings.libraryBackup?.preview)
+        XCTAssertEqual(store.records.map(\.title), ["晨间访谈"])
+        store.shutdown()
+
+        let reopened = HostSessionStore(workspacePath: store.workspacePath, credentials: NativeCredentialsiOS(forceIsolated: true))
+        defer { reopened.shutdown() }
+        XCTAssertNil(reopened.sendReturningError(.searchRecords(query: "晨间")))
+        let hit = try XCTUnwrap(reopened.recordSearch.hits.first)
+        XCTAssertEqual(hit.record.title, "晨间访谈")
+        XCTAssertNil(reopened.sendReturningError(.selectRecord(recordId: hit.record.id)))
+        let path = try XCTUnwrap(reopened.playback.asset?.audioPath)
+        let restoredURL = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        let targetRoot = URL(fileURLWithPath: reopened.workspacePath).resolvingSymlinksInPath()
+        XCTAssertTrue(restoredURL.path.hasPrefix(targetRoot.path + "/"))
+        let audio = try AVAudioFile(forReading: restoredURL)
+        XCTAssertEqual(audio.length, 16_000)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 128))
+        try audio.read(into: buffer, frameCount: 128)
+        XCTAssertEqual(buffer.frameLength, 128)
+    }
+
+    private func waitForLibraryBackup(_ store: HostSessionStore) async throws {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while store.settings.libraryBackup?.busy == true && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+            store.pollTimers(elapsedMs: 25, nowEpochSec: UInt64(Date().timeIntervalSince1970))
+            store.refreshSnapshot()
+        }
+        XCTAssertEqual(store.settings.libraryBackup?.busy, false)
     }
 }

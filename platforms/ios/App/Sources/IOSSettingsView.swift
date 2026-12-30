@@ -176,6 +176,16 @@ struct IOSSettingsView: View {
                     }
                 }
 
+                if store.settings.libraryBackup != nil {
+                    Section {
+                        NavigationLink {
+                            IOSLibraryBackupView(store: store)
+                        } label: {
+                            Label("整库备份与恢复", systemImage: "externaldrive")
+                        }
+                        .accessibilityIdentifier("settings-library-backup")
+                    }
+                }
                 Section("官方模型组合") {
                     IOSModelPresets(store: store, draft: $draft)
                     Text("选择组合会立即切换到云端识别。配置对应服务后点「保存」。用千问转写时，音频会发送给 Qwen。用 DeepSeek 整理时，会发送转写文字。")
@@ -555,5 +565,27 @@ private struct IOSTraceDocument: FileDocument {
     }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         FileWrapper(regularFileWithContents: data)
+    }
+}
+
+struct IOSLibraryBackupView: View {
+    let store: HostSessionStore
+    @Environment(IOSFileActions.self) private var files
+    @State private var export: LibraryBackupSnapshot.Entry?
+
+    var body: some View {
+        ScrollView {
+            LibraryBackupControls(store: store, previewFile: files.previewLibraryBackup) { entry in
+                export = entry
+            }
+            .padding(20)
+        }
+        .navigationTitle("整库备份与恢复")
+        .navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom) { IOSHostErrorBar(store: store) }
+        .sheet(item: $export) { entry in
+            // The system exports a copy. The source is managed by Rust, never by finishExport().
+            IOSFilePicker(urls: [URL(fileURLWithPath: entry.path)]) { _ in export = nil }
+        }
     }
 }

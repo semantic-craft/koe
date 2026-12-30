@@ -12,7 +12,7 @@ use koe_engine::{
 use koe_runtime::{KoeRuntime, RecordQuery};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -234,12 +234,41 @@ fn d3200_finalize_peak_rss() {
         &padded_frame(&REAL_OPUS_20MS_440HZ_PACKET),
     );
     finish(&mut runtime);
-    let id = asset_id(&runtime, COUNT);
-    let wav = recording_assets::audio_path(&dir.0, id).unwrap();
-    let opus = recording_assets::opus_path(&dir.0, id).unwrap();
-    let wav_bytes = fs::metadata(wav).unwrap().len();
-    let opus_bytes = fs::metadata(opus).unwrap().len();
-    assert_eq!(wav_bytes, 44 + u64::from(COUNT) * 1920);
+    // A long offline transfer has one logical timeline. WAV previews for
+    // its physical pieces are now decoded on demand, not during the pull.
+    let snapshot = runtime.snapshot(NOW);
+    assert_eq!(snapshot["recordWindow"]["totalLiveCount"], 1);
+    assert_eq!(snapshot["records"][0]["durationMs"], u64::from(COUNT) * 20);
+    let parts = runtime.query_headers(RecordQuery::All);
+    assert_eq!(parts.len(), 6);
+    let mut wav_bytes = 0;
+    let mut opus_bytes = 0;
+    let mut duration_ms = 0;
+    for part in parts {
+        assert_eq!(part.file_id(), FILE_ID);
+        let id = part.id();
+        let wav = recording_assets::audio_path(&dir.0, id).unwrap();
+        let opus = recording_assets::opus_path(&dir.0, id).unwrap();
+        assert!(!wav.exists());
+        let record = runtime.record(id).unwrap();
+        assert!(recording_assets::ensure_opus_wav_preview(
+            &dir.0,
+            id,
+            &record.aggregate.bookmarks,
+            FACTORY,
+        )
+        .unwrap());
+        let size = fs::metadata(wav).unwrap().len();
+        assert_eq!(
+            size,
+            44 + part.duration_ms() * u64::from(WAV_SAMPLE_RATE) * 2 / 1_000
+        );
+        wav_bytes += size;
+        opus_bytes += fs::metadata(opus).unwrap().len();
+        duration_ms += part.duration_ms();
+    }
+    assert_eq!(duration_ms, u64::from(COUNT) * 20);
+    assert_eq!(wav_bytes, 6 * 44 + u64::from(COUNT) * 1920);
     println!(
         "slices={COUNT} raw_bytes={} wav_bytes={wav_bytes} opus_bytes={opus_bytes}",
         COUNT as usize * OPUS_FRAME_BYTES
@@ -262,10 +291,16 @@ fn capture_recovery_peak_rss() {
         CaptureAsset::recover(&dir.0, "mic-hour").unwrap(),
         Some(3_600_000)
     );
+    // The five trailing bytes contain two complete PCM16 samples and
+    // one torn sample. Recovery keeps both samples and repairs the header.
+    let mut recovered = fs::File::open(path).unwrap();
     assert_eq!(
-        fs::metadata(path).unwrap().len(),
-        44 + u64::from(pcm_bytes) + 5
+        recovered.metadata().unwrap().len(),
+        44 + u64::from(pcm_bytes) + 4
     );
+    let mut header = [0; 44];
+    recovered.read_exact(&mut header).unwrap();
+    assert_eq!(header, OpusWave::wav_header(pcm_bytes + 4));
 }
 
 #[test]

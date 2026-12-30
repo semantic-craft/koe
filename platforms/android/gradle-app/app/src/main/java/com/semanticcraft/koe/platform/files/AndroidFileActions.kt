@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
+import com.semanticcraft.koe.core.HostSnapshot
 import com.semanticcraft.koe.core.KoeLogger
 import com.semanticcraft.koe.core.WorkspaceExportOptions
 import com.semanticcraft.koe.platform.AndroidHostAdapter
@@ -12,6 +13,8 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 class AndroidFileActions(
     private val safIo: SafDocumentIo,
@@ -48,6 +51,9 @@ class AndroidFileActions(
     private var pickerHost: DocumentPickerHost? = null
     private var pendingRequest: PendingPickerRequest? = null
     private var activeIoJobs: Int = 0
+    private val pendingRestoreDirs = mutableSetOf<File>()
+    private val copyingBackup = MutableStateFlow(false)
+    val copyingLibraryBackup = copyingBackup.asStateFlow()
 
     fun attachActivity(host: DocumentPickerHost) {
         synchronized(lock) {
@@ -133,6 +139,92 @@ class AndroidFileActions(
         synchronized(lock) {
             boundStore = null
             pendingRequest = null
+        }
+        releaseFinishedRestoreFiles()
+    }
+
+    override fun onSnapshotChanged(snapshot: HostSnapshot) {
+        if (snapshot.libraryBackup?.busy != true) releaseFinishedRestoreFiles()
+    }
+
+    private fun releaseFinishedRestoreFiles() {
+        val finished = synchronized(lock) {
+            if (pendingRestoreDirs.isEmpty() || boundStore?.settings?.value?.libraryBackup?.busy == true) return
+            pendingRestoreDirs.toList().also { pendingRestoreDirs.clear() }
+        }
+        submitIoJob { finished.forEach(File::deleteRecursively) }
+    }
+
+    fun saveLibraryBackup(store: HostSessionStore, id: String, target: Uri) {
+        copyBackup(store) {
+            val entry = store.settings.value.libraryBackup?.entries?.singleOrNull { it.id == id }
+            val source = entry?.let { File(it.path) }
+            if (source == null || !source.isAbsolute || !source.isFile || !copyFileToUri(source, target)) {
+                safIo.deleteDocumentBestEffort(target)
+                reportErrorIfBound(store, if (entry == null) "这份备份已不在清单中。" else ERROR_WRITE_FAILED)
+            }
+        }
+    }
+
+    fun previewLibraryBackup(store: HostSessionStore, uri: Uri) {
+        copyBackup(store) {
+            val name = runSafIo("backup_name") { safIo.queryDisplayName(uri) }
+            if (name?.endsWith(".koebackup", ignoreCase = true) != true) {
+                reportErrorIfBound(store, "请选择 .koebackup 备份文件。")
+                return@copyBackup
+            }
+            var staged: StageImportResult.Success? = null
+            var retained = false
+            try {
+                val copied = runSafIo("backup_stage") {
+                    safIo.openInputStream(uri)?.use { stream ->
+                        staged = stageInputStreamToFile(
+                            stream, importStagingRoot, "restore.koebackup", maxBytes = Long.MAX_VALUE,
+                        ) as? StageImportResult.Success
+                        staged
+                    }
+                }
+                if (copied == null) {
+                    reportErrorIfBound(store, ERROR_READ_FAILED)
+                    return@copyBackup
+                }
+                // Large SAF transfers may outlast an idle window and overlap a scheduled backup.
+                if (!canCopyBackup(store)) return@copyBackup
+                val error = store.sendReturningError(HostCommand.PreviewLibraryRestore(copied.file.absolutePath))
+                // Rust consumes this file asynchronously and owns its own copy once the preview is ready.
+                synchronized(lock) {
+                    if (boundStore === store && store.settings.value.libraryBackup?.busy == true) {
+                        pendingRestoreDirs.add(copied.runDir)
+                        retained = true
+                    }
+                }
+                if (error != null) reportErrorIfBound(store, error)
+            } finally {
+                if (!retained) staged?.runDir?.deleteRecursively()
+            }
+        }
+    }
+
+    private fun canCopyBackup(store: HostSessionStore): Boolean {
+        if (!isStoreBound(store)) return false
+        val backup = store.settings.value.libraryBackup
+        if (backup != null && !backup.busy && backup.preview == null) return true
+        reportErrorIfBound(store, "备份状态已变化，请稍后重试。")
+        return false
+    }
+
+    private fun copyBackup(store: HostSessionStore, block: () -> Unit) {
+        if (!copyingBackup.compareAndSet(false, true)) return
+        val submitted = submitIoJob {
+            try {
+                if (canCopyBackup(store)) block()
+            } finally {
+                copyingBackup.value = false
+            }
+        }
+        if (!submitted) {
+            copyingBackup.value = false
+            reportErrorIfBound(store, "无法启动备份文件复制，请稍后重试。")
         }
     }
 
@@ -449,7 +541,7 @@ class AndroidFileActions(
         }
     }
 
-    private fun submitIoJob(block: () -> Unit) {
+    private fun submitIoJob(block: () -> Unit): Boolean {
         synchronized(lock) {
             activeIoJobs += 1
         }
@@ -463,11 +555,13 @@ class AndroidFileActions(
                     }
                 }
             }
+            return true
         } catch (error: Throwable) {
             KoeLogger.e("KoeFiles", "submit_io_job", "SAF I/O executor failed", error.javaClass.simpleName, error)
             synchronized(lock) {
                 activeIoJobs = (activeIoJobs - 1).coerceAtLeast(0)
             }
+            return false
         }
     }
 

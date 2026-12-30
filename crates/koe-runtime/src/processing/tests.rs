@@ -1,4 +1,4 @@
-use super::asr_route::BatchAsrRoute;
+use super::cloud_asr::{resolve_batch_asr_route, BatchAsrRoute};
 use super::*;
 use koe_client_providers::AsrTransportMode;
 use koe_engine::product::{
@@ -87,7 +87,7 @@ fn cloud_transcription_transient_store_error_is_retryable_and_stays_queued() {
                 skip_atomic_renames,
                 "transient store rename fault",
             );
-            let err = runtime.try_start_transcription(&id).unwrap_err();
+            let err = runtime.try_start_transcription(&id, false).unwrap_err();
             assert!(
                 matches!(err, StartError::Storage(StoreError::Io(_))),
                 "{label}: expected StartError::Storage(StoreError::Io), got {}",

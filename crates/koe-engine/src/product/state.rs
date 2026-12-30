@@ -104,6 +104,7 @@ impl ProductWorkspace {
             live_summary,
             content_revision,
             minutes_revision,
+            writing,
             highlighted_segments,
             capture_lanes,
             all_day,
@@ -127,6 +128,7 @@ impl ProductWorkspace {
                 final_keys,
                 completed_request,
             })?;
+            record.writing = writing;
             record.restore_live_summary(live_summary)?;
             record.mode = if all_day.is_some() {
                 RecordMode::AllDay
@@ -480,6 +482,7 @@ mod tests {
                 PersistedProductRecord {
                     aggregate: rec.aggregate,
                     minutes_json,
+                    writing: rec.writing,
                     title: rec.title,
                     origin: rec.origin,
                     mode: rec.mode,

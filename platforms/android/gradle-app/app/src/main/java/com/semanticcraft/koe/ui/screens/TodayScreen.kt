@@ -2,6 +2,7 @@ package com.semanticcraft.koe.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,10 +23,13 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Summarize
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -48,6 +52,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -61,6 +66,7 @@ import com.semanticcraft.koe.core.HostSection
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.ModePickerCardSnapshot
 import com.semanticcraft.koe.core.ModePickerSnapshot
+import com.semanticcraft.koe.core.TimeLabel
 import com.semanticcraft.koe.core.TodaySlice
 import com.semanticcraft.koe.ui.components.KoeBadge
 import com.semanticcraft.koe.ui.components.KoeCard
@@ -77,6 +83,7 @@ import kotlinx.coroutines.launch
 fun TodayScreen(
     store: HostSessionStore,
     onOpenWorkspace: (AndroidModeWorkspaceRoute) -> Unit,
+    onOpenRecording: (String, HostCommand) -> Unit,
     modifier: Modifier = Modifier,
     onOpenCaptureSource: () -> Unit = {},
     onOpenDevice: () -> Unit = {},
@@ -97,6 +104,12 @@ fun TodayScreen(
             DjiImportShortcut(onOpenDevice)
         }
 
+        if (today.resumeListening != null || today.pendingQueue.items.isNotEmpty()) {
+            item(key = "today-recordings") {
+                TodayRecordings(today, onOpenRecording)
+            }
+        }
+
         item(key = "quick-note-card") {
             QuickNoteComposer(store)
         }
@@ -108,6 +121,106 @@ fun TodayScreen(
                 onEnterWorkspace = { onOpenWorkspace(workspaceRouteFor(card.id)) },
             )
         }
+    }
+}
+
+@Composable
+private fun TodayRecordings(today: TodaySlice, onOpen: (String, HostCommand) -> Unit) {
+    val colors = KoeTheme.colors
+    val queue = today.pendingQueue
+    val items = queue.items.take(20)
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    KoeCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
+        today.resumeListening?.let { resume ->
+            val position = TimeLabel.duration(resume.positionMs)
+            val duration = TimeLabel.duration(resume.durationMs)
+            RecordingShortcut(
+                title = resume.title,
+                subtitle = "继续回听 · $position / $duration",
+                icon = Icons.Outlined.Headphones,
+                onClick = { onOpen(resume.recordId, HostCommand.ResumeListening(resume.recordId)) },
+            )
+            if (items.isNotEmpty()) HorizontalDivider(color = colors.border)
+        }
+        if (items.isNotEmpty()) {
+            val canExpand = items.size > 1
+            val toggle = if (!canExpand) Modifier else Modifier
+                .clickable(role = Role.Button, onClickLabel = if (expanded) "收起" else "展开") { expanded = !expanded }
+                .heightIn(min = 48.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth().then(toggle),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "待处理录音 ${queue.totalCount} 条",
+                    color = colors.textPrimary,
+                    fontSize = KoeFontSizes.sm,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                if (canExpand) {
+                    Text(
+                        text = when {
+                            expanded -> "收起"
+                            queue.totalCount > items.size -> "展开前 ${items.size} 条"
+                            else -> "展开"
+                        },
+                        color = colors.textSecondary,
+                        fontSize = KoeFontSizes.xs,
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            val visibleItems = if (expanded) items else items.take(1)
+            visibleItems.forEach { item ->
+                RecordingShortcut(
+                    title = item.title,
+                    subtitle = item.reason,
+                    icon = if (item.action == "transcribe") Icons.Outlined.GraphicEq else Icons.Outlined.Summarize,
+                    onClick = { onOpen(item.recordId, HostCommand.OpenPending(item.recordId)) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecordingShortcut(title: String, subtitle: String, icon: ImageVector, onClick: () -> Unit) {
+    val colors = KoeTheme.colors
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick).heightIn(min = 48.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, contentDescription = null, tint = colors.accent, modifier = Modifier.size(20.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                color = colors.textPrimary,
+                fontSize = KoeFontSizes.sm,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = subtitle,
+                color = colors.textSecondary,
+                fontSize = KoeFontSizes.xs,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+            )
+        }
+        Icon(
+            imageVector = Icons.AutoMirrored.Outlined.ArrowForward,
+            contentDescription = null,
+            tint = colors.textSecondary,
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 

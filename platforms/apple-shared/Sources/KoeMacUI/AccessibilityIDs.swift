@@ -313,6 +313,9 @@ public enum KoeAccessibilityID {
     }
 
     public enum RecordDetail {
+        public static let reviewWritingButton = "koe.record-detail.review-writing"
+        public static let processPendingButton = "koe.record-detail.process-pending"
+        public static let nextPendingButton = "koe.record-detail.next-pending"
         public static let nextStepsButton = "koe.record-detail.next-steps"
         public static let chapterButton = "koe.record-detail.chapter"
         public static let citationButton = "koe.record-detail.citation"
@@ -812,6 +815,9 @@ public enum KoeAccessibilityID {
         Records.projectPickerField,
         Records.projectPickerSubmitButton,
         Records.projectPickerClearButton,
+        RecordDetail.nextPendingButton,
+        RecordDetail.processPendingButton,
+        RecordDetail.reviewWritingButton,
         RecordDetail.nextStepsButton,
         RecordDetail.chapterButton,
         RecordDetail.citationButton,

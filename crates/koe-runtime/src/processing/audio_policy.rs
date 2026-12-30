@@ -1,14 +1,53 @@
-use super::{is_free_local_speech_engine, StartError};
-use crate::host::platform::HostPlatformKind;
+use super::{is_free_local_speech_engine, ProcessingHub, StartError};
+use crate::host::platform::{HostPlatformKind, HostPlatformProfile};
 use crate::{KoeRuntime, SpeechEngine};
-use koe_client_services::product_store::RecordHeader;
+use koe_client_services::product_store::{ProductStore, RecordHeader};
 use koe_engine::audio::silence_squeeze::SilenceSqueezePlan;
 use koe_engine::product::{AnalysisStage, MeetingAudioPolicy};
 
 const ANDROID_LOCAL_ONLY: &str = "音频只留本机，云端转写已关闭。如需云端转写，请在设置的「语音识别」中配置服务，并开启「允许将录音音频上传到云端」。";
 const LOCAL_ASR_UNAVAILABLE: &str = "音频只留本机；请在语音设置选择 Apple 或已下载的本机模型。文字纪要与问答仍可使用已配置的文字服务。";
 
+fn supports_file_engine(platform: &HostPlatformProfile, engine: &SpeechEngine) -> bool {
+    match engine {
+        SpeechEngine::AppleSpeech => platform.supports_native_speech,
+        SpeechEngine::Downloaded(_) => {
+            cfg!(feature = "offline-speech") && platform.kind == HostPlatformKind::Macos
+        }
+        SpeechEngine::Cloud => true,
+    }
+}
+
+impl ProcessingHub {
+    // Recovery runs before the host identifies itself. An unavailable bound engine
+    // must not reserve a queue slot or silently fall back to a paid service.
+    pub(super) fn release_unsupported_retries(
+        &mut self,
+        store: &ProductStore,
+        platform: &HostPlatformProfile,
+    ) {
+        let configured = &store.state().provider.speech_engine;
+        self.auto_transcribe.retain(|id| {
+            store.record_header(id).is_some_and(|record| {
+                let bound = crate::speech::record_effective_speech_engine(record, configured);
+                supports_file_engine(platform, bound)
+            })
+        });
+    }
+}
+
 impl KoeRuntime {
+    // A transferred interruption retains its engine. Only a user's explicit
+    // retry may switch engines, and only if this host cannot run the old one.
+    // Temporary unavailability (busy, loading, permissions) is not a switch.
+    pub(crate) fn retry_engine_override(&self, record: &RecordHeader) -> Option<&SpeechEngine> {
+        let configured = &self.store.state().provider.speech_engine;
+        let bound = crate::speech::record_effective_speech_engine(record, configured);
+        (!supports_file_engine(&self.platform, bound)
+            && supports_file_engine(&self.platform, configured))
+        .then_some(configured)
+    }
+
     pub(crate) fn ensure_meeting_audio_upload(&self) -> Result<(), String> {
         if self.store.requires_reopen() {
             return Err("工作区保存结果尚未确认，请退出并重新打开 Koe。".into());

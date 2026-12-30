@@ -110,9 +110,12 @@ impl KoeRuntime {
             self.selection.detach_records(removed_ids, |id| {
                 store.record_header(id).is_some_and(RecordHeader::is_live)
             });
-            let purged_bean_ids = store.state().purged_bean_file_ids;
-            self.device.retain_custody_receipts(purged_bean_ids);
-            self.device.discard_purged_pulls(store);
+            if let Err(error) = self
+                .device
+                .discard_purged_pulls(&self.root, store, removed_ids)
+            {
+                self.set_error(error);
+            }
             self.selection
                 .location
                 .record

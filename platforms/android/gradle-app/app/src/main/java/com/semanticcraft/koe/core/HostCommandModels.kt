@@ -28,6 +28,9 @@ sealed interface HostCommand {
             Back -> "back"
             ClearError -> "clear_error"
             is SelectRecord -> "select_record"
+            is OpenPending -> "open_pending"
+            is NextPending -> "next_pending"
+            is ResumeListening -> "resume_listening"
             is OpenSource -> "open_source"
             is OpenVoiceSource -> "open_voice_source"
             is ConfigureDji -> "configure_dji"
@@ -71,6 +74,8 @@ sealed interface HostCommand {
             is Ask -> "ask"
             is Transcribe -> "transcribe"
             is Summarize -> "summarize"
+            is EditOrganizedText -> "edit_organized_text"
+            is ReviewSummary -> "review_summary"
             is Playback -> "playback"
             is SelectPlaybackLane -> "select_playback_lane"
             is SetPlaybackRate -> "set_playback_rate"
@@ -92,6 +97,7 @@ sealed interface HostCommand {
             is DeviceDownload -> "device_download"
             DeviceDownloadAll -> "device_download_all"
             is SetBleAutoConnect -> "set_ble_auto_connect"
+            is SetBeanAutoDownload -> "set_bean_auto_download"
             is ConfigureSpeech -> "configure_speech"
             is PrepareSpeechModel -> "prepare_speech_model"
             CancelSpeechModel -> "cancel_speech_model"
@@ -101,6 +107,12 @@ sealed interface HostCommand {
             is ClearProviderCredential -> "clear_provider_credential"
             CheckAppUpdate -> "check_app_update"
             is SetLocalAudioRetentionDays -> "set_local_audio_retention_days"
+            is ConfigureLibraryBackup -> "configure_library_backup"
+            CreateLibraryBackup -> "create_library_backup"
+            is DeleteLibraryBackup -> "delete_library_backup"
+            is PreviewLibraryRestore -> "preview_library_restore"
+            CancelLibraryRestore -> "cancel_library_restore"
+            is ConfirmLibraryRestore -> "confirm_library_restore"
             is ConfigureInboxSync -> "configure_inbox_sync"
             PollInboxSync -> "poll_inbox_sync"
             is AckInboxOutboxExport -> "ack_inbox_outbox_export"
@@ -110,7 +122,18 @@ sealed interface HostCommand {
     @Serializable @SerialName("back") data object Back : HostCommand
     @Serializable @SerialName("clear_error") data object ClearError : HostCommand
 
+    @Serializable @SerialName("configure_library_backup")
+    data class ConfigureLibraryBackup(val intervalDays: Int, val keepCount: Int, val includeAudio: Boolean) : HostCommand
+    @Serializable @SerialName("create_library_backup") data object CreateLibraryBackup : HostCommand
+    @Serializable @SerialName("delete_library_backup") data class DeleteLibraryBackup(val id: String) : HostCommand
+    @Serializable @SerialName("preview_library_restore") data class PreviewLibraryRestore(val path: String) : HostCommand
+    @Serializable @SerialName("cancel_library_restore") data object CancelLibraryRestore : HostCommand
+    @Serializable @SerialName("confirm_library_restore") data class ConfirmLibraryRestore(val token: String) : HostCommand
+
     @Serializable @SerialName("select_record") data class SelectRecord(val recordId: String) : HostCommand
+    @Serializable @SerialName("open_pending") data class OpenPending(val recordId: String) : HostCommand
+    @Serializable @SerialName("next_pending") data class NextPending(val recordId: String) : HostCommand
+    @Serializable @SerialName("resume_listening") data class ResumeListening(val recordId: String) : HostCommand
     @Serializable @SerialName("open_voice_source")
     data class OpenVoiceSource(
         val recordId: String,
@@ -221,6 +244,21 @@ sealed interface HostCommand {
     data class Ask(val question: String, val scope: String, val recordId: String? = null) : HostCommand
     @Serializable @SerialName("transcribe") data class Transcribe(val recordId: String) : HostCommand
     @Serializable @SerialName("summarize") data class Summarize(val recordId: String) : HostCommand
+    @Serializable @SerialName("edit_organized_text")
+    data class EditOrganizedText(
+        val recordId: String,
+        val inputVersion: Long,
+        val revision: Long,
+        val text: String,
+    ) : HostCommand
+    @Serializable @SerialName("review_summary")
+    data class ReviewSummary(
+        val recordId: String,
+        val inputVersion: Long,
+        val draftId: Long,
+        val accept: Boolean,
+        val acceptedChangeIds: List<String>,
+    ) : HostCommand
 
     @Serializable @SerialName("playback") data class Playback(val isPlaying: Boolean) : HostCommand
     @Serializable @SerialName("select_playback_lane") data class SelectPlaybackLane(val lane: String) : HostCommand
@@ -259,6 +297,7 @@ sealed interface HostCommand {
     }
     @Serializable @SerialName("device_download_all") data object DeviceDownloadAll : HostCommand
     @Serializable @SerialName("set_ble_auto_connect") data class SetBleAutoConnect(val enabled: Boolean) : HostCommand
+    @Serializable @SerialName("set_bean_auto_download") data class SetBeanAutoDownload(val enabled: Boolean) : HostCommand
 
     @Serializable @SerialName("configure_speech")
     data class ConfigureSpeech(val engine: String, val modelId: String? = null) : HostCommand

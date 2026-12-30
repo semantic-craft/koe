@@ -3,8 +3,10 @@ use std::collections::{BTreeSet, HashSet};
 use crate::host::selection::MIN_RECORD_WINDOW_FLOOR;
 use crate::projection::LiveRecordRowDto;
 use crate::{KoeRuntime, RecordHeader, RecordQuery};
-use koe_client_services::product_store::{ProductStore, VoiceNoteSummary};
-use koe_engine::context::SearchFilter;
+use koe_client_services::product_store::{
+    ProductStore, RecordSearchCategory, RecordSearchMatch, VoiceNoteSummary,
+};
+use koe_engine::context::{tokenize_for_query, SearchFilter};
 use koe_engine::product::{RecordMode, SearchScope};
 use serde::Serialize;
 
@@ -34,6 +36,7 @@ pub(super) struct RecordSearchDto<'a> {
 #[serde(rename_all = "camelCase")]
 pub(super) struct RecordSearchHitDto<'a> {
     record: LiveRecordRowDto<'a>,
+    category: RecordSearchCategory,
     matched_segment_id: Option<String>,
     snippet: String,
     start_ms: Option<u64>,
@@ -153,11 +156,51 @@ fn truncate_snippet(text: &str, max_chars: usize) -> String {
     }
 }
 
-impl KoeRuntime {
-    pub(super) fn entry_id<'a>(&'a self, id: &'a str) -> &'a str {
-        self.store.voice_note_entry_id(id).unwrap_or(id)
+// Leave enough context on both sides of a matching term, including near
+// the end of a long utterance. Stems are useful when "planning" found "planned".
+fn search_snippet(text: &str, lower_query: &str) -> String {
+    let text = text.trim();
+    let len = text.chars().count();
+    if len <= MAX_SEARCH_SNIPPET_CHARS {
+        return text.to_owned();
     }
+    let folded = text.to_lowercase();
+    let found = folded
+        .find(lower_query)
+        .map(|pos| (pos, lower_query.chars().count()))
+        .or_else(|| {
+            tokenize_for_query(lower_query)
+                .into_iter()
+                .filter_map(|term| folded.find(&term).map(|pos| (pos, term.chars().count())))
+                .max_by_key(|&(_, width)| width)
+        });
+    let Some((pos, width)) = found else {
+        return truncate_snippet(text, MAX_SEARCH_SNIPPET_CHARS);
+    };
+    let mut bytes = 0;
+    let at = text
+        .chars()
+        .take_while(|c| {
+            bytes += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            bytes <= pos
+        })
+        .count();
+    let available = MAX_SEARCH_SNIPPET_CHARS - 2;
+    let start = at
+        .saturating_sub(available.saturating_sub(width) / 2)
+        .min(len - available);
+    if start == 0 {
+        return truncate_snippet(text, MAX_SEARCH_SNIPPET_CHARS);
+    }
+    let mut snippet = String::from("…");
+    snippet.extend(text.chars().skip(start).take(available));
+    if start + available < len {
+        snippet.push('…');
+    }
+    snippet
+}
 
+impl KoeRuntime {
     pub(crate) fn live_entries(&self) -> impl Iterator<Item = &RecordHeader> {
         let mut seen = HashSet::new();
         self.store
@@ -198,30 +241,6 @@ impl KoeRuntime {
         } else {
             record.duration_ms()
         }
-    }
-
-    pub(super) fn is_partial_record(&self, record: &RecordHeader) -> bool {
-        self.store.voice_note_for_record(record.id()).is_some_and(|note| {
-            !matches!(note.members.as_slice(), [m] if m.start_ms == 0 && m.end_ms == note.source_duration_ms)
-        })
-    }
-
-    // Keep this threshold aligned with the single-record path in processing.
-    // A correction can also create a one-member ledger for a short note. Its local
-    // minutes remain authoritative until a whole edition is published.
-    pub(super) fn requires_whole_note(&self, record: &RecordHeader) -> bool {
-        self.is_partial_record(record)
-            || self.store.voice_note_for_record(record.id())
-                .is_some_and(|note| note.source_duration_ms > 600_000)
-    }
-
-    pub(super) fn edition_preview(&self, record: &RecordHeader) -> Option<VoiceNoteSummary> {
-        let entry = self.store.voice_note_entry_id(record.id())?;
-        self.store.voice_note_summary(entry).ok().flatten()
-    }
-
-    pub(super) fn uses_voice_note_edition(&self, record: &RecordHeader) -> bool {
-        self.requires_whole_note(record) || self.edition_preview(record).is_some()
     }
 
     pub(super) fn current_minutes_summary(
@@ -383,6 +402,37 @@ impl KoeRuntime {
         (rows, record_window, record_search)
     }
 
+    // These fields are intentionally outside the sentence index. Match them
+    // once per logical recording, without attributing a hand edit to a source.
+    fn matched_writing(
+        &self,
+        entry: &RecordHeader,
+        lower: &str,
+        filter: &SearchFilter,
+    ) -> Option<RecordSearchMatch> {
+        if lower.is_empty() || filter.normalized_speaker().is_some() {
+            return None;
+        }
+        if let Some(text) = self
+            .store
+            .edited_writing(entry.id())
+            .filter(|text| text.to_lowercase().contains(lower))
+        {
+            return Some(RecordSearchMatch {
+                record_id: entry.id().to_owned(),
+                category: RecordSearchCategory::Summary,
+                text,
+                segment: None,
+            });
+        }
+        if !entry.has_minutes() || entry.is_minutes_stale() || self.requires_whole_note(entry) {
+            return None;
+        }
+        self.store
+            .search_local_summary(entry, lower, filter)
+            .filter(|_| self.edition_preview(entry).is_none())
+    }
+
     fn project_record_search<'a>(
         &'a self,
         live_record_id: Option<&str>,
@@ -424,22 +474,19 @@ impl KoeRuntime {
         }
         let clean_query = terms.join(" ");
         let filter = parsed_filter;
-        let evidence = if terms.is_empty() && filter.normalized_speaker().is_none() {
-            Vec::new()
-        } else {
-            self.store
-                .search_records_grouped_filtered(&clean_query, &filter, limit)
-                .unwrap_or_default()
-        };
+        let query_lower = clean_query.to_lowercase();
+        let matches = self
+            .store
+            .search_record_fields_filtered(&clean_query, &filter, limit);
 
         let mut seen: HashSet<&'a str> = HashSet::with_capacity(limit);
         let mut hits: Vec<RecordSearchHitDto<'a>> = Vec::with_capacity(limit);
         let mut total_hits = 0usize;
 
-        for item in evidence {
+        for item in matches {
             let Some(header) = self
                 .store
-                .record_header(&item.source.record_id)
+                .record_header(&item.record_id)
                 .filter(|record| record.is_live())
             else {
                 continue;
@@ -452,31 +499,40 @@ impl KoeRuntime {
             }
             total_hits += 1;
             if hits.len() < limit {
-                let mut record = self.entry_row_dto(entry, live_record_id, live_duration_ms);
-                // Hosts open the local segment with this physical id, even on a whole-note row.
-                record.id = header.id();
-                let start_ms = match self.store.voice_note_for_record(header.id()) {
-                    Some(note) => note
-                        .members
-                        .iter()
-                        .find(|m| m.record_id == header.id())
-                        .and_then(|m| {
-                            m.start_ms
-                                .checked_add(item.start_ms)
-                                .filter(|ms| *ms < m.end_ms)
-                        }),
-                    None => Some(item.start_ms),
+                // A token from an utterance can match a much longer query.
+                // Prefer a verbatim match in visible prose to this partial hit.
+                let item = if item.text.to_lowercase().contains(&query_lower) {
+                    item
+                } else {
+                    self.matched_writing(entry, &query_lower, &filter)
+                        .unwrap_or(item)
                 };
+                let mut record = self.entry_row_dto(entry, live_record_id, live_duration_ms);
+                // Hosts open local segment IDs with the physical file. A field
+                // without a unique citation opens the logical recording instead.
+                if item.segment.is_some() {
+                    record.id = header.id();
+                }
+                let start_ms = item.segment.and_then(|(_, start)| start).and_then(|ms| {
+                    let Some(note) = self.store.voice_note_for_record(header.id()) else {
+                        return Some(ms);
+                    };
+                    let member = note.members.iter().find(|m| m.record_id == header.id())?;
+                    member
+                        .start_ms
+                        .checked_add(ms)
+                        .filter(|t| *t < member.end_ms)
+                });
                 hits.push(RecordSearchHitDto {
                     record,
-                    matched_segment_id: Some(item.source.segment_id.to_string()),
-                    snippet: truncate_snippet(&item.quote, MAX_SEARCH_SNIPPET_CHARS),
+                    category: item.category,
+                    matched_segment_id: item.segment.map(|(id, _)| id.to_string()),
+                    snippet: search_snippet(&item.text, &query_lower),
                     start_ms,
                 });
             }
         }
 
-        let query_lower = clean_query.to_lowercase();
         let mode_only_filter =
             terms.is_empty() && filter.normalized_speaker().is_none() && filter.mode.is_some();
         let allow_metadata_fallback =
@@ -490,34 +546,40 @@ impl KoeRuntime {
                     continue;
                 }
             }
-            if !mode_only_filter {
-                let title_match = header.title().to_lowercase().contains(&query_lower);
-                let project_match = header
-                    .project()
-                    .is_some_and(|project| project.to_lowercase().contains(&query_lower));
-                if !title_match && !project_match {
-                    continue;
-                }
-            }
             let Some(entry) = self.store.record_header(self.entry_id(header.id())) else {
                 continue;
             };
-            if !seen.insert(entry.id()) {
+            if seen.contains(entry.id()) {
                 continue;
             }
+            let mut segment = None;
+            let (category, text) = if mode_only_filter {
+                (
+                    RecordSearchCategory::Mode,
+                    header.mode().label_zh().to_owned(),
+                )
+            } else if header.title().to_lowercase().contains(&query_lower) {
+                (RecordSearchCategory::Title, header.title().to_owned())
+            } else if let Some(project) = header
+                .project()
+                .filter(|p| p.to_lowercase().contains(&query_lower))
+            {
+                (RecordSearchCategory::Project, project.to_owned())
+            } else if let Some(hit) = self.matched_writing(entry, &query_lower, &filter) {
+                segment = hit.segment;
+                (hit.category, hit.text)
+            } else {
+                continue;
+            };
+            seen.insert(entry.id());
             total_hits += 1;
             if hits.len() < limit {
-                let row = self.entry_row_dto(entry, live_record_id, live_duration_ms);
-                let snippet = if row.preview_text().is_empty() {
-                    truncate_snippet(entry.title(), MAX_SEARCH_SNIPPET_CHARS)
-                } else {
-                    truncate_snippet(row.preview_text(), MAX_SEARCH_SNIPPET_CHARS)
-                };
                 hits.push(RecordSearchHitDto {
-                    record: row,
-                    matched_segment_id: None,
-                    snippet,
-                    start_ms: None,
+                    record: self.entry_row_dto(entry, live_record_id, live_duration_ms),
+                    category,
+                    matched_segment_id: segment.map(|(id, _)| id.to_string()),
+                    snippet: search_snippet(&text, &query_lower),
+                    start_ms: segment.and_then(|(_, ms)| ms),
                 });
             }
         }

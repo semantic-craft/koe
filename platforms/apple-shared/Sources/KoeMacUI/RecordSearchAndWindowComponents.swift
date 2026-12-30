@@ -53,18 +53,23 @@ struct RecordSearchHitRow: View {
                         .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: 7))
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(record.title)
-                            .font(.system(size: AppFontSizes.sm, weight: .medium))
-                            .foregroundStyle(AppColors.textPrimary)
-                            .lineLimit(1)
+                        HStack(spacing: AppSpacing.sm) {
+                            if let category = hit.categoryLabel {
+                                KoeBadge(category, tint: AppColors.textSecondary)
+                            }
+                            Text(record.title)
+                                .font(.system(size: AppFontSizes.sm, weight: .medium))
+                                .foregroundStyle(AppColors.textPrimary)
+                                .lineLimit(1)
+                        }
 
-                        if !hit.snippet.isEmpty {
+                        if let snippet = hit.visibleSnippet {
                             HStack(alignment: .top, spacing: 8) {
                                 RoundedRectangle(cornerRadius: 1.5)
                                     .fill(AppColors.accent.opacity(0.45))
                                     .frame(width: 3)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(hit.snippet)
+                                    Text(snippet)
                                         .font(.system(size: AppFontSizes.xs))
                                         .foregroundStyle(AppColors.textSecondary)
                                         .lineLimit(2)

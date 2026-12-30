@@ -1220,6 +1220,92 @@
     }
 
     #[test]
+    fn catalog_retry_does_not_publish_a_late_tail_as_page_zero() {
+        let page: Vec<_> = (1..=10).map(|id| (id, 800, Some(500))).collect();
+        let first = build_1b0e_page_with_tail(10, &page, None, None);
+        let tail = build_1b0e_page_with_tail(1, &[(11, 800, Some(500))], None, None);
+        for late in [
+            tail.clone(),
+            build_1b0e_page_with_tail(0, &[], None, None),
+            build_1b0e_page_with_tail(1, &page[..1], None, None),
+        ] {
+            let mut session = TransportSession::new();
+            session.request_full_catalog_at(100);
+            let start = session.ingest_ble_chunk(&first, 100);
+            assert_eq!(
+                start.outbound_tx_frames,
+                [DeviceCommands::list_files_with_end_time(1)]
+            );
+            let retry = session.poll_timers(3_000, 103);
+            assert_eq!(
+                retry.outbound_tx_frames,
+                [DeviceCommands::list_files_with_end_time(0)]
+            );
+            let stale = session.ingest_ble_chunk(&late, 103);
+            assert_eq!(stale.completed_catalog, None);
+            assert!(!session.has_complete_catalog());
+            assert_eq!(session.iter_catalog().count(), 10);
+
+            let refreshed = session.ingest_ble_chunk(&first, 104);
+            assert_eq!(
+                refreshed.outbound_tx_frames,
+                [DeviceCommands::list_files_with_end_time(1)]
+            );
+            let complete = session.ingest_ble_chunk(&tail, 105);
+            assert_eq!(complete.completed_catalog, Some((1..=11).collect()));
+            assert!(session.has_complete_catalog());
+        }
+    }
+
+    #[test]
+    fn bean_identity_late_duplicate_tail_after_a_retried_catalog_is_not_a_new_listing() {
+        let mut session = TransportSession::new();
+        let first = build_1b0e_page_with_tail(
+            10,
+            &(1..=10).map(|id| (id, 800, Some(500))).collect::<Vec<_>>(),
+            None,
+            None,
+        );
+        let tail = build_1b0e_page_with_tail(1, &[(11, 800, Some(500))], None, None);
+        session.request_full_catalog_at(100);
+        session.ingest_ble_chunk(&first, 100);
+        session.poll_timers(3_000, 103);
+        session.ingest_ble_chunk(&first, 104);
+        let listed = session.ingest_ble_chunk(&tail, 105);
+        assert_eq!(listed.completed_catalog, Some((1..=11).collect()));
+        let duplicate = session.ingest_ble_chunk(&tail, 105);
+        assert!(!duplicate.catalog_updated);
+        assert_eq!(duplicate.completed_catalog, None);
+        assert_eq!(session.iter_catalog().count(), 11);
+        session.request_full_catalog_at(106);
+        assert_eq!(
+            session.ingest_ble_chunk(&tail, 107).completed_catalog,
+            Some(vec![11])
+        );
+    }
+
+    #[test]
+    fn catalog_retry_can_confirm_a_changed_single_page_after_a_lost_tail() {
+        let mut session = TransportSession::new();
+        let page: Vec<_> = (1..=10).map(|id| (id, 800, Some(500))).collect();
+        let first = build_1b0e_page_with_tail(10, &page, None, None);
+        let fresh = build_1b0e_page_with_tail(1, &[(15, 800, Some(501))], None, None);
+        session.request_full_catalog_at(100);
+        session.ingest_ble_chunk(&first, 100);
+        session.poll_timers(3_000, 103);
+        assert_eq!(session.ingest_ble_chunk(&fresh, 104).completed_catalog, None);
+        let retry = session.poll_timers(3_000, 107);
+        assert_eq!(
+            retry.outbound_tx_frames,
+            [DeviceCommands::list_files_with_end_time(0)]
+        );
+        assert_eq!(
+            session.ingest_ble_chunk(&fresh, 108).completed_catalog,
+            Some(vec![15])
+        );
+    }
+
+    #[test]
     fn duplicate_page0_and_1882_ack_do_not_abort_multi_page_pagination() {
         let mut session = TransportSession::new();
         let sk = [0x42u8; 32];

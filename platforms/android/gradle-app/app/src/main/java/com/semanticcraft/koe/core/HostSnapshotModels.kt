@@ -20,6 +20,8 @@ object HostJson {
 object TimeLabel {
     private val dateFormatter: DateTimeFormatter =
         DateTimeFormatter.ofPattern("M月d日 HH:mm", Locale.CHINA)
+    private val timestampFormatter: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("uuuu年M月d日 HH:mm:ss", Locale.CHINA)
     private val hourMinuteFormatter: DateTimeFormatter =
         DateTimeFormatter.ofPattern("HH:mm", Locale.US)
 
@@ -32,6 +34,9 @@ object TimeLabel {
 
     fun date(seconds: Long, zoneId: ZoneId = ZoneId.systemDefault()): String =
         Instant.ofEpochSecond(seconds).atZone(zoneId).format(dateFormatter)
+
+    fun timestamp(seconds: Long, zoneId: ZoneId = ZoneId.systemDefault()): String =
+        Instant.ofEpochSecond(seconds).atZone(zoneId).format(timestampFormatter)
 
     fun hourMinute(seconds: Long, zoneId: ZoneId = ZoneId.systemDefault()): String =
         Instant.ofEpochSecond(seconds).atZone(zoneId).format(hourMinuteFormatter)
@@ -237,6 +242,31 @@ data class RecordSearchHitSnapshot(
     val matchedSegmentId: String? = null,
     val snippet: String = "",
     val startMs: Long? = null,
+    val category: String? = null,
+)
+
+@Serializable
+data class PendingRecordingSnapshot(
+    val recordId: String,
+    val title: String,
+    val reason: String,
+    val action: String,
+)
+
+@Serializable
+data class PendingQueueSnapshot(
+    val totalCount: Int = 0,
+    val items: List<PendingRecordingSnapshot> = emptyList(),
+    val currentId: String? = null,
+    val nextId: String? = null,
+)
+
+@Serializable
+data class ResumeListeningSnapshot(
+    val recordId: String,
+    val title: String,
+    val positionMs: Long,
+    val durationMs: Long,
 )
 
 @Serializable
@@ -329,6 +359,44 @@ data class SummarySectionItem(
 }
 
 @Serializable
+data class WritingParagraphSnapshot(
+    val text: String,
+    val citations: List<String> = emptyList(),
+)
+
+@Serializable
+data class SummaryChangeSnapshot(
+    val id: String,
+    val kind: String,
+    val before: String? = null,
+    val after: String? = null,
+    val citations: List<String> = emptyList(),
+)
+
+@Serializable
+data class SummaryReviewSnapshot(
+    val draftId: Long,
+    val oldTitle: String,
+    val newTitle: String,
+    val oldText: String,
+    val newText: String,
+    val paragraphs: List<WritingParagraphSnapshot> = emptyList(),
+    val changes: List<SummaryChangeSnapshot> = emptyList(),
+)
+
+@Serializable
+data class OrganizedWritingSnapshot(
+    val recordId: String,
+    val inputVersion: Long,
+    val revision: Long,
+    val text: String,
+    val edited: Boolean = false,
+    val stale: Boolean = false,
+    val paragraphs: List<WritingParagraphSnapshot> = emptyList(),
+    val review: SummaryReviewSnapshot? = null,
+)
+
+@Serializable
 data class RecordDetailSnapshot(
     val id: String,
     val title: String,
@@ -356,6 +424,9 @@ data class RecordDetailSnapshot(
     val inputVersion: Long? = null,
     val contentRevision: Long? = null,
     val unalignedMarksMs: List<Long> = emptyList(),
+    val writing: OrganizedWritingSnapshot? = null,
+    val completedCloudChunks: Int = 0,
+    val retryEngineHint: String? = null,
 ) {
     val modeLabel: String
         get() = (CaptureMode.fromRaw(mode ?: "quick_note") ?: CaptureMode.QUICK_NOTE).title
@@ -440,6 +511,40 @@ data class AskSnapshot(
 )
 
 @Serializable
+data class LibraryBackupEntrySnapshot(
+    val id: String,
+    val path: String,
+    val createdEpochSec: Long,
+    val byteCount: Long,
+    val recordCount: Long,
+    val audioCount: Long,
+    val includeAudio: Boolean,
+    val scheduled: Boolean,
+)
+
+@Serializable
+data class LibraryRestorePreviewSnapshot(
+    val token: String,
+    val createdEpochSec: Long,
+    val recordCount: Long,
+    val audioCount: Long,
+    val includeAudio: Boolean,
+    val currentRecordCount: Long,
+)
+
+@Serializable
+data class LibraryBackupSnapshot(
+    val intervalDays: Int,
+    val keepCount: Int,
+    val includeAudio: Boolean,
+    val busy: Boolean = false,
+    val status: String = "",
+    val lastSuccessEpochSec: Long = 0L,
+    val entries: List<LibraryBackupEntrySnapshot> = emptyList(),
+    val preview: LibraryRestorePreviewSnapshot? = null,
+)
+
+@Serializable
 data class HostSnapshot(
     val version: Int = 2,
     val generation: Long = 0L,
@@ -451,6 +556,8 @@ data class HostSnapshot(
     val records: List<RecordSnapshot> = emptyList(),
     val recordWindow: RecordWindowSnapshot? = null,
     val recordSearch: RecordSearchSnapshot = RecordSearchSnapshot.empty,
+    val pendingQueue: PendingQueueSnapshot = PendingQueueSnapshot(),
+    val resumeListening: ResumeListeningSnapshot? = null,
     val trashRecords: List<TrashRecordSnapshot> = emptyList(),
     val undoTrash: UndoTrashSnapshot? = null,
     val detail: RecordDetailSnapshot? = null,
@@ -464,6 +571,7 @@ data class HostSnapshot(
     val speech: SpeechSnapshot = SpeechSnapshot.empty,
     val appUpdate: AppUpdateSnapshot = AppUpdateSnapshot.empty,
     val inboxSync: InboxSyncSnapshot = InboxSyncSnapshot.empty,
+    val libraryBackup: LibraryBackupSnapshot? = null,
     val capture: CaptureStudioSnapshot = CaptureStudioSnapshot.empty,
     val microphone: MicrophoneSnapshot? = null,
     val lifecycle: LifecycleSnapshot? = null,

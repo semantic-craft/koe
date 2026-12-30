@@ -2,6 +2,7 @@ mod all_day;
 mod live_minutes;
 mod mode_workspaces;
 mod records;
+mod pending;
 
 use std::{
     cell::{Cell, RefCell},
@@ -77,12 +78,6 @@ pub(super) struct LiveRecordRowDto<'a> {
     archived: bool,
     can_trash: bool,
     is_transcribing: bool,
-}
-
-impl LiveRecordRowDto<'_> {
-    pub(super) fn preview_text(&self) -> &str {
-        &self.preview
-    }
 }
 
 #[derive(Serialize)]
@@ -406,6 +401,11 @@ struct RecordDetailDto<'a> {
     speakers: Vec<SpeakerSummaryDto>,
     minutes_stale: bool,
     structured_minutes: Option<StructuredMinutesDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    writing: Option<crate::processing::writing::WritingDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_engine_hint: Option<String>,
+    completed_cloud_chunks: usize,
     can_edit_transcript: bool,
     capture_lanes: Vec<CaptureLaneDto>,
     summary: DetailSummaryDto<'a>,
@@ -444,6 +444,8 @@ pub(crate) struct SnapshotDto<'a> {
     app_update: AppUpdateDto<'a>,
     provider: ProviderSnapshotDto<'a>,
     playback: PlaybackSnapshotDto,
+    resume_listening: Option<crate::capture::ResumeListening<'a>>,
+    library_backup: crate::workspace::library_backup::BackupDto<'a>,
     inbox_sync: crate::inbox_bridge::InboxSyncDto,
     error: Option<&'a str>,
     notice: Option<&'a str>,
@@ -456,6 +458,7 @@ struct ProjectionFragments {
     records: Box<RawValue>,
     record_window: Box<RawValue>,
     record_search: Box<RawValue>,
+    pending_queue: Box<RawValue>,
     trash_records: Box<RawValue>,
     tasks: Box<RawValue>,
     memories: Box<RawValue>,
@@ -909,6 +912,7 @@ impl KoeRuntime {
 
         let mut h = ProjectionHasher::new();
         h.write_str_val(self.selection.record_search_query());
+        h.write_opt_str(self.selection.pending_id.as_deref());
         h.write_opt_str(self.selection.location.record.as_deref());
         h.write_opt_str(self.selection.playback.record.as_deref());
         h.write_opt_str(self.selection.selected_quick_note_record.as_deref());
@@ -1078,6 +1082,7 @@ impl KoeRuntime {
                     records: to_raw_value(&rows)?,
                     record_window: to_raw_value(&record_window)?,
                     record_search: to_raw_value(&record_search)?,
+                    pending_queue: to_raw_value(&self.pending_queue(&entries))?,
                     trash_records: to_raw_value(&trash_rows)?,
                     tasks: to_raw_value(&items.tasks)?,
                     memories: to_raw_value(&items.memories)?,
@@ -1154,6 +1159,8 @@ impl KoeRuntime {
             app_update: self.app_update_dto(),
             provider: self.provider_dto(),
             playback: self.playback_dto(),
+            resume_listening: self.resume_listening_dto(),
+            library_backup: self.library_backup.dto(),
             inbox_sync: self.inbox_sync_dto(now),
             error: self.error_str(),
             notice: self.notice.as_deref(),
@@ -1347,7 +1354,7 @@ impl KoeRuntime {
             .collect();
         let has_pending_local_window = self.has_active_local_opus_window(header);
         let checking_original = self.checking_bean_original(header);
-        let can_retranscribe = audio.is_some()
+        let can_retranscribe = self.has_transcription_audio(header)
             && !checking_original
             && !has_pending_local_window
             && (header.is_analysis_failed()
@@ -1371,6 +1378,15 @@ impl KoeRuntime {
             speakers,
             minutes_stale,
             structured_minutes,
+            writing: self.writing_dto(record, read.is_some(), minutes_stale),
+            retry_engine_hint: can_retranscribe
+                .then(|| self.retry_engine_hint(header))
+                .flatten(),
+            completed_cloud_chunks: if header.is_transcription_interrupted_or_failed() {
+                crate::processing::cloud_asr::completed_chunks(&self.root, header.id())
+            } else {
+                0
+            },
             can_edit_transcript: self.can_edit_record(header.id()),
             capture_lanes,
             summary: DetailSummaryDto { imported, minutes },
@@ -1381,6 +1397,28 @@ impl KoeRuntime {
             is_processing: checking_original || header.is_analysis_pending() || has_pending_local_window,
             can_trash: self.record_can_trash(header),
         }
+    }
+
+    fn retry_engine_hint(&self, header: &RecordHeader) -> Option<String> {
+        let action = match self.retry_engine_override(header)? {
+            SpeechEngine::Cloud => {
+                if let Err(blocked) = self.ensure_meeting_audio_upload() {
+                    return Some(blocked);
+                }
+                if !self.cloud_asr_configured() {
+                    return Some(
+                        "原来的本机引擎在此设备不可用。请先在设置中配置云端语音识别。".into(),
+                    );
+                }
+                "重试会上传原音到云端，可能计费。"
+            }
+            _ => "重试会使用所选的本机语音识别。",
+        };
+        let mut hint = format!("原来的本机引擎在此设备不可用。{action}");
+        if header.segment_count() > 0 {
+            hint.push_str("结果将存到新副本。");
+        }
+        Some(hint)
     }
 
     fn checking_bean_original(&self, record: &RecordHeader) -> bool {
@@ -1413,6 +1451,8 @@ impl KoeRuntime {
             "待手动转写"
         } else if record.segment_count() == 0 {
             "等待转写"
+        } else if self.has_summary_review(record) {
+            "新稿待复核"
         } else if self.edition_preview(record).is_some() {
             "已整理"
         } else if self.requires_whole_note(record) {
@@ -1431,6 +1471,13 @@ impl KoeRuntime {
             return "DJI Mic Mini 2S".into();
         }
         match record.origin() {
+            RecordOrigin::Microphone if record.has_audio_lane("system") => {
+                if record.has_audio_lane("microphone") {
+                    "麦克风与系统音频".into()
+                } else {
+                    "系统音频".into()
+                }
+            }
             RecordOrigin::Microphone => self.platform.mic_label(),
             RecordOrigin::Bean => "录音豆".into(),
             RecordOrigin::ImportedAudio => "导入音频".into(),

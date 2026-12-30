@@ -17,14 +17,24 @@ fn connect_bean_session(
     now: u64,
 ) -> [u8; 32] {
     let telemetry = telemetry_rx_with_recording_status(0);
-    common::connect_simulated_bean_raw(
+    let key = common::connect_simulated_bean_raw(
         runtime,
         connection_id,
         now,
         with_initial_telemetry.then_some(telemetry.as_slice()),
         with_initial_telemetry,
-        true,
-    )
+        with_initial_telemetry,
+    );
+    if !with_initial_telemetry {
+        // A new link cannot inherit the old identity or request its files.
+        assert!(!runtime.device.test_is_connected());
+        let frames = runtime.drain_outbound_ble_frames();
+        assert!(frames.contains(&koe_engine::commands::DeviceCommands::get_device_info()));
+        assert!(!frames.iter().any(|f| f.get(5..7) == Some(&[0x1a, 0x07])));
+        runtime.ingest_ble_chunk(&telemetry, now);
+        assert!(runtime.device.test_is_connected());
+    }
+    key
 }
 
 fn file_head_rx_with_key(session_key: &[u8; 32], file_id: u32, file_size: u32) -> Vec<u8> {
@@ -316,10 +326,6 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
         runtime.dispatch_json(r#"{"type":"cancel_quit"}"#, NOW + 2);
 
         let sk2 = connect_bean_session(&mut runtime, "conn-a2", false, NOW + 3);
-        assert!(
-            runtime.device.test_is_connected(),
-            "reconnect ECDH reply must transition session back to Connected"
-        );
         runtime.ingest_ble_chunk(
             &catalog_entries_1b0e_rx(&[OfflineFileEntry {
                 file_id: 950,

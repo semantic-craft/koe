@@ -108,6 +108,12 @@ public struct BeanDevicePopoverView: View {
                 .accessibilityLabel("启动时自动重连录音豆")
                 .accessibilityIdentifier(KoeAccessibilityID.Device.beanAutoConnectToggle)
             }
+
+            BeanRecordingControls(device: device, send: { store.send($0) }) { id in
+                dismiss()
+                store.send(.selectRecord(recordId: id))
+            }
+            .font(.system(size: AppFontSizes.xs, weight: .medium))
         }
         .padding(AppSpacing.lg)
         .frame(width: 344)

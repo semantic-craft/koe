@@ -9,7 +9,7 @@ use koe_engine::minutes::{
 use koe_engine::product::{ItemKind, ProductError, ProductWorkspace, RecordMode, SourceRef};
 use serde_json::{json, Value};
 
-use super::sqlite::voice_edition::{Publication, VoiceNoteSummary};
+use super::sqlite::voice_edition::{EditionClaim, Publication, VoiceNoteSummary};
 use super::sqlite::voice_history::{parse_history, parse_trashed_with, VoiceNoteRevision};
 use super::{ProductStore, RecordHeader, StoreError, VoiceNoteMember, VoiceNoteMembers};
 
@@ -327,7 +327,12 @@ impl ProductStore {
                         }
                     }
                     origins.sort();
-                    claims.push((kind, point.claim.trim().to_owned(), origins));
+                    claims.push(EditionClaim {
+                        kind,
+                        text: point.claim.trim().to_owned(),
+                        sources: origins,
+                        due: point.due.clone(),
+                    });
                 }
                 Ok(Publication::edition(
                     note_id,

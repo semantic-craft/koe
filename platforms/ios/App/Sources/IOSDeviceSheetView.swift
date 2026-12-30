@@ -116,6 +116,14 @@ struct IOSDeviceSheetView: View {
                 .font(IOSFonts.subheadlineMedium)
                 .foregroundStyle(IOSColors.textPrimary)
 
+                BeanRecordingControls(device: device, send: { store.send($0) }) { id in
+                    dismiss()
+                    onOpenRecord(id)
+                }
+                .font(IOSFonts.subheadlineMedium)
+                .foregroundStyle(IOSColors.textPrimary)
+                .tint(IOSColors.brand)
+
                 if device.connected {
                     HStack(spacing: 8) {
                         IOSPrimaryButton("刷新状态", systemImage: "arrow.clockwise", isPrimary: false) {

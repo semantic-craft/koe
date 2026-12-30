@@ -13,6 +13,11 @@ struct TodayView: View {
                 } else {
                     sourceStrip(store.today)
                 }
+                if store.today.hasRecordingActions {
+                    KoeCard {
+                        TodayRecordingActions(today: store.today, secondary: AppColors.textSecondary) { store.send($0) }
+                    }
+                }
                 TodayTimeline(store: store)
                 pendingActions
             }

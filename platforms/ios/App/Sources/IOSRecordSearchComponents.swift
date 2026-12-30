@@ -10,6 +10,9 @@ struct IOSRecordSearchHitRow: View {
         IOSCard {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center, spacing: 8) {
+                    if let category = hit.categoryLabel {
+                        IOSBadge(category, tint: IOSColors.textSecondary)
+                    }
                     Text(record.title)
                         .font(IOSFonts.headline)
                         .foregroundStyle(IOSColors.textPrimary)
@@ -18,9 +21,9 @@ struct IOSRecordSearchHitRow: View {
                     IOSBadge(record.modeLabel, tint: IOSColors.textSecondary)
                 }
 
-                if !hit.snippet.isEmpty {
+                if let snippet = hit.visibleSnippet {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(hit.snippet)
+                        Text(snippet)
                             .font(IOSFonts.footnote)
                             .foregroundStyle(IOSColors.textSecondary)
                             .lineLimit(3)
@@ -96,7 +99,7 @@ struct IOSRecordSearchResultsList: View {
                 IOSEmptyState(
                     icon: "magnifyingglass",
                     title: "暂无匹配记录",
-                    detail: "已搜索全部历史标题与转写原文，尝试更换关键词或筛选条件。"
+                    detail: "已搜索全部历史记录，尝试更换关键词或筛选条件。"
                 )
             }
             .background(IOSColors.bgPanel)

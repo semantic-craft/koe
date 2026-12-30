@@ -139,6 +139,38 @@ public struct RecordWindowSnapshot: Codable, Equatable, Sendable {
     }
 }
 
+public struct PendingRecordingSnapshot: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { recordId }
+    public let recordId: String
+    public let title: String
+    public let reason: String
+    public let action: String
+
+    public var processingAction: (title: String, command: HostCommand)? {
+        switch action {
+        case "transcribe": ("转写录音", .transcribe(recordId: recordId))
+        case "summarize": ("整理纪要", .summarize(recordId: recordId))
+        default: nil
+        }
+    }
+}
+
+public struct PendingQueueSnapshot: Codable, Equatable, Sendable {
+    public let totalCount: Int
+    public let items: [PendingRecordingSnapshot]
+    public let currentId: String?
+    public let nextId: String?
+
+    public static let empty = Self(totalCount: 0, items: [], currentId: nil, nextId: nil)
+}
+
+public struct ResumeListeningSnapshot: Codable, Equatable, Sendable {
+    public let recordId: String
+    public let title: String
+    public let positionMs: UInt64
+    public let durationMs: UInt64
+}
+
 public struct RecordSearchHitSnapshot: Codable, Equatable, Identifiable, Sendable {
     public var id: String {
         if let matchedSegmentId {
@@ -148,21 +180,39 @@ public struct RecordSearchHitSnapshot: Codable, Equatable, Identifiable, Sendabl
     }
     public let record: RecordSnapshot
     public let matchedSegmentId: String?
+    public let category: String?
+    public var categoryLabel: String? {
+        switch category {
+        case "title": "标题"
+        case "project": "项目"
+        case "summary": "纪要"
+        case "item": "事项"
+        case "transcript": "原文"
+        case "mode": "模式"
+        default: nil
+        }
+    }
     public let snippet: String
+    public var visibleSnippet: String? {
+        guard !snippet.isEmpty, category != "title" || snippet != record.title else { return nil }
+        return snippet
+    }
     public let startMs: UInt64?
 
     private enum CodingKeys: String, CodingKey {
-        case record, matchedSegmentId, snippet, startMs
+        case record, matchedSegmentId, category, snippet, startMs
     }
 
     public init(
         record: RecordSnapshot,
         matchedSegmentId: String? = nil,
+        category: String? = nil,
         snippet: String,
         startMs: UInt64? = nil
     ) {
         self.record = record
         self.matchedSegmentId = matchedSegmentId
+        self.category = category
         self.snippet = snippet
         self.startMs = startMs
     }
@@ -171,6 +221,7 @@ public struct RecordSearchHitSnapshot: Codable, Equatable, Identifiable, Sendabl
         let c = try decoder.container(keyedBy: CodingKeys.self)
         record = try c.decode(RecordSnapshot.self, forKey: .record)
         matchedSegmentId = try c.decodeIfPresent(String.self, forKey: .matchedSegmentId)
+        category = try c.decodeIfPresent(String.self, forKey: .category)
         snippet = try c.decodeIfPresent(String.self, forKey: .snippet) ?? ""
         startMs = try c.decodeIfPresent(UInt64.self, forKey: .startMs)
     }

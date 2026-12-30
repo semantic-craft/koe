@@ -121,6 +121,39 @@ final class IOSBluetoothTests: XCTestCase {
         }
     }
 
+    func testBeanHistoryOpensOnlyLocalRecordsAndAutoDownloadWorksWhileDisconnected() async throws {
+        try await withHost { store, _ in
+            let input = #"""
+            {"state":"未连接","connected":false,"busy":false,"autoDownload":false,
+             "catalogHistory":{"current":false,"lastCheckedEpochSec":1800000000,"knownCount":2,
+              "notListedCount":1,"neverSavedCount":1,"entries":[
+              {"id":45,"durationMs":90000,"lastSeenEpochSec":1799999999,"listed":false,"saved":false,
+               "status":"上次未列出 · 未曾保存到本机"},
+              {"id":17,"durationMs":10000,"lastSeenEpochSec":1800000000,"listed":true,"saved":true,
+               "recordId":"rec-A","status":"已保存到本机"}]}}
+            """#
+            let device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(input.utf8))
+            store.device = device
+            let sheet = try IOSDeviceSheetView(store: store).inspect()
+            XCTAssertNoThrow(try sheet.find(viewWithAccessibilityIdentifier: "device-bean-catalog-history"))
+            var commands: [HostCommand] = []
+            var opened: [String] = []
+            let controls = BeanRecordingControls(device: device, send: { commands.append($0) }, openRecord: { opened.append($0) })
+            let toggle = try controls.inspect().find(viewWithAccessibilityIdentifier: "device-bean-auto-download").toggle()
+            XCTAssertFalse(try toggle.isOn())
+            try toggle.tap()
+            XCTAssertEqual(commands, [.setBeanAutoDownload(enabled: true)])
+            let history = try XCTUnwrap(device.catalogHistory)
+            let list = try BeanCatalogHistorySheet(history: history) { opened.append($0) }.inspect()
+            XCTAssertNoThrow(try list.find(text: "上次未列出 · 未曾保存到本机"))
+            XCTAssertNoThrow(try list.find(text: "未列出不代表录音已删除。"))
+            XCTAssertThrowsError(try list.find(viewWithAccessibilityIdentifier: "device-bean-history-record-45"))
+            XCTAssertThrowsError(try list.find(button: "取回"))
+            try list.find(viewWithAccessibilityIdentifier: "device-bean-history-record-17").button().tap()
+            XCTAssertEqual(opened, ["rec-A"])
+        }
+    }
+
     func testFirstDownloadShowsBatteryAndSubPercentProgressWithoutChangingServices() async throws {
         try await withHost { store, _ in
             let json = """

@@ -133,7 +133,7 @@ impl ProcessingHub {
                 store.voice_note_for_record(id).is_some_and(|note| {
                     store.record_header(id).is_some_and(|h| {
                         h.is_all_day_grouped()
-                            && note.batch_id == format!("bean-offline-{}", h.file_id())
+                            && DeviceHub::is_offline_bean_batch(&note.batch_id, h.file_id())
                     })
                 })
             }
@@ -300,7 +300,7 @@ impl ProcessingHub {
                 else {
                     return Err(CompletionError::Invalid(error.to_owned()));
                 };
-                Step::Complete(minutes)
+                Step::Complete(Box::new(minutes))
             }
         };
         match step {
@@ -340,21 +340,24 @@ impl ProcessingHub {
                 );
             }
             Step::Complete(minutes) => {
-                let sources = read
-                    .aggregate
-                    .spine
-                    .iter()
-                    .map(|s| {
-                        read.source(s.id)
-                            .map(|r| r.source.clone())
-                            .ok_or_else(stale)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                store.publish_voice_note(id, note.version, &minutes, |w| {
-                    w.complete_voice_note(key, &read.aggregate, &sources, &minutes)
-                })?;
+                let review = store.voice_note_summary(id)?.is_some()
+                    || store.try_record(id)?.is_some_and(|record| {
+                        record.published_minutes().is_some() || record.writing.edited.is_some()
+                    });
+                if review {
+                    store.transact_voice_note_progress(id, note.version, None, |w| {
+                        w.stage_summary_review(key, Some((&read.aggregate, note.version)), *minutes)
+                    })?;
+                } else {
+                    let sources = writing::global_sources(&read)?;
+                    store.publish_voice_note(id, note.version, &minutes, |w| {
+                        w.complete_voice_note(key, &read.aggregate, &sources, &minutes)
+                    })?;
+                }
                 self.summary_validation_retried.remove(&retry_key);
-                *ctx.notice = Some(if result.is_err() {
+                *ctx.notice = Some(if review {
+                    "新稿已生成，请对照原稿复核".into()
+                } else if result.is_err() {
                     "整篇整理未完成，已保留有原话出处的分节".into()
                 } else {
                     "整理完成，待办与记忆等待你的确认".into()

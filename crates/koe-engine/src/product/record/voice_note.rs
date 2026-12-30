@@ -13,6 +13,19 @@ impl ProductWorkspace {
         sources: &[SourceRef],
         minutes: &MeetingMinutes,
     ) -> Result<Vec<String>, ProductError> {
+        self.complete_voice_note_after(key, whole, sources, minutes, None)
+    }
+
+    /// Apply an accepted edition against the same version of the original
+    /// transcript, publishing only changes to the previous proposals.
+    pub fn complete_voice_note_after(
+        &mut self,
+        key: &RequestKey,
+        whole: &RecordingAggregate,
+        sources: &[SourceRef],
+        minutes: &MeetingMinutes,
+        previous: Option<&MeetingMinutes>,
+    ) -> Result<Vec<String>, ProductError> {
         let entry = self
             .records
             .get(&key.record_id)
@@ -29,12 +42,7 @@ impl ProductWorkspace {
             .map_err(|_| ProductError::InvalidEvidence)?;
 
         let mut created = Vec::new();
-        let actions = minutes.actions.iter().map(|point| (ItemKind::Task, point));
-        let decisions = minutes
-            .decisions
-            .iter()
-            .map(|point| (ItemKind::Memory, point));
-        for (kind, point) in actions.chain(decisions) {
+        for (kind, point) in new_proposals(minutes, previous) {
             if point.citations.is_empty() || point.claim.trim().is_empty() {
                 continue;
             }
@@ -105,12 +113,32 @@ impl ProductWorkspace {
         Ok(())
     }
 
+    /// Keep the proposal ID when only its deadline changed. The stored
+    /// publication snapshot must still own the item, including its old due date.
+    pub fn refresh_proposal_deadline(&mut self, published: &mut SourcedItem, due: &Option<String>) {
+        if published.kind != ItemKind::Task
+            || !published.is_unedited_proposal()
+            || published.due == *due
+        {
+            return;
+        }
+        if let Some(item) = self
+            .items
+            .get_mut(&published.id)
+            .filter(|i| **i == *published)
+        {
+            item.due.clone_from(due);
+            published.due.clone_from(due);
+            self.changed();
+        }
+    }
+
     /// Withdraws old suggestions using their publication snapshots. Never remove reviewed or
     /// manually edited items, even when their original sources have changed or disappeared.
     pub fn withdraw_voice_note_proposals(&mut self, published: &[SourcedItem]) {
         let before = self.items.len();
         for item in published {
-            if item.review == ReviewState::Proposed && self.items.get(&item.id) == Some(item) {
+            if item.is_unedited_proposal() && self.items.get(&item.id) == Some(item) {
                 self.items.remove(&item.id);
             }
         }

@@ -367,6 +367,7 @@ fn search_groups_voice_note_hits_and_reopens_the_matching_physical_sentence() {
         assert_eq!(hit["record"]["title"], "tail planning");
         assert_eq!(hit["record"]["durationMs"], 110_000);
         assert_eq!(hit["record"]["segmentCount"], 2);
+        assert_eq!(hit["category"], "transcript");
         assert_eq!(hit["snippet"], "tail");
         assert_eq!(hit["startMs"], 105_200);
         assert_eq!(hit["matchedSegmentId"], "S1");
@@ -383,16 +384,259 @@ fn search_groups_voice_note_hits_and_reopens_the_matching_physical_sentence() {
 }
 
 #[test]
-fn voice_note_metadata_matches_use_the_single_entry_even_when_only_the_tail_matches() {
+fn search_metadata_matches_use_the_single_entry_without_a_placeholder_sentence() {
     let (_dir, mut runtime) = split_voice_note("planning", "second fragment");
-    for query in ["roadmap", "mode:quick_note"] {
+    for (query, category, snippet) in [
+        ("roadmap", "project", "roadmap"),
+        ("fragment", "title", "second fragment"),
+        ("mode:quick_note", "mode", "随心闪记"),
+    ] {
         let result = command(&mut runtime, json!({"type":"search_records","query":query}));
         let search = &result["recordSearch"];
         assert_eq!(search["totalHits"], 1);
         let hit = &search["hits"][0];
         assert_eq!(hit["record"]["id"], "head");
         assert_eq!(hit["record"]["title"], "planning");
+        assert_eq!(hit["snippet"], snippet);
+        assert_eq!(hit["category"], category);
         assert!(hit["matchedSegmentId"].is_null());
+        assert!(hit["startMs"].is_null());
+    }
+}
+
+#[test]
+fn search_edition_distinguishes_discovery_from_a_unique_physical_citation() {
+    let (_dir, mut runtime) = split_voice_note("planning", "second fragment");
+    let read = runtime.store.voice_note_read("head").unwrap().unwrap();
+    let text = json!({
+        "schemaVersion": 2, "title": "Notebook", "overview": format!("{}星云预算", "背景".repeat(100)),
+        "topics": [{"text": "Milestones", "summary": "Shared", "sources": ["S1", "S2"],
+                    "points": [{"text": "MilestoneDetail", "sources": ["S2"]}]}],
+        "actions": [{"text": "Handover", "sources": ["S2"]}],
+        "chapters": [{"title": "Introduction", "start": "S1"}, {"title": "Allocation", "start": "S2"}],
+        "decisions": [], "questions": []
+    });
+    let minutes = koe_engine::minutes::parse_persisted_meeting_minutes_json(
+        &text.to_string(),
+        &read.aggregate.spine,
+        false,
+    )
+    .unwrap();
+    runtime
+        .store
+        .publish_voice_note("head", 1, &minutes, |_| Ok(()))
+        .unwrap();
+    for (query, expected, cited) in [
+        ("星云预算", "summary", false),
+        ("Shared", "summary", false),
+        ("MilestoneDetail", "summary", true),
+        ("Handover", "item", true),
+        ("Allocation", "summary", true),
+    ] {
+        let result = command(&mut runtime, json!({"type":"search_records","query":query}));
+        let search = &result["recordSearch"];
+        assert_eq!(search["totalHits"], 1, "{query}");
+        let hit = &search["hits"][0];
+        let snippet = hit["snippet"].as_str().unwrap();
+        assert!(
+            snippet.contains(query) && snippet.chars().count() <= 160,
+            "{hit}"
+        );
+        assert_eq!(hit["category"], expected);
+        if cited {
+            assert_eq!(hit["record"]["id"], "tail");
+            assert_eq!(hit["matchedSegmentId"], "S1");
+            assert_eq!(hit["startMs"], 105_200);
+            let opened = command(
+                &mut runtime,
+                json!({
+                    "type":"open_source", "recordId":hit["record"]["id"], "segmentId":hit["matchedSegmentId"]
+                }),
+            );
+            assert_eq!(opened["focusSegmentId"], "S2");
+            command(&mut runtime, json!({"type":"back"}));
+        } else {
+            assert_eq!(hit["record"]["id"], "head");
+            assert!(hit["matchedSegmentId"].is_null());
+            assert!(hit["startMs"].is_null());
+        }
+    }
+}
+
+#[test]
+fn search_edited_whole_note_hides_the_superseded_prose_but_keeps_chapter_anchors() {
+    let (dir, mut runtime) = split_voice_note("planning", "second fragment");
+    let read = runtime.store.voice_note_read("head").unwrap().unwrap();
+    let text = json!({
+        "schemaVersion": 2, "title": "Notebook", "overview": "planning",
+        "chapters": [{"title": "Introduction", "start": "S1"}, {"title": "Allocation", "start": "S2"}],
+        "organized": [{"text":"风车旧港", "sources":["S2"]}],
+        "topics": [], "actions": [], "decisions": [], "questions": []
+    });
+    let minutes = koe_engine::minutes::parse_persisted_meeting_minutes_json(
+        &text.to_string(),
+        &read.aggregate.spine,
+        false,
+    )
+    .unwrap();
+    runtime
+        .store
+        .publish_voice_note("head", 1, &minutes, |_| Ok(()))
+        .unwrap();
+    let search = |rt: &mut KoeRuntime, query: &str| {
+        command(rt, json!({"type":"search_records","query":query}))["recordSearch"].clone()
+    };
+    assert_eq!(
+        search(&mut runtime, "风车旧港")["hits"][0]["startMs"],
+        105_200
+    );
+    let selected = command(
+        &mut runtime,
+        json!({"type":"select_record", "recordId":"head"}),
+    );
+    let writing = &selected["detail"]["writing"];
+    command(
+        &mut runtime,
+        json!({"type":"edit_organized_text", "recordId":"head",
+        "revision":writing["revision"], "inputVersion":writing["inputVersion"],"text":"second fragment 方舟新址"}),
+    );
+    drop(runtime);
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let edited = search(&mut rt, "second fragment 方舟新址");
+    assert_eq!(edited["hits"][0]["category"], "summary");
+    assert!(edited["hits"][0]["matchedSegmentId"].is_null());
+    assert_eq!(search(&mut rt, "Allocation")["hits"][0]["startMs"], 105_200);
+    assert_eq!(search(&mut rt, "风车旧港")["totalHits"], 0);
+}
+
+#[test]
+fn search_local_summary_is_discoverable_only_while_current() {
+    use koe_engine::product::AnalysisStage;
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                "one".into(),
+                "记录".into(),
+                RecordOrigin::Note,
+                0,
+                common::NOW,
+                5_000,
+            )?;
+            w.append_transcript("one", "今天决定检查设备", 0, 100, "manual")?;
+            let key = w.begin_analysis("one", AnalysisStage::Summarizing)?;
+            let raw = json!({
+                "schemaVersion": 2, "title":"季度检修", "overview":"今天决定检查设备",
+                "topics":[{"text":"检查设备","summary":"今天决定检查设备","sources":["S1"]}],
+                "decisions":[], "actions":[], "questions":[]
+            });
+            let minutes = koe_engine::minutes::parse_meeting_minutes_json(
+                &raw.to_string(),
+                &w.record("one").unwrap().aggregate.spine,
+            )
+            .unwrap();
+            w.complete_summary(&key, minutes)
+        })
+        .unwrap();
+    let query = json!({"type":"search_records","query":"季度检修"});
+    let result = command(&mut runtime, query.clone());
+    let hit = &result["recordSearch"]["hits"][0];
+    assert_eq!(hit["category"], "summary");
+    assert_eq!(hit["snippet"], "季度检修");
+    assert!(hit["matchedSegmentId"].is_null());
+    assert!(hit["startMs"].is_null());
+    runtime
+        .commit(|w| w.append_transcript("one", "继续", 200, 300, "manual"))
+        .unwrap();
+    assert_eq!(command(&mut runtime, query)["recordSearch"]["totalHits"], 0);
+}
+
+#[test]
+fn search_untimed_transcript_keeps_its_sentence_and_centers_the_actual_match() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                "memo".into(),
+                "短记".into(),
+                RecordOrigin::Note,
+                0,
+                common::NOW,
+                5_000,
+            )?;
+            w.append_transcript(
+                "memo",
+                &format!("{}稀土材料", "前文".repeat(100)),
+                0,
+                0,
+                "manual",
+            )?;
+            w.append_transcript("memo", "有时间", 0, 100, "manual")?;
+            Ok(())
+        })
+        .unwrap();
+    let result = command(
+        &mut runtime,
+        json!({"type":"search_records","query":"稀土材料"}),
+    );
+    let hit = &result["recordSearch"]["hits"][0];
+    assert_eq!(hit["category"], "transcript");
+    assert_eq!(hit["matchedSegmentId"], "S1");
+    assert!(hit["startMs"].is_null());
+    let snippet = hit["snippet"].as_str().unwrap();
+    assert!(snippet.contains("稀土材料") && snippet.chars().count() <= 160);
+    let result = command(
+        &mut runtime,
+        json!({"type":"search_records","query":"有时间"}),
+    );
+    assert_eq!(result["recordSearch"]["hits"][0]["startMs"], 0);
+}
+
+#[test]
+fn search_manual_item_wins_over_matching_metadata_and_preserves_filters() {
+    use koe_engine::domain::SegmentId;
+    use koe_engine::product::{ItemKind, SourceRef};
+
+    let (_dir, mut runtime) = split_voice_note("Launch", "second fragment");
+    runtime
+        .store
+        .transact_records(&["head", "tail"], |w| {
+            w.set_record_project("head", Some("Launch"))?;
+            let source = SourceRef {
+                record_id: "tail".to_owned(),
+                segment_id: SegmentId::new(1).unwrap(),
+            };
+            w.set_segment_speaker(&source, Some("Lin"))?;
+            w.propose_item(ItemKind::Task, "Launch checklist", vec![source])?;
+            w.set_record_archived("head", true)?;
+            w.set_record_archived("tail", true)?;
+            Ok(())
+        })
+        .unwrap();
+    for query in [
+        "Launch",
+        "mode:quick_note checklist",
+        "speaker:Lin checklist",
+    ] {
+        let result = command(
+            &mut runtime,
+            json!({"type":"search_records","query":query,"limit":1}),
+        );
+        let search = &result["recordSearch"];
+        assert_eq!(search["totalHits"], 1, "{query}");
+        let hit = &search["hits"][0];
+        assert_eq!(hit["record"]["id"], "tail");
+        assert_eq!(hit["category"], "item");
+        assert_eq!(hit["snippet"], "Launch checklist");
+        assert_eq!(hit["matchedSegmentId"], "S1");
+        assert_eq!(hit["startMs"], 105_200);
+    }
+    for query in ["mode:meeting checklist", "speaker:Other checklist"] {
+        let result = command(&mut runtime, json!({"type":"search_records","query":query}));
+        assert_eq!(result["recordSearch"]["totalHits"], 0);
     }
 }
 
@@ -561,4 +805,242 @@ fn untimed_source_can_be_read_but_never_plays_from_zero() {
     let play = command(&mut runtime, json!({"type":"playback","isPlaying":true}));
     assert!(!play["error"].is_null());
     assert_eq!(play["playback"]["isPlaying"], false);
+}
+
+fn staged_split_review() -> (Sandbox, KoeRuntime, Value) {
+    use koe_engine::minutes::parse_meeting_minutes_json;
+    use koe_engine::product::AnalysisStage;
+    let (dir, mut rt) = split_voice_note("分段录音", "下段");
+    command(
+        &mut rt,
+        json!({"type":"edit_segment_text","recordId":"head","segmentId":"S1","text":"head 周五"}),
+    );
+    let read = rt.store.voice_note_read("head").unwrap().unwrap();
+    let sources: Vec<_> = read
+        .aggregate
+        .spine
+        .iter()
+        .map(|line| read.source(line.id).unwrap().source.clone())
+        .collect();
+    let version = rt.store.voice_note_input_version("head").unwrap().unwrap();
+    let old = json!({"schemaVersion":2,"title":"初稿","overview":"head",
+        "actions":[{"text":"head","sources":["S1"]}],
+        "topics":[{"text":"head","sources":["S1"]}]});
+    let old = parse_meeting_minutes_json(&old.to_string(), &read.aggregate.spine).unwrap();
+    rt.store
+        .publish_voice_note("head", version, &old, |w| {
+            let key = w.begin_analysis("head", AnalysisStage::Summarizing)?;
+            w.complete_voice_note(&key, &read.aggregate, &sources, &old)
+        })
+        .unwrap();
+    assert_eq!(
+        rt.store.voice_note_edition("head").unwrap().unwrap().title,
+        "初稿",
+        "after publish"
+    );
+    let new = json!({"schemaVersion":2,"title":"新稿","overview":"tail",
+        "topics":[{"text":"tail","sources":["S2"]}],
+        "chapters":[{"title":"第一段","start":"S1"},{"title":"第二段","start":"S2"}],
+        "organized":[{"text":"tail","sources":["S2"]}],
+        "actions":[{"text":"tail","sources":["S2"]}, {"text":"head","due":"周五","sources":["S1"]}]});
+    let new = parse_meeting_minutes_json(&new.to_string(), &read.aggregate.spine).unwrap();
+    rt.store
+        .transact_voice_note_progress("head", version, None, |w| {
+            let key = w.begin_analysis("head", AnalysisStage::Summarizing)?;
+            w.stage_summary_review(&key, Some((&read.aggregate, version)), new)
+        })
+        .unwrap();
+    assert_eq!(
+        rt.store.voice_note_edition("head").unwrap().unwrap().title,
+        "初稿",
+        "after staging"
+    );
+    drop(rt);
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    assert_eq!(
+        rt.store.voice_note_edition("head").unwrap().unwrap().title,
+        "初稿",
+        "after reopen"
+    );
+    let snap = command(&mut rt, json!({"type":"select_record","recordId":"tail"}));
+    let writing = &snap["detail"]["writing"];
+    assert_eq!(writing["recordId"], "head", "{}", snap["detail"]);
+    let draft = &writing["review"];
+    assert_eq!(draft["oldTitle"], "初稿");
+    assert_eq!(draft["paragraphs"][0]["citations"], json!(["S2"]));
+    let approve = json!({"type":"review_summary","recordId":"head","inputVersion":writing["inputVersion"],
+        "draftId":draft["draftId"],"accept":true,"acceptedChangeIds":[draft["changes"][0]["id"]]});
+    (dir, rt, approve)
+}
+
+#[test]
+fn split_review_from_second_member_maps_global_citations_back_to_original_audio() {
+    let (_dir, mut rt, approve) = staged_split_review();
+    let snap = command(&mut rt, approve);
+    assert!(snap["error"].is_null(), "{}", snap["error"]);
+    assert_eq!(
+        snap["detail"]["structuredMinutes"]["chapters"][1]["segmentId"],
+        "S2"
+    );
+    let item = rt
+        .store
+        .state()
+        .items
+        .values()
+        .find(|item| item.text == "tail")
+        .unwrap();
+    assert_eq!(item.sources[0].record_id, "tail");
+    assert_eq!(item.sources[0].segment_id.to_string(), "S1");
+}
+
+#[test]
+fn changing_second_member_invalidates_whole_note_review() {
+    let (_dir, mut rt, approve) = staged_split_review();
+    let changed = command(
+        &mut rt,
+        json!({"type":"edit_segment_text","recordId":"tail","segmentId":"S1","text":"修正原话"}),
+    );
+    assert!(changed["error"].is_null(), "{}", changed["error"]);
+    assert!(changed["detail"]["writing"]["review"].is_null());
+    assert!(command(&mut rt, approve)["error"].is_string());
+    assert!(rt.store.state().items.is_empty());
+}
+
+#[test]
+fn restored_split_note_preserves_review_and_rebuilds_the_search_index() {
+    let (_source, mut before, approve) = staged_split_review();
+    let backup =
+        super::library_backup::success(&mut before, json!({"type":"create_library_backup"}));
+    let target = Sandbox::new();
+    let mut after = KoeRuntime::open(&target.0).unwrap();
+    let preview = super::library_backup::success(
+        &mut after,
+        json!({"type":"preview_library_restore","path":backup["entries"][0]["path"]}),
+    );
+    super::library_backup::success(
+        &mut after,
+        json!({"type":"confirm_library_restore","token":preview["preview"]["token"]}),
+    );
+    let first = command(&mut after, json!({"type":"search_records","query":"初稿"}));
+    assert_eq!(first["recordSearch"]["hits"][0]["category"], "summary");
+    let snap = command(
+        &mut after,
+        json!({"type":"select_record","recordId":"tail"}),
+    );
+    assert_eq!(snap["detail"]["writing"]["review"]["newTitle"], "新稿");
+    let snap = command(&mut after, approve);
+    assert!(snap["error"].is_null(), "{}", snap["error"]);
+    let search = command(&mut after, json!({"type":"search_records","query":"tail"}));
+    assert_eq!(search["recordSearch"]["totalHits"], 1);
+    assert_eq!(search["recordSearch"]["hits"][0]["startMs"], 105_200);
+}
+
+#[test]
+fn edited_split_task_is_not_reproposed_when_accepting_a_different_change() {
+    let (_dir, mut rt, approve) = staged_split_review();
+    let id = rt
+        .store
+        .state()
+        .items
+        .values()
+        .find(|i| i.text == "head")
+        .unwrap()
+        .id
+        .clone();
+    rt.commit(|w| w.edit_item(&id, "人工修改", None)).unwrap();
+    let snap = command(&mut rt, approve);
+    assert!(snap["error"].is_null(), "{}", snap["error"]);
+    let items = rt.store.state().items;
+    assert_eq!(items[&id].text, "人工修改");
+    assert!(items.values().any(|i| i.text == "tail"));
+    assert!(!items.values().any(|i| i.text == "head"));
+}
+
+#[test]
+fn split_review_updates_only_unchanged_automatic_deadlines() {
+    for manual in [false, true] {
+        let (_dir, mut rt, mut approve) = staged_split_review();
+        let id = rt
+            .store
+            .state()
+            .items
+            .values()
+            .find(|i| i.text == "head")
+            .unwrap()
+            .id
+            .clone();
+        if manual {
+            rt.commit(|w| w.edit_item(&id, "head", Some("周一".into())))
+                .unwrap();
+        }
+        let snap = rt.snapshot(common::NOW);
+        let changes = snap["detail"]["writing"]["review"]["changes"]
+            .as_array()
+            .unwrap();
+        let revised = changes
+            .iter()
+            .find(|change| change["kind"] == "updated")
+            .unwrap();
+        approve["acceptedChangeIds"] = json!([revised["id"]]);
+        let saved = command(&mut rt, approve);
+        assert!(saved["error"].is_null(), "{}", saved["error"]);
+        let items = rt.store.state().items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[&id].due.as_deref(),
+            Some(if manual { "周一" } else { "周五" })
+        );
+    }
+}
+
+#[test]
+fn search_exact_multi_source_paragraph_does_not_jump_to_partial_transcript() {
+    let dir = common::Sandbox::new("koe-exact-paragraph");
+    let mut rt = super::writing::original(&dir);
+    let snap = common::command_at(
+        &mut rt,
+        json!({"type":"search_records", "query":"联系编辑，安排终校"}),
+        common::NOW,
+    );
+    let hit = &snap["recordSearch"]["hits"][0];
+    assert_eq!(hit["category"], "summary", "{hit}");
+    assert!(hit["matchedSegmentId"].is_null());
+    assert!(hit["startMs"].is_null());
+    assert!(hit["snippet"].as_str().unwrap().contains("安排终校"));
+}
+
+#[test]
+fn search_exact_hand_edit_outranks_partial_sentence_without_claiming_a_source() {
+    let dir = common::Sandbox::new("koe-exact-hand-edit");
+    let mut rt = super::writing::original(&dir);
+    let selected = command(&mut rt, json!({"type":"select_record","recordId":"read"}));
+    let writing = &selected["detail"]["writing"];
+    let text = "周五提交报告的最终版";
+    common::command_at(
+        &mut rt,
+        json!({"type":"edit_organized_text","recordId":"read",
+        "revision":writing["revision"],"inputVersion":writing["inputVersion"],"text":text}),
+        common::NOW,
+    );
+    drop(rt);
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let snap = command(
+        &mut rt,
+        json!({"type":"search_records","query":text,"limit":1}),
+    );
+    let hit = &snap["recordSearch"]["hits"][0];
+    assert_eq!(hit["category"], "summary", "{hit}");
+    assert!(hit["matchedSegmentId"].is_null());
+    assert_eq!(hit["snippet"], text);
+    let exact = command(
+        &mut rt,
+        json!({"type":"search_records","query":"周五提交报告"}),
+    );
+    assert_eq!(exact["recordSearch"]["hits"][0]["category"], "transcript");
+    assert_eq!(exact["recordSearch"]["hits"][0]["matchedSegmentId"], "S1");
+    let speaker = command(
+        &mut rt,
+        json!({"type":"search_records","query":format!("speaker:Other {text}")}),
+    );
+    assert_eq!(speaker["recordSearch"]["totalHits"], 0);
 }
