@@ -229,6 +229,16 @@ class MobileWorkflowTest {
         ui.onNodeWithText("待核", substring = true).assertDoesNotExist()
     }
 
+    @Test fun joinedReplayCanStartAnAvailableLaneBeforeWavDecoding() {
+        val joined = joinedDetail()
+        val player = fixture.playback.copy(recordId = "part-b", lane = "original", asset = null,
+            lanes = listOf(PlaybackLaneSnapshot("original", available = true)))
+        val store = store(fixture.copy(detail = joined, focusSegmentId = "seg-2", playback = player))
+        val voice = HostCommand.OpenVoiceSource("part-b", "S1", 42L, detailId = joined.id)
+        store.playRecordIfPaused("part-b", player.requestId, detailId = joined.id, voice = voice)
+        assertEquals("true", command("playback")["isPlaying"]!!.jsonPrimitive.content)
+    }
+
     @Test fun joinedReplayChecksCurrentFocusVersionAndPhysicalAsset() {
         val joined = joinedDetail()
         val player = fixture.playback.copy(recordId = "part-b")

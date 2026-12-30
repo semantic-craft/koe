@@ -148,15 +148,19 @@ struct PlaybackLane {
 
 impl KoeRuntime {
     fn playback_lanes(&self, record: &ProductRecord) -> Vec<PlaybackLane> {
+        let present = |path: &PathBuf| {
+            path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+        };
         let wav_path = |id: &str| {
             recording_assets::audio_path(&self.root, id)
                 .ok()
-                .filter(|p| p.is_file())
+                .filter(present)
         };
         let has_opus = |id: &str| {
             recording_assets::opus_path(&self.root, id)
                 .ok()
-                .is_some_and(|p| p.is_file())
+                .as_ref()
+                .is_some_and(present)
         };
         if record.capture_lanes.is_empty() {
             let asset_id = record.aggregate.recording_id.as_str();
@@ -187,6 +191,11 @@ impl KoeRuntime {
                 })
                 .collect()
         }
+    }
+
+    /// Includes Opus that can be decoded on demand, without materializing it for a snapshot.
+    pub(crate) fn has_playback_audio(&self, id: &str) -> bool {
+        self.preferred_playback_lane(id).is_some()
     }
 
     fn selected_playback_lane(&self) -> Option<PlaybackLane> {

@@ -228,16 +228,16 @@ struct IOSSegmentPlaybackButton: View {
 
     var body: some View {
         let timed = segment.timed != false
-        let enabled = timed && store.navigation.detailId == recordID
+        let enabled = segment.canReplay && store.navigation.detailId == recordID
         Button {
-            guard store.navigation.detailId == recordID else { return }
+            guard segment.canReplay, store.navigation.detailId == recordID else { return }
             if let detail, detail.inputVersion != nil {
                 guard store.sendReturningError(detail.openSourceCommand(for: segment)) == nil else { return }
             } else {
                 guard segment.recordId == nil, store.sendReturningError(.seek(positionMs: segment.startMs)) == nil else { return }
             }
             let playback = store.playback
-            if playback.recordId == (segment.recordId ?? recordID), playback.asset != nil, !playback.isPlaying {
+            if playback.recordId == (segment.recordId ?? recordID), playback.canRequestPlayback, !playback.isPlaying {
                 store.send(.playback(isPlaying: true))
             }
         } label: {

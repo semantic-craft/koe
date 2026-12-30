@@ -23,7 +23,8 @@ struct VoiceSourceTests {
     """
 
     private func navigation(
-        recordId: String = "b", focus: String? = "S2", audio: Bool = true, reading: String? = nil
+        recordId: String = "b", focus: String? = "S2", audio: Bool = true, reading: String? = nil,
+        selectedLaneAvailable: Bool? = nil
     ) throws -> NavigationChromeSlice {
         let base = try JSONEncoder().encode(HostSnapshot.empty)
         var json = try #require(JSONSerialization.jsonObject(with: base) as? [String: Any])
@@ -34,6 +35,10 @@ struct VoiceSourceTests {
         var playback: [String: Any] = ["recordId": recordId, "positionMs": 5000, "isPlaying": false]
         if audio {
             playback["asset"] = ["audioPath": "piece.wav", "durationNs": 30000000000, "segments": []]
+        }
+        if let selectedLaneAvailable {
+            playback["lane"] = "original"
+            playback["lanes"] = [["id": "original", "available": selectedLaneAvailable]]
         }
         json["playback"] = playback
         let snapshot = try JSONDecoder().decode(HostSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
@@ -48,6 +53,12 @@ struct VoiceSourceTests {
         #expect(nav.miniPlayerRecordId(visibleRecordId: "b") == nil)
         #expect(nav.miniPlayerRecordId(visibleRecordId: "other") == "b")
         #expect(nav.miniPlayerRecordId(visibleRecordId: nil) == "b")
+    }
+
+    @Test func onlyAnAvailableSelectedLaneCanPlayBeforeWavDecoding() throws {
+        #expect(try navigation(audio: false, selectedLaneAvailable: true).hasPlayableDetailAsset)
+        #expect(try !navigation(audio: false, selectedLaneAvailable: false).hasPlayableDetailAsset)
+        #expect(try !navigation(focus: "S1", audio: false, selectedLaneAvailable: true).hasPlayableDetailAsset)
     }
 
     @Test func unrelatedOrUnresolvedAudioCannotDriveTheDetailPlayer() throws {

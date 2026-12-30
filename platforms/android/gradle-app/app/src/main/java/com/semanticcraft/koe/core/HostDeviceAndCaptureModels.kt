@@ -356,6 +356,9 @@ data class PlaybackSnapshot(
     val lanes: List<PlaybackLaneSnapshot> = emptyList(),
     val asset: PlaybackAssetSnapshot? = null,
 ) {
+    // A selected Opus lane gets its WAV preview on the first play request.
+    val canRequestPlayback: Boolean get() = asset != null || lanes.any { it.id == lane && it.available }
+
     fun updatingProgress(positionMs: Long, isPlaying: Boolean): PlaybackSnapshot =
         copy(positionMs = positionMs, isPlaying = isPlaying)
 

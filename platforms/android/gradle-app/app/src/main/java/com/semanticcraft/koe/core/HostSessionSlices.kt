@@ -229,7 +229,7 @@ data class NavigationChromeSlice(
                 detailId = snapshot.detail?.id,
                 detailTitle = snapshot.detail?.title,
                 detailDurationMs = snapshot.detail?.durationMs ?: 0L,
-                hasPlayableDetailAsset = snapshot.playback.asset != null &&
+                hasPlayableDetailAsset = snapshot.playback.canRequestPlayback &&
                     snapshot.playback.recordId == snapshot.detail?.id,
                 hasConnectGuide = snapshot.device.guide != null,
                 activeCaptureMode = snapshot.activeCapture?.mode,

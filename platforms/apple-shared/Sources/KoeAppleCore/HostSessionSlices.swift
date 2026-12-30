@@ -88,13 +88,13 @@ public struct NavigationChromeSlice: Equatable, Sendable {
 
     private static func hasDetailAsset(_ snapshot: HostSnapshot) -> Bool {
         guard let detail = snapshot.detail, let id = snapshot.playback.recordId,
-              snapshot.playback.asset != nil else { return false }
+              snapshot.playback.canRequestPlayback else { return false }
         if id == detail.id { return true }
         // Only the focused, versioned source can bind another file to this detail.
         guard detail.inputVersion != nil, let focus = snapshot.focusSegmentId,
               let segment = detail.segments.first(where: { $0.id == focus }),
               segment.recordId == id, segment.segmentId?.isEmpty == false else { return false }
-        return segment.timed != false && segment.startMs < segment.endMs
+        return segment.canReplay && segment.startMs < segment.endMs
     }
 }
 

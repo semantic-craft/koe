@@ -54,6 +54,34 @@ class RecordsWindowAndSearchUiTest {
     @get:Rule
     val ui = createRobolectricComposeRule()
 
+    @Test
+    fun transcriptKeepsTextAndTimeButOnlyOffersReplayForTheAvailablePart() {
+        val detail = HostJson.json.decodeFromString(RecordDetailSnapshot.serializer(), """
+            {"id":"head","title":"跨段回听","inputVersion":7,"durationMs":19000,
+             "segments":[
+                {"id":"S1","text":"第一段有原音。","startMs":0,"endMs":8000,"timed":true,
+                 "recordId":"head","segmentId":"S1","audioAvailable":true},
+                {"id":"S2","text":"第二段只有文字。","startMs":8000,"endMs":19000,"timed":true,
+                 "recordId":"tail","segmentId":"S1","audioAvailable":false}
+             ]}
+        """.trimIndent())
+        val bridge = fakeRecordsBridge(HostSnapshot.empty.copy(generation = 1L, detail = detail))
+        val store = HostSessionStore("/tmp/koe-partial-media", bridge = bridge)
+        try {
+            ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+            ui.onNodeWithText("原文").performClick()
+            ui.onNodeWithText("第二段只有文字。").assertIsDisplayed()
+            ui.onNodeWithTag("segment-time-S1").assertIsDisplayed()
+            ui.onNodeWithTag("segment-time-S2").assertDoesNotExist()
+            ui.onNodeWithText("回听 00:08").assertDoesNotExist()
+            ui.onNodeWithText("00:08", substring = true).assertIsDisplayed()
+            ui.onNodeWithText("这段原音不可用", substring = true).assertIsDisplayed()
+            assertFalse(bridge.dispatchedCommands.any { it["type"]?.jsonPrimitive?.content in setOf("playback", "seek") })
+        } finally {
+            store.shutdown()
+        }
+    }
+
     private fun fakeRecordsBridge(
         initial: HostSnapshot,
         searchResults: List<RecordSearchHitSnapshot> = emptyList(),

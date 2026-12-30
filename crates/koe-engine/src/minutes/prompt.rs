@@ -178,6 +178,12 @@ pub fn build_meeting_minutes_system_prompt(
         _ => "\n- chapters 以 S1 开头，按原文顺序严格递增标出各章第一句和简短语义标题。话题中断后再回来另起一章。topics 仍按主题归纳。organized 写成可连读的整理稿，每段列齐原句编号，保留归属、限定、异议和更正，去除口头重复。简短录音可只写一章一段。",
     });
 
+    custom_rule.push_str(match locale_code {
+        "en" => "\n- Each organized entry must be an object with text and a nonempty sources array of actual sentence IDs. Never use plain strings. If no paragraph can be cited, return [].",
+        "ja" => "\n- organized の各段落は text と空でない sources 配列を持つオブジェクトにし、原文の番号を示してください。文字列だけの配列は禁止です。出典を示せない場合は [] を返してください。",
+        _ => "\n- organized 中每段都必须是含 text 和 sources 的对象。sources 用非空数组列出真实原句编号。禁止直接填写字符串。没有可引用的段落就返回 []。",
+    });
+
     let vocab_rule = if clean_vocab.is_empty() {
         String::new()
     } else {

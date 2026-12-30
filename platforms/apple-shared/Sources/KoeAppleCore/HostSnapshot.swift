@@ -50,6 +50,8 @@ public struct SegmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let startMs: UInt64
     public let endMs: UInt64
     public var timed: Bool?
+    public let audioAvailable: Bool?
+    public var canReplay: Bool { timed != false && audioAvailable != false }
     public let speaker: String?
     // id is entry-wide. These optional fields identify the original sentence within its recording.
     public let recordId: String?
@@ -60,18 +62,19 @@ public struct SegmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let marksMs: [UInt64]
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, originalText, isEdited, startMs, endMs, timed, speaker
+        case id, text, originalText, isEdited, startMs, endMs, timed, speaker, audioAvailable
         case recordId, segmentId, contentRevision, revision, marksMs, fileStartMs
     }
 
     public init(id: String, text: String, originalText: String? = nil, isEdited: Bool = false,
                 startMs: UInt64, endMs: UInt64, timed: Bool? = nil, speaker: String? = nil,
                 recordId: String? = nil, segmentId: String? = nil, contentRevision: UInt64? = nil,
-                revision: UInt32? = nil, marksMs: [UInt64] = []) {
+                revision: UInt32? = nil, marksMs: [UInt64] = [], audioAvailable: Bool? = nil) {
         self.id = id; self.text = text; self.originalText = originalText; self.isEdited = isEdited
         self.startMs = startMs; self.endMs = endMs; self.timed = timed; self.speaker = speaker
         self.recordId = recordId; self.segmentId = segmentId; self.contentRevision = contentRevision
         self.revision = revision; self.marksMs = marksMs
+        self.audioAvailable = audioAvailable
     }
 }
 
@@ -85,6 +88,7 @@ extension SegmentSnapshot {
         startMs = try c.decode(UInt64.self, forKey: .startMs)
         endMs = try c.decode(UInt64.self, forKey: .endMs)
         timed = try c.decodeIfPresent(Bool.self, forKey: .timed)
+        audioAvailable = try c.decodeIfPresent(Bool.self, forKey: .audioAvailable)
         speaker = try c.decodeIfPresent(String.self, forKey: .speaker)
         recordId = try c.decodeIfPresent(String.self, forKey: .recordId)
         segmentId = try c.decodeIfPresent(String.self, forKey: .segmentId)

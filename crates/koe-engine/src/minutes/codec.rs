@@ -215,7 +215,15 @@ fn parse_meeting_minutes_json_inner(
     let parse_point_list = |key: &str| -> Result<Vec<MinutePoint>, MinutesValidationError> {
         match map.get(key) {
             None | Some(JsonValue::Null) => Ok(Vec::new()),
-            Some(JsonValue::Array(items)) => items.iter().map(parse_point).collect(),
+            Some(JsonValue::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    if key == "organized" && item.as_str().is_some() {
+                        return Err(MinutesValidationError::UncitedParagraph);
+                    }
+                    parse_point(item)
+                })
+                .collect(),
             _ => Err(MinutesValidationError::InvalidJson(format!(
                 "field '{key}' must be an array"
             ))),

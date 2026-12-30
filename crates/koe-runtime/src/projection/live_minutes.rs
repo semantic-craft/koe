@@ -16,7 +16,7 @@ use koe_engine::product::{
 };
 use overview::overview_points;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,6 +232,7 @@ struct SentenceOrigin {
     revision: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     file_start_ms: Option<u64>,
+    audio_available: bool,
 }
 
 impl TranscriptLine {
@@ -239,6 +240,7 @@ impl TranscriptLine {
         line: &UtteranceSegment,
         read: Option<&VoiceNoteRead>,
         record: &ProductRecord,
+        playable: &BTreeSet<&str>,
     ) -> Self {
         let mut result = Self::from(line);
         if let Some(source) = read.and_then(|r| r.source(line.id)) {
@@ -247,6 +249,7 @@ impl TranscriptLine {
                 segment_id: Some(source.source.segment_id.to_string()),
                 content_revision: source.content_revision,
                 revision: source.revision,
+                audio_available: playable.contains(source.source.record_id.as_str()),
                 file_start_ms: read
                     .and_then(|r| r.file_position(line.start_ms))
                     .filter(|(id, _)| *id == source.source.record_id && line.duration_ms() > 0)
@@ -259,6 +262,7 @@ impl TranscriptLine {
                 content_revision: record.content_revision,
                 revision: line.revision,
                 file_start_ms: None,
+                audio_available: playable.contains(record.aggregate.recording_id.as_str()),
             });
         }
         result

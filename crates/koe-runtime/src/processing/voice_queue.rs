@@ -283,8 +283,9 @@ impl ProcessingHub {
         let step = match result {
             Ok(text) => match plan.accept(&note.progress, note.grant, text) {
                 Ok(step) => step,
-                Err(voice_note::Error::Invalid(MinutesValidationError::InvalidJson(_)))
-                    if note.grant == Grant::Note
+                Err(voice_note::Error::Invalid(ref error))
+                    if retryable_minutes_format(error)
+                        && note.grant == Grant::Note
                         && !self.summary_validation_retried.contains(&retry_key) =>
                 {
                     retry = true;
@@ -336,7 +337,12 @@ impl ProcessingHub {
                         system: system.clone(),
                     },
                     config,
-                    ProviderTask::Chat { system, user },
+                    // Only the outgoing request gets the correction. The checkpoint
+                    // signature and subsequent blocks share the original instructions.
+                    ProviderTask::Chat {
+                        system: if retry { minutes_retry_prompt(system) } else { system },
+                        user,
+                    },
                 );
             }
             Step::Complete(minutes) => {

@@ -164,7 +164,7 @@ class HostSessionStore(
             error = error,
             expectedPlaybackRequestId = currentPlayback.requestId,
             canAutoPlay = error == null && recordDetail.value.detail?.id == detailId &&
-                currentPlayback.recordId == recordId && currentPlayback.asset != null && !currentPlayback.isPlaying,
+                currentPlayback.recordId == recordId && currentPlayback.canRequestPlayback && !currentPlayback.isPlaying,
         )
     }
 
@@ -187,7 +187,7 @@ class HostSessionStore(
                         currentSnapshot.focusSegmentId?.let { currentSnapshot.detail?.voiceSource(it)?.open() } == voice) &&
                     currentPlayback.recordId == expectedRecordId &&
                     currentPlayback.requestId == expectedRequestId &&
-                    currentPlayback.asset != null &&
+                    currentPlayback.canRequestPlayback &&
                     !currentPlayback.isPlaying
             }
         }

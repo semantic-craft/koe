@@ -1217,10 +1217,18 @@ impl KoeRuntime {
         read: Option<&koe_client_services::product_store::VoiceNoteRead>,
     ) -> (Vec<TranscriptLine>, Vec<u64>) {
         let aggregate = &record.aggregate;
+        // Timing survives a text-only restore. Check each physical file once, independent
+        // of which file is selected in the player.
+        let playable: BTreeSet<_> = read
+            .into_iter()
+            .flat_map(|r| r.members.members.iter().map(|m| m.record_id.as_str()))
+            .chain(read.is_none().then_some(header.id()))
+            .filter(|id| self.has_playback_audio(id))
+            .collect();
         let mut lines: Vec<_> = aggregate
             .spine
             .iter()
-            .map(|line| TranscriptLine::from_reading(line, read, record))
+            .map(|line| TranscriptLine::from_reading(line, read, record, &playable))
             .collect();
         // The note ledger preserves repeated taps. Aggregate bookmarks can be deduplicated.
         let marks = self

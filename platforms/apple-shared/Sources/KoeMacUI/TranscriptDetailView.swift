@@ -219,6 +219,11 @@ struct TranscriptDetailView: View {
         let isFocused = store.recordDetail.focusSegmentId == segment.id
         return VStack(alignment: .leading, spacing: AppSpacing.md) {
             segmentHeader(segment)
+            if segment.timed != false && segment.audioAvailable == false {
+                Text("这段原音不可用")
+                    .font(.system(size: AppFontSizes.xs))
+                    .foregroundStyle(AppColors.textSecondary)
+            }
             if namingSegmentId == segment.id && detail.canEditTranscript {
                 segmentSpeakerEditor(segment)
             }
@@ -282,15 +287,15 @@ struct TranscriptDetailView: View {
     private func segmentHeader(_ segment: SegmentSnapshot) -> some View {
         HStack(spacing: AppSpacing.sm) {
             Button {
-                if segment.timed != false { store.send(detail.openSourceCommand(for: segment)) }
+                if segment.canReplay { store.send(detail.openSourceCommand(for: segment)) }
             } label: {
                 Text(segment.timed == false ? "无时码" : TimeLabel.duration(segment.startMs))
                     .monospacedDigit()
                     .font(.system(size: AppFontSizes.xs, weight: .semibold))
-                    .foregroundStyle(segment.timed == false ? AppColors.textMuted : AppColors.brandAccent)
+                    .foregroundStyle(segment.canReplay ? AppColors.brandAccent : AppColors.textMuted)
             }
             .buttonStyle(.plain)
-            .disabled(segment.timed == false)
+            .disabled(!segment.canReplay)
             .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentTimestampButton(segment.id))
 
             if !segment.marksMs.isEmpty {
