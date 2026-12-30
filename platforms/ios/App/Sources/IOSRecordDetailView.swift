@@ -631,7 +631,8 @@ struct IOSRecordDetailView: View {
                         }
                         if isFocused && segment.timed == false {
                             Text("这句没有时间信息").font(.footnote).foregroundStyle(IOSColors.textSecondary)
-                        } else if isFocused && store.playback.recordId == source.recordId && store.playback.asset == nil {
+                        } else if segment.timed != false && (segment.audioAvailable == false ||
+                            (segment.audioAvailable == nil && isFocused && store.playback.recordId == source.recordId && !store.playback.canRequestPlayback)) {
                             Text("这段原音不可用").font(.footnote).foregroundStyle(IOSColors.textSecondary)
                         }
                         Text(segment.text).textSelection(.enabled)

@@ -25,6 +25,8 @@ fn record_validation_pass() {
 pub enum MinutesValidationError {
     /// Raw output was not valid JSON or missed required schema fields.
     InvalidJson(String),
+    /// A plain string in `organized` cannot carry its own source sentence IDs.
+    UncitedParagraph,
     /// `schemaVersion` was neither `1` nor `2`.
     UnsupportedSchemaVersion(i64),
     /// A claim referenced an empty citation list or a [`SegmentId`] outside `spine`.

@@ -641,6 +641,43 @@ fn search_manual_item_wins_over_matching_metadata_and_preserves_filters() {
 }
 
 #[test]
+fn empty_audio_files_cannot_enable_replay_for_timed_text() {
+    let (dir, mut runtime) = split_voice_note("head", "tail");
+    recording_assets::save_opus(&dir.0, "tail", &[]).unwrap();
+    std::fs::write(recording_assets::audio_path(&dir.0, "head").unwrap(), []).unwrap();
+    let selected = command(&mut runtime, json!({"type":"select_record","recordId":"head"}));
+    for index in [0, 1] {
+        assert_eq!(selected["detail"]["segments"][index]["audioAvailable"], false);
+    }
+    assert!(selected["playback"]["asset"].is_null());
+}
+
+#[test]
+fn timed_text_remains_addressable_without_offering_unavailable_audio() {
+    let (dir, mut runtime) = split_voice_note("head", "tail");
+    let selected = command(&mut runtime, json!({"type":"select_record","recordId":"head"}));
+    let parts = &selected["detail"]["segments"];
+    for index in [0, 1] {
+        assert_eq!(parts[index]["timed"], true);
+        assert_eq!(parts[index]["audioAvailable"], false);
+    }
+    let mut wav = koe_engine::wav::OpusWave::wav_header_with_rate(192_000, 16_000).to_vec();
+    wav.resize(192_044, 0);
+    let path = recording_assets::save_audio(&dir.0, "tail", &wav).unwrap();
+    let jumped = command(&mut runtime, json!({"type":"open_source","recordId":"head","segmentId":"S1"}));
+    assert_eq!(jumped["focusSegmentId"], "S1");
+    assert_eq!(jumped["detail"]["segments"][0]["audioAvailable"], false);
+    assert_eq!(jumped["detail"]["segments"][1]["audioAvailable"], true);
+    assert!(jumped["playback"]["asset"].is_null());
+    assert_eq!(jumped["playback"]["isPlaying"], false);
+    std::fs::remove_file(path).unwrap();
+    let missing = command(&mut runtime, json!({"type":"open_source","recordId":"tail","segmentId":"S1"}));
+    assert_eq!(missing["focusSegmentId"], "S2");
+    assert_eq!(missing["detail"]["segments"][1]["audioAvailable"], false);
+    assert_eq!(missing["detail"]["segments"][1]["text"], "tail");
+}
+
+#[test]
 fn voice_source_follows_the_physical_file_and_note_sentence_in_both_directions() {
     let (dir, mut runtime) = split_voice_note("head", "tail");
     let mut audio = koe_engine::wav::OpusWave::wav_header_with_rate(192_000, 16_000).to_vec();

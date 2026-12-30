@@ -316,6 +316,66 @@ fn reply_note_block(rt: &mut KoeRuntime, text: &str) {
     reply_note(rt, Ok(reply.to_string()));
 }
 
+fn take_minutes_request(rt: &mut KoeRuntime) -> (String, String) {
+    let Some(ProviderTask::Chat { system, user }) = rt.processing.captured_task.take() else {
+        panic!("expected a minutes request");
+    };
+    (system, user)
+}
+
+fn uncited_paragraph() -> String {
+    json!({"schemaVersion":2, "title":"原稿", "overview":"准备出发",
+           "topics":[{"text":"准备出发","summary":"准备出发","sources":["S1"]}],
+           "organized":["不可复用的无来源段落"]}).to_string()
+}
+
+#[test]
+fn uncited_paragraph_retry_corrects_only_the_failed_block_and_preserves_progress() {
+    let (_dir, mut rt) = long_voice_note(true, None);
+    rt.start_summary("a").unwrap();
+    reply_note_block(&mut rt, "准备出发");
+    let (initial, block) = take_minutes_request(&mut rt);
+    reply_note(&mut rt, Ok(uncited_paragraph()));
+    let (retry, repeated) = take_minutes_request(&mut rt);
+    assert_eq!(block, repeated);
+    assert!(block.contains("改成明天走"));
+    assert_ne!(initial, retry, "blind retry repeated the same instructions");
+    assert!(retry.contains("organized") && retry.contains("sources") && retry.contains("字符串"));
+    assert!(!retry.contains("不可复用"));
+    reply_note_block(&mut rt, "改成明天走");
+    let (assembly, _) = take_minutes_request(&mut rt);
+    assert_eq!(assembly, initial);
+    reply_note_block(&mut rt, "改成明天走");
+    assert!(rt.store.voice_note_edition("a").unwrap().is_some());
+    assert!(rt.processing.pending.is_empty());
+}
+
+#[test]
+fn uncited_paragraph_twice_stops_with_specific_feedback_and_keeps_the_original() {
+    let dir = TempDir::new("minutes-format");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    configure_voice_test(&mut rt);
+    seed_cloud_audio_record(&mut rt, &dir.0, "a", true);
+    rt.start_summary("a").unwrap();
+    reply_note_block(&mut rt, "existing text");
+    let old = rt.store.record("a").unwrap();
+    assert!(old.published_minutes().is_some());
+    rt.start_summary("a").unwrap();
+    let (initial, original) = take_minutes_request(&mut rt);
+    reply_note(&mut rt, Ok(uncited_paragraph()));
+    let (retry, same) = take_minutes_request(&mut rt);
+    assert_eq!(original, same);
+    reply_note(&mut rt, Ok(uncited_paragraph()));
+    assert!(rt.processing.pending.is_empty());
+    let message = rt.error_str().unwrap();
+    assert!(message.contains("段落") && message.contains("来源") && message.contains("重新整理"), "{message}");
+    assert!(!message.contains("不可复用"));
+    assert_ne!(initial, retry);
+    let kept = rt.store.record("a").unwrap();
+    assert_eq!(old.aggregate, kept.aggregate);
+    assert_eq!(old.writing, kept.writing);
+}
+
 #[test]
 fn long_voice_note_final_failure_keeps_only_sourced_sections() {
     let (_dir, mut rt) = long_voice_note(true, None);

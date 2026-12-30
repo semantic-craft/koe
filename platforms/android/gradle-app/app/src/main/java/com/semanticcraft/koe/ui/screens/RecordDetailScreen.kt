@@ -251,12 +251,12 @@ fun RecordDetailScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 highlights.forEach { (source, line) ->
-                    val timed = detail?.segments?.firstOrNull { it.id == line.globalSegmentId }?.timed != false
+                    val canReplay = detail?.segments?.firstOrNull { it.id == line.globalSegmentId }?.canReplay == true
                     val preview = remember(source.quote) { highlightPreview(source.quote) }
                     KoeFilterChip(
-                        if (timed) "回听 ${TimeLabel.duration(source.startMs)} $preview" else "原话 $preview",
+                        if (canReplay) "回听 ${TimeLabel.duration(source.startMs)} $preview" else "原话 $preview",
                         line.globalSegmentId == slice.focusSegmentId,
-                        { openLine(line, replay = timed) },
+                        { openLine(line, replay = canReplay) },
                         Modifier.testTag("record-detail-highlight-chip-${line.globalSegmentId}"),
                     )
                 }
@@ -408,7 +408,7 @@ fun RecordDetailScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            if (segment.timed != false) Surface(
+                                            if (segment.canReplay) Surface(
                                                 onClick = {
                                                     if (line?.open() is HostCommand.OpenVoiceSource) {
                                                         openLine(line, replay = true)
@@ -438,6 +438,13 @@ fun RecordDetailScreen(
                                                     style = TextStyle(fontFeatureSettings = KoeTabularDigits),
                                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                                 )
+                                            } else if (segment.timed != false) {
+                                                Text(
+                                                    text = TimeLabel.duration(segment.startMs),
+                                                    color = colors.textSecondary,
+                                                    fontSize = KoeFontSizes.xs,
+                                                    style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                                                )
                                             }
                                             val speaker = segment.speaker
                                             if (!speaker.isNullOrBlank()) {
@@ -446,6 +453,9 @@ fun RecordDetailScreen(
                                             if (isFocused) {
                                                 KoeBadge(text = "定位段落", tint = colors.brand)
                                             }
+                                        }
+                                        if (segment.timed != false && segment.audioAvailable == false) {
+                                            Text("这段原音不可用", color = colors.textSecondary, fontSize = KoeFontSizes.xs)
                                         }
                                         SelectionContainer {
                                             Text(

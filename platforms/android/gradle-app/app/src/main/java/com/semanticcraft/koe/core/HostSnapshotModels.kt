@@ -165,7 +165,10 @@ data class SegmentSnapshot(
     val contentRevision: Long? = null,
     val revision: Long? = null,
     val marksMs: List<Long> = emptyList(),
-)
+    val audioAvailable: Boolean? = null,
+) {
+    val canReplay: Boolean get() = timed != false && audioAvailable != false
+}
 
 @Serializable
 data class ReviewCountsSnapshot(

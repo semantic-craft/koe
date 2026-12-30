@@ -83,10 +83,22 @@ impl From<StoreError> for CompletionError {
 const MINUTES_INSTRUCTIONS: &str =
     "只写有来源的结论、行动和记忆。没有信息的栏目留空。若用户消息开头标明录音仍在继续，保留未决事项，不推测后续内容。";
 
+fn minutes_retry_prompt(mut system: String) -> String {
+    system.push_str(
+        "\n上次结果未通过格式校验。请根据原话重新输出完整 JSON。逐段检查 organized，每项必须是对象，不能是字符串。把段落正文放在 text，把该段所依据的原句编号放在 sources 数组。只使用本次输入中存在的编号。"
+    );
+    system
+}
+
+fn retryable_minutes_format(error: &MinutesValidationError) -> bool {
+    matches!(error, MinutesValidationError::InvalidJson(_) | MinutesValidationError::UncitedParagraph)
+}
+
 fn invalid_minutes(error: MinutesValidationError) -> CompletionError {
-    let retryable_json = matches!(error, MinutesValidationError::InvalidJson(_));
+    let retryable_json = retryable_minutes_format(&error);
     let category = match error {
         MinutesValidationError::InvalidJson(_) => "JSON 格式或字段无效",
+        MinutesValidationError::UncitedParagraph => "整理稿段落缺少来源",
         MinutesValidationError::UnsupportedSchemaVersion(_) => "纪要格式版本不受支持",
         MinutesValidationError::InvalidCitation { .. } => "原句编号无效",
         MinutesValidationError::UngroundedHeardVariant { .. } => "术语听写缺少来源",
@@ -96,7 +108,7 @@ fn invalid_minutes(error: MinutesValidationError) -> CompletionError {
     };
     let message = format!("模型返回的纪要校验失败（{category}）");
     if retryable_json {
-        CompletionError::InvalidMinutesJson(message)
+        CompletionError::InvalidMinutesJson(format!("{message}，请重新整理。"))
     } else {
         CompletionError::Invalid(message)
     }
@@ -837,7 +849,10 @@ impl ProcessingHub {
             }
             return self.start_voice_note(store, job_seq, id, explicit);
         }
-        let system = minutes_system_prompt(store, record.mode);
+        let mut system = minutes_system_prompt(store, record.mode);
+        if self.summary_validation_retried.contains(&(id.to_owned(), record.content_revision)) {
+            system = minutes_retry_prompt(system);
+        }
         let sources = record
             .aggregate
             .spine

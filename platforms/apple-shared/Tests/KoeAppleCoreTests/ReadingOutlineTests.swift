@@ -2,6 +2,19 @@ import Foundation
 import Testing
 @testable import KoeAppleCore
 
+@Test func timedTranscriptRetainsPerFileAudioAvailability() throws {
+    let json = #"[{"id":"S1","text":"可回听","startMs":0,"endMs":1120,"timed":true,"audioAvailable":true},{"id":"S2","text":"只读","startMs":8000,"endMs":9200,"timed":true,"audioAvailable":false},{"id":"S3","text":"旧快照","startMs":9300,"endMs":9400}]"#
+    let lines = try JSONDecoder().decode([SegmentSnapshot].self, from: Data(json.utf8))
+    #expect(lines[1].timed == true)
+    #expect(lines[1].startMs == 8000)
+    #expect(lines.map(\.canReplay) == [true, false, true])
+    let encoded = try JSONEncoder().encode(lines)
+    let data = try #require(JSONSerialization.jsonObject(with: encoded) as? [[String: Any]])
+    #expect(data[0]["audioAvailable"] as? Bool == true)
+    #expect(data[1]["audioAvailable"] as? Bool == false)
+    #expect(data[2]["audioAvailable"] == nil)
+}
+
 @Test func chaptersResolveStableTranscriptIDsRegardlessOfHeaderCount() throws {
     let platforms = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent()

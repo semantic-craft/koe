@@ -415,6 +415,7 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
                 let fields = line.as_object_mut().unwrap();
                 assert_eq!(fields.remove("contentRevision"), Some(json!(1)));
                 assert_eq!(fields.remove("revision"), Some(json!(1)));
+                assert_eq!(fields.remove("audioAvailable"), Some(json!(false)));
             }
         };
         for card in state["workspaces"]["quickNote"]["cards"].as_array_mut().unwrap() {

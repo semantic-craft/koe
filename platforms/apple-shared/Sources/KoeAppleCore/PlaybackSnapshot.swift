@@ -10,6 +10,11 @@ public struct PlaybackSnapshot: Codable, Equatable, Sendable {
     public let lanes: [PlaybackLaneSnapshot]
     public let asset: PlaybackAssetSnapshot?
 
+    // A selected Opus lane gets its WAV preview on the first play request.
+    public var canRequestPlayback: Bool {
+        asset != nil || lanes.contains { $0.id == lane && $0.available }
+    }
+
     public init(
         recordId: String?,
         positionMs: UInt64,
