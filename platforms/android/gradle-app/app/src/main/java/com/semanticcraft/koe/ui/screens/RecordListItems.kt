@@ -114,6 +114,16 @@ internal fun RecordRowCard(
     }
 }
 
+private fun categoryLabel(category: String?): String? = when (category) {
+    "title" -> "标题"
+    "project" -> "项目"
+    "summary" -> "纪要"
+    "item" -> "事项"
+    "transcript" -> "原文"
+    "mode" -> "模式"
+    else -> null
+}
+
 @Composable
 internal fun RecordSearchHitCard(
     hit: RecordSearchHitSnapshot,
@@ -145,14 +155,20 @@ internal fun RecordSearchHitCard(
             }
 
             val snippetText = hit.snippet.ifBlank { record.preview }
-            if (snippetText.isNotBlank()) {
-                Text(
-                    text = snippetText,
-                    color = colors.textSecondary,
-                    fontSize = KoeFontSizes.xs,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            val category = categoryLabel(hit.category)
+            if (snippetText.isNotBlank() || category != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (category != null) KoeBadge(category)
+                    if (snippetText.isNotBlank()) {
+                        Text(
+                            text = snippetText,
+                            color = colors.textSecondary,
+                            fontSize = KoeFontSizes.xs,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
 
             Row(

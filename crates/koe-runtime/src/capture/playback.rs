@@ -1,3 +1,6 @@
+mod listening;
+pub(crate) use listening::{ListeningState, ResumeListening};
+
 use crate::KoeRuntime;
 use koe_client_services::recording_assets;
 use koe_engine::product::{CaptureLaneRecord, ProductRecord};
@@ -187,10 +190,11 @@ impl KoeRuntime {
     }
 
     fn selected_playback_lane(&self) -> Option<PlaybackLane> {
-        let record = self
-            .store
-            .record(self.selection.playback.record.as_deref()?)
-            .filter(|r| r.is_live())?;
+        self.preferred_playback_lane(self.selection.playback.record.as_deref()?)
+    }
+
+    fn preferred_playback_lane(&self, id: &str) -> Option<PlaybackLane> {
+        let record = self.store.record(id).filter(|r| r.is_live())?;
         let lanes = self.playback_lanes(&record);
         let index = lanes
             .iter()

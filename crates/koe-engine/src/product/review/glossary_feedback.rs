@@ -426,6 +426,8 @@ mod tests {
             fishbones: vec![],
             terms: vec![candidate(name, heard, vec![last, first])],
             custom_sections: vec![],
+            chapters: vec![],
+            organized: vec![],
             review_items: vec![],
         };
         ws.complete_summary(&key, minutes)?;

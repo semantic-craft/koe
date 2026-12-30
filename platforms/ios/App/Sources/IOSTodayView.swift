@@ -5,6 +5,7 @@ struct IOSTodayView: View {
     let store: HostSessionStore
     let onOpenDevice: () -> Void
     let onOpenWorkspace: (IOSModeWorkspaceRoute) -> Void
+    var onOpenRecording: (HostCommand) -> Void = { _ in }
     @Environment(DjiStagedVolumeImporter.self) private var importer: DjiStagedVolumeImporter?
     @State private var djiExpanded: Bool?
 
@@ -35,6 +36,10 @@ struct IOSTodayView: View {
                 }
 
                 recordingSection(today, quickNote: cards.first { $0.id == HostSection.notes.rawValue })
+
+                if today.hasRecordingActions {
+                    IOSCard { TodayRecordingActions(today: today, secondary: IOSColors.textSecondary, open: onOpenRecording) }
+                }
 
                 IOSCard {
                     VStack(spacing: 10) {

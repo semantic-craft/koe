@@ -45,6 +45,8 @@ impl<'a> NoteAssembly<'a> {
             terms: vec![],
             custom_sections: vec![],
             fishbones: vec![],
+            chapters: vec![],
+            organized: vec![],
             review_items: vec![],
         };
         let mut message = String::from(INSTRUCTIONS);
@@ -132,6 +134,24 @@ impl<'a> NoteAssembly<'a> {
             {
                 retain_history(&mut part.topics, point);
             }
+            // Map block-local chapters back to the original transcript clock.
+            for chapter in part.chapters {
+                let id = block.line(chapter.segment_id)?.source.segment_id;
+                if local
+                    .chapters
+                    .last()
+                    .is_some_and(|prev| prev.segment_id >= id)
+                    || (local.chapters.is_empty() && id.ordinal() != 1)
+                {
+                    continue;
+                }
+                local.chapters.push(crate::domain::SummaryChapter {
+                    title: chapter.title,
+                    segment_id: id,
+                    start_ms: spine.get(id)?.start_ms,
+                });
+            }
+            local.organized.extend(part.organized);
             local.topics.extend(part.topics);
             local.questions.extend(part.questions);
             local.terms.extend(part.terms);
@@ -172,6 +192,9 @@ impl<'a> NoteAssembly<'a> {
         let edited = raw
             .and_then(|s| parse_meeting_minutes_json(s, self.spine).ok())
             .and_then(|mut note| {
+                if note.chapters.is_empty() {
+                    note.chapters.clone_from(&self.local.chapters);
+                }
                 let mut covered = BTreeSet::new();
                 visit_claims(&mut note, self.spine, |_, _, ids| {
                     covered.extend(ids.iter().copied());
@@ -384,6 +407,7 @@ fn visit_claims(
         }
     }
     for (kind, points) in [
+        ("整理段落", &mut note.organized),
         ("当时行动", &mut note.actions),
         ("当时决定", &mut note.decisions),
         ("问题", &mut note.questions),

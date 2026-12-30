@@ -1,6 +1,6 @@
 mod manual_marks;
 
-use super::{batch_recovery_tests::read_http_request, common::poll_until};
+use super::common::{poll_timers_until, read_http_request};
 use koe_engine::product::ReviewState;
 use std::{
     io::{ErrorKind, Write},
@@ -324,7 +324,7 @@ fn only_final_speech_triggers_one_summary_and_reading_never_requeues_it() {
     let body = json!({"choices":[{"message":{"content":minutes.to_string()}}]}).to_string();
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
     drop(stream);
-    poll_until(&mut runtime, 0, now, Duration::from_secs(5), |r| {
+    poll_timers_until(&mut runtime, 0, now, Duration::from_secs(5), |r| {
         r.record(&id).unwrap().aggregate.minutes.is_some()
     });
     assert_no_work(&runtime, &id, &chat);

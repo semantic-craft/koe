@@ -100,6 +100,26 @@ impl TransportSession {
         Some(file_id)
     }
 
+    /// Detach the last recorder's transfer and catalog while retaining its
+    /// on-disk prefix. Keep the new link's in-flight page request intact.
+    pub fn detach_previous_recorder(&mut self, received_catalog: bool) {
+        if self.active_offline_file_id().is_some()
+            || (!self.active_is_realtime && self.transfer.phase == TransferPhaseTag::Failed)
+        {
+            self.flush_active_offline_staging_checkpoint();
+            self.reset_active_transfer();
+        }
+        if !received_catalog {
+            self.catalog.clear();
+            self.raw_catalog.clear();
+            self.has_complete_catalog = false;
+        }
+        self.custody_receipts.clear();
+        self.paused_on_device = None;
+        self.paused_slices.clear();
+        self.pre_start_entries.clear();
+    }
+
     // The D3200 can stay busy after realtime capture until the BLE link resets.
     // Only a single unconfirmed request can own an error head with no file ID.
     pub(super) fn suspend_busy_offline_pull(&mut self, response_id: u32) -> bool {

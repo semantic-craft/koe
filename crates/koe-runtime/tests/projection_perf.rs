@@ -354,6 +354,41 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
 
     let snapshot_with_legacy_fields = |rt: &KoeRuntime| {
         let mut state = snapshot(rt);
+        // Check the new workflow fields before comparing the unchanged v2
+        // fingerprints. This fixture contains text-only notes, not recordings.
+        let root = state.as_object_mut().unwrap();
+        assert_eq!(
+            root.remove("pendingQueue"),
+            Some(json!({
+                "totalCount":0,"items":[],"currentId":null,"nextId":null
+            }))
+        );
+        assert_eq!(root.remove("resumeListening"), Some(Value::Null));
+        assert_eq!(
+            root.remove("libraryBackup"),
+            Some(json!({
+                "intervalDays":0,"keepCount":3,"includeAudio":true,"busy":false,
+                "status":"","lastSuccessEpochSec":0,"entries":[],"preview":null
+            }))
+        );
+        let device = root["device"].as_object_mut().unwrap();
+        assert_eq!(device.remove("autoDownload"), Some(json!(true)));
+        assert_eq!(device.remove("catalogHistory"), Some(Value::Null));
+        let detail = root["detail"].as_object_mut().unwrap();
+        assert_eq!(detail.remove("completedCloudChunks"), Some(json!(0)));
+        let writing = detail.remove("writing");
+        if detail["id"] == "meeting" {
+            assert_eq!(
+                writing,
+                Some(json!({
+                    "recordId":"meeting","inputVersion":1,"revision":0,"edited":false,"stale":false,
+                    "text":"核对交付时间","paragraphs":[{"text":"核对交付时间","citations":["S1"]}],
+                    "review":null
+                }))
+            );
+        } else {
+            assert!(writing.is_none());
+        }
         // Verify additive provenance before comparing the v2 fingerprints.
         for path in ["/detail/summary", "/workspaces/liveMinutes/liveSections",
                      "/workspaces/liveMinutes/finalSections"] {

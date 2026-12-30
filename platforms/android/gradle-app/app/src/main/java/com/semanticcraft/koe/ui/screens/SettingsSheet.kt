@@ -133,6 +133,8 @@ fun SettingsSheet(
     val provider = settings.provider
     val speech = settings.speech
     val inboxSync = settings.inboxSync
+    val backup = settings.libraryBackup
+    var showingBackup by rememberSaveable(backup != null) { mutableStateOf(false) }
     val context = LocalContext.current
     val colors = KoeTheme.colors
     val scope = rememberCoroutineScope()
@@ -207,6 +209,10 @@ fun SettingsSheet(
         updateDraft(draft.applyPreset(id, catalog))
     }
 
+    if (showingBackup && backup != null) {
+        LibraryBackupSheet(store, backup, navigation.effectiveError, onDismiss = { showingBackup = false })
+        return
+    }
     KoeModalSheet(onDismissRequest = onDismiss, modifier = modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Row(
@@ -383,6 +389,13 @@ fun SettingsSheet(
                         }
                     }
                 }
+            }
+
+            if (backup != null) {
+                KoePrimaryButton(
+                    "整库备份与恢复", { showingBackup = true },
+                    Modifier.fillMaxWidth().testTag("settings-library-backup"), isPrimary = false,
+                )
             }
 
             KoeCard {

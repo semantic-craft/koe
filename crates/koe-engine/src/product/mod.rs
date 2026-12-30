@@ -25,8 +25,8 @@ mod capture;
 mod record;
 pub use capture::CaptureLaneRecord;
 pub use record::{
-    MAX_SPEAKER_NAME_CHARS, MinutesFreshness, PersistedProductRecord, RestoredProductRecord,
-    TranscriptFinal, sanitize_speaker_lossy,
+    EditedNote, RecordWriting, SummaryDraft, MAX_SPEAKER_NAME_CHARS, MinutesFreshness,
+    PersistedProductRecord, RestoredProductRecord, TranscriptFinal, sanitize_speaker_lossy,
 };
 mod capture_timeline;
 pub use capture_timeline::{place_capture_span, CaptureSpan};
@@ -221,6 +221,17 @@ pub struct SourcedItem {
     pub completed: bool,
     /// Optional human-readable due date.
     pub due: Option<String>,
+    /// A user changed the text or date. This survives review resets and later
+    /// model output matching the edit.
+    pub user_edited: bool,
+}
+
+impl SourcedItem {
+    /// Only an untouched suggestion can still be owned by a published edition.
+    #[must_use]
+    pub fn is_unedited_proposal(&self) -> bool {
+        self.review == ReviewState::Proposed && !self.user_edited
+    }
 }
 
 /// An analysis request's stable ownership and input version.
@@ -457,6 +468,8 @@ pub struct ProductRecord {
     /// Content revision, preserved across storage reconstruction.
     pub content_revision: u64,
     pub(super) minutes_revision: Option<u64>,
+    /// Manuscript edits and the most recent unpublished revision.
+    pub writing: RecordWriting,
     /// Explicit highlighted utterances, including text with no audio timestamp.
     pub highlighted_segments: BTreeSet<SegmentId>,
     /// Expected native lanes, including explicitly interrupted or empty lanes.
@@ -990,6 +1003,7 @@ impl ProductWorkspace {
                 sources,
                 review: ReviewState::Proposed,
                 completed: false,
+                user_edited: false,
                 due: due
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty()),
@@ -1049,6 +1063,7 @@ impl ProductWorkspace {
         if item.text != clean || item.due != due {
             item.text = clean;
             item.due = due;
+            item.user_edited = true;
             self.changed();
         }
         Ok(())

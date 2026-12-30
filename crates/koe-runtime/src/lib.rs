@@ -9,6 +9,7 @@ mod diagnostics;
 mod dispatch;
 mod host;
 mod inbox_bridge;
+use workspace::library_backup;
 /// Centralized 28-tool MCP registry and step/poll dispatcher shared by native host and CLI.
 pub mod mcp_surface;
 mod observability;
@@ -160,6 +161,8 @@ pub(crate) struct RuntimeStepEntry {
 pub struct KoeRuntime {
     // The DJI worker must join before ProductStore releases the workspace lock.
     device: DeviceHub,
+    listening: capture::ListeningState,
+    library_backup: library_backup::LibraryBackup,
     store: ProductStore,
     root: PathBuf,
     generation: u64,
@@ -221,6 +224,16 @@ impl KoeRuntime {
         let processing = ProcessingHub::open(&root, credentials, wakeup.clone())?;
         let speech = speech::SpeechState::new(&root, wakeup.clone());
         let mut runtime = Self {
+            library_backup: if env.is_replay_mode() {
+                Default::default()
+            } else {
+                library_backup::LibraryBackup::open(&root)
+            },
+            listening: if env.is_replay_mode() {
+                Default::default()
+            } else {
+                capture::ListeningState::open(&root)
+            },
             device,
             store,
             speech,
@@ -290,6 +303,7 @@ impl KoeRuntime {
         );
         let speech = speech::SpeechState::new(&root, wakeup.clone());
         Ok(Self {
+            listening: Default::default(),
             device,
             store,
             speech,
@@ -318,6 +332,7 @@ impl KoeRuntime {
             window_request_action: None,
             wakeup,
             readonly_fast: true,
+            library_backup: Default::default(),
             startup_audio_housekeeping_pending: false,
             startup_speech_prep_model: None,
         })
@@ -360,6 +375,11 @@ impl KoeRuntime {
         }
 
         let mut best: Option<u64> = None;
+        min_delay(
+            &mut best,
+            self.library_backup.next_delay(now_epoch_sec),
+            immediate_delay_ms,
+        );
         let cloud_upload_err = self.ensure_meeting_audio_upload().is_err();
         if self.processing.has_ready_work(
             &self.store,
@@ -437,7 +457,8 @@ impl KoeRuntime {
         let dev = self.device.view();
         let proc_view = self.processing.view(&self.store);
         let cap = self.capture.view();
-        let owned_work = cap.has_microphone
+        let owned_work = self.library_backup.busy()
+            || cap.has_microphone
             || dev.ble_busy
             || dev.ble_has_pending_transfer_or_subscribe
             || dev.ble_has_pending_captures_or_finalized
@@ -885,6 +906,10 @@ impl KoeRuntime {
         self.store.record_header(id)
     }
 
+    fn entry_id<'a>(&'a self, id: &'a str) -> &'a str {
+        self.store.voice_note_entry_id(id).unwrap_or(id)
+    }
+
     /// Queries lightweight committed recording headers matching `query` in deterministic identifier order.
     #[must_use]
     pub fn query_headers(&self, query: RecordQuery) -> Vec<&RecordHeader> {
@@ -1193,6 +1218,7 @@ impl KoeRuntime {
             };
         }
 
+        let listening_dirty = self.remember_listening(record_id, clamped_pos, is_playing);
         self.selection.playback.position_ms = clamped_pos;
         self.selection.playback.playing = is_playing;
         self.generation = self.generation.saturating_add(1);
@@ -1204,7 +1230,7 @@ impl KoeRuntime {
             now_epoch_sec: eff_now,
             is_playing,
             applied: true,
-            needs_full_snapshot: clock_dirty,
+            needs_full_snapshot: clock_dirty || listening_dirty,
         }
     }
 
@@ -1278,7 +1304,13 @@ impl KoeRuntime {
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, String> {
         let result = self.store.transact_purge(target_ids, change);
-        self.finish_store_commit(result)
+        let receipt = self.finish_store_commit(result)?;
+        for id in target_ids {
+            if self.store.record_header(id.as_ref()).is_none() {
+                processing::cloud_asr::clear(&self.root, id.as_ref());
+            }
+        }
+        Ok(receipt)
     }
 
 
@@ -1548,6 +1580,7 @@ impl KoeRuntime {
         let analysis_progressed = self.drive_analysis_queue();
         self.drive_live_minutes(elapsed_ms);
         completed |= self.maybe_start_auto_offline_pull();
+        changed |= self.poll_library_backup(now);
         changed |= self
             .sweep_expired_local_audio(self.effective_now_sec(now))
             .removed_files
@@ -1852,18 +1885,25 @@ impl KoeRuntime {
     }
 
     pub(crate) fn maybe_start_auto_offline_pull(&mut self) -> bool {
+        if let Err(error) =
+            self.device
+                .reconcile_catalog_history(&self.root, &self.store, self.last_now_sec)
+        {
+            self.set_error(error);
+        }
         let quitting = self.is_quitting();
         let window = u64::from(self.effective_audio_retention_days()) * 86_400;
         let auto_sync_cutoff_epoch_sec =
             (window > 0 && self.last_now_sec > window).then(|| self.last_now_sec - window);
         let evicted_bean_ids = self.retention.evicted_bean_file_ids();
+        let salvage = quitting.then(|| self.capture.unsaved_cleanup_candidates());
         let (started, skip_error) = self.capture.with_bean_queues_mut(|active, targets| {
             self.device.maybe_start_auto_offline_pull(
                 &self.root,
                 &self.store,
                 evicted_bean_ids,
                 auto_sync_cutoff_epoch_sec,
-                quitting,
+                salvage.as_deref(),
                 (active, targets),
                 self.last_now_sec,
             )

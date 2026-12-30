@@ -1354,3 +1354,44 @@ fn newest_import_starts_before_older_hash_sorted_recordings() {
     assert_eq!(runtime.active_local_speech_jobs()[0].record_id, "dji-z");
     assert!(runtime.processing.is_auto_transcribe_queued("dji-a"));
 }
+
+#[test]
+fn auto_download_off_allows_quit_to_salvage_only_the_current_empty_live_capture() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    dispatch(
+        &mut runtime,
+        json!({"type":"set_bean_auto_download","enabled":false}),
+    );
+    let id = stop_empty_live_before_catalog(&mut runtime, 913);
+    runtime.poll_timers(2_000, NOW + 2);
+    assert_eq!(quit_phase(&runtime), "draining");
+
+    // An older unsaved record is not part of this shutdown.
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                "live-old".into(),
+                "Earlier".into(),
+                RecordOrigin::Bean,
+                999,
+                NOW - 1,
+                0,
+            )
+        })
+        .unwrap();
+    let mut page = 2u16.to_le_bytes().to_vec();
+    for fid in [999u32, 913] {
+        page.extend_from_slice(&fid.to_le_bytes());
+        page.extend_from_slice(&(NOW as u32 + 1).to_le_bytes());
+        page.extend_from_slice(&40u32.to_le_bytes());
+    }
+    reply_to_pending_catalog(&mut runtime, &rx(0x1b, 0x0e, &page));
+    assert!(runtime.device.test_session().is_file_in_flight(913));
+    runtime.ingest_ble_chunk(&file_head(913, 166), NOW + 2);
+    runtime.ingest_ble_chunk(&encrypted_audio(0), NOW + 2);
+    runtime.ingest_ble_chunk(&rx(0x1a, 0x0a, &913u32.to_le_bytes()), NOW + 2);
+    assert!(recording_assets::audio_path(&dir.0, &id).unwrap().exists());
+    assert!(!runtime.device.test_session().is_file_in_flight(999));
+    assert_eq!(quit_phase(&runtime), "ready");
+}

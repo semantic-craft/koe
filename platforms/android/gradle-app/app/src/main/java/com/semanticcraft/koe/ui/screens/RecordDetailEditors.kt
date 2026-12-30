@@ -4,6 +4,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
@@ -18,6 +21,7 @@ import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.voiceSource
 import com.semanticcraft.koe.core.HostSessionStore
@@ -44,16 +48,19 @@ internal fun TextEditorDialog(
     saveLabel: String = "保存",
     onSaveAll: (suspend (String) -> Boolean)? = null,
     speakers: StableList<SpeakerSummarySnapshot> = StableList(emptyList()),
+    document: Boolean = false,
+    error: String? = null,
 ) {
     var value by rememberSaveable(initial) { mutableStateOf(initial) }
     var saving by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val canSave = !saving && (allowEmpty || value.isNotBlank()) && (!document || value != initial)
     fun submit(action: suspend (String) -> Boolean, input: String = value) {
-        if (saving) return
+        if (saving || (document && input == initial)) return
         saving = true
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                if (action(input.trim())) onDismiss()
+                if (action(if (document) input else input.trim())) onDismiss()
             } finally {
                 saving = false
             }
@@ -61,12 +68,21 @@ internal fun TextEditorDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.semantics { testTagsAsResourceId = true },
+        properties = DialogProperties(usePlatformDefaultWidth = !document),
+        modifier = Modifier.semantics { testTagsAsResourceId = true }.then(
+            if (document) Modifier.padding(horizontal = 16.dp).widthIn(max = 560.dp).fillMaxWidth() else Modifier,
+        ),
         title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value, { value = it }, singleLine = singleLine, maxLines = if (singleLine) 1 else 5,
-                    label = { Text(title) }, modifier = Modifier.testTag("editor-value"))
+                OutlinedTextField(value, { value = it }, singleLine = singleLine, maxLines = when {
+                    singleLine -> 1
+                    document -> 10
+                    else -> 5
+                },
+                    isError = error != null, supportingText = error?.let { message -> { Text(message) } },
+                    label = { Text(title) }, modifier = Modifier.testTag("editor-value")
+                        .then(if (document) Modifier.fillMaxWidth() else Modifier))
                 if (speakers.items.isNotEmpty()) {
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         speakers.items.forEach { speaker ->
@@ -90,7 +106,7 @@ internal fun TextEditorDialog(
                 if (onSaveAll != null) TextButton(modifier = Modifier.testTag("editor-save-all"), enabled = !saving && value.isNotBlank(), onClick = {
                     submit(onSaveAll)
                 }) { Text("整条记录") }
-                TextButton(modifier = Modifier.testTag("editor-save"), enabled = !saving && (allowEmpty || value.isNotBlank()), onClick = {
+                TextButton(modifier = Modifier.testTag("editor-save"), enabled = canSave, onClick = {
                     submit(onSave)
                 }) { Text(saveLabel) }
             }

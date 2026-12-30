@@ -1,6 +1,6 @@
 //! Version-gated note publications share the workspace's SQLite transaction.
 
-use koe_engine::product::{ItemKind, ProductWorkspace, ReviewState, SourceRef, SourcedItem};
+use koe_engine::product::{ItemKind, ProductWorkspace, SourceRef, SourcedItem};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
@@ -18,11 +18,24 @@ pub struct VoiceNoteSummary {
     pub overview: String,
 }
 
+pub(in crate::product_store) struct EditionClaim {
+    pub kind: ItemKind,
+    pub text: String,
+    pub sources: Vec<SourceRef>,
+    pub due: Option<String>,
+}
+
+impl EditionClaim {
+    fn matches(&self, item: &SourcedItem) -> bool {
+        item.kind == self.kind && item.text == self.text && item.sources == self.sources
+    }
+}
+
 enum Output {
     Progress(Option<String>),
     Edition {
         body: Value,
-        claims: Vec<(ItemKind, String, Vec<SourceRef>)>,
+        claims: Vec<EditionClaim>,
     },
 }
 
@@ -71,7 +84,7 @@ impl Publication {
         note_id: String,
         expected_version: u64,
         body: Value,
-        claims: Vec<(ItemKind, String, Vec<SourceRef>)>,
+        claims: Vec<EditionClaim>,
     ) -> Self {
         Self {
             note_id,
@@ -89,22 +102,25 @@ impl Publication {
         let Output::Edition { body, claims } = &mut self.output else {
             return Ok(());
         };
-        let supported = |item: &SourcedItem| {
-            claims.iter().any(|(kind, text, sources)| {
-                item.kind == *kind && item.text == *text && item.sources == *sources
-            })
-        };
-        let (retained, expired): (Vec<_>, Vec<_>) = proposals(tx, &self.note_id)?
-            .into_iter()
-            .partition(supported);
+        let mut retained = Vec::new();
+        let mut expired = Vec::new();
+        for mut item in proposals(tx, &self.note_id)? {
+            if let Some(claim) = claims.iter().find(|claim| claim.matches(&item)) {
+                current.refresh_proposal_deadline(&mut item, &claim.due);
+                retained.push(item);
+            } else {
+                expired.push(item);
+            }
+        }
         current.withdraw_voice_note_proposals(&expired);
         let owned: Vec<_> = current
             .items()
             .values()
             .filter(|item| {
-                item.review == ReviewState::Proposed
+                item.is_unedited_proposal()
                     && (retained.contains(item)
-                        || (!previous.items().contains_key(&item.id) && supported(item)))
+                        || (!previous.items().contains_key(&item.id)
+                            && claims.iter().any(|claim| claim.matches(item))))
             })
             .map(ItemRef::from)
             .collect();

@@ -297,6 +297,7 @@ mod tests {
             sources: Vec::new(),
             review: ReviewState::Proposed,
             completed: false,
+            user_edited: false,
             due: None,
         }
     }

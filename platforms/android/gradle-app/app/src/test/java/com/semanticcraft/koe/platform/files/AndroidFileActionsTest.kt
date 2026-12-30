@@ -6,6 +6,8 @@ import com.semanticcraft.koe.core.HostBridgeClient
 import com.semanticcraft.koe.core.HostJson
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.HostSnapshot
+import com.semanticcraft.koe.core.LibraryBackupEntrySnapshot
+import com.semanticcraft.koe.core.LibraryBackupSnapshot
 import com.semanticcraft.koe.core.PcmIngestReceipt
 import com.semanticcraft.koe.core.PcmIngestStatus
 import com.semanticcraft.koe.core.PlaybackProgressReceipt
@@ -111,8 +113,9 @@ class AndroidFileActionsTest {
         }
     }
 
-    private class FileActionBridgeClient : HostBridgeClient {
-        private var current = HostSnapshot.empty.copy(generation = 1L)
+    private class FileActionBridgeClient(
+        private var current: HostSnapshot = HostSnapshot.empty.copy(generation = 1L),
+    ) : HostBridgeClient {
         val commands = mutableListOf<JsonObject>()
         var observedImportFileName: String? = null
         var observedImportBytes: ByteArray? = null
@@ -141,6 +144,9 @@ class AndroidFileActionsTest {
             commands.add(obj)
             val type = obj["type"]?.jsonPrimitive?.content
             when (type) {
+                "preview_library_restore" -> current = current.copy(
+                    generation = current.generation + 1L, libraryBackup = current.libraryBackup?.copy(busy = true),
+                )
                 "import_file" -> {
                     val path = obj["path"]?.jsonPrimitive?.content.orEmpty()
                     val staged = File(path)
@@ -213,6 +219,112 @@ class AndroidFileActionsTest {
         } finally {
             base.deleteRecursively()
         }
+    }
+
+    @Test
+    fun restoreStagesOnlyBackupsAndKeepsItsCopyUntilRustFinishes() = withTempRoots { importRoot, exportRoot ->
+        val backup = LibraryBackupSnapshot(0, 3, true)
+        val initial = HostSnapshot.empty.copy(generation = 1, libraryBackup = backup)
+        val bridge = FileActionBridgeClient(initial)
+        val store = HostSessionStore("koe-restore", bridge = bridge)
+        val io = FakeSafIo()
+        val uri = Uri.parse("content://koe-test/document/1")
+        val payload = ByteArray(150_000) { it.toByte() }
+        io.inputStreams[uri] = { ByteArrayInputStream(payload) }
+        val actions = AndroidFileActions(io, importRoot, exportRoot, Executor { it.run() }, maxImportBytes = 10L)
+        actions.onSessionBound(store)
+        store.onSnapshotChanged = actions::onSnapshotChanged
+        io.displayNames[uri] = "录音.koepack"
+        actions.previewLibraryBackup(store, uri)
+        assertTrue(bridge.commands.isEmpty())
+        assertEquals("请选择 .koebackup 备份文件。", store.navigation.value.effectiveError)
+        assertEquals(ImportFileNameResult.UnsupportedExtension, resolveImportFileName("资料.koebackup", null))
+        io.displayNames[uri] = "整库.KOEBACKUP"
+        actions.previewLibraryBackup(store, uri)
+        val command = bridge.commands.single()
+        assertEquals("preview_library_restore", command.getValue("type").jsonPrimitive.content)
+        val staged = File(command.getValue("path").jsonPrimitive.content)
+        assertTrue(staged.isAbsolute && staged.extension == "koebackup")
+        val runDir = requireNotNull(staged.parentFile)
+        assertEquals(importRoot.canonicalFile, requireNotNull(runDir.parentFile).canonicalFile)
+        assertArrayEquals(payload, staged.readBytes())
+        val other = File(importRoot, "unrelated.txt").apply { writeText("保留") }
+        actions.onSnapshotChanged(initial)
+        assertTrue("A delayed idle snapshot cannot drop the busy reader's file", staged.exists())
+        actions.previewLibraryBackup(store, uri)
+        assertEquals(1, bridge.commands.size)
+        assertTrue(store.applySnapshotJson(HostJson.json.encodeToString(HostSnapshot.serializer(), initial.copy(generation = 3))))
+        assertFalse(runDir.exists())
+        assertEquals("保留", other.readText())
+        assertTrue(io.deletedUris.isEmpty())
+        store.shutdown()
+    }
+
+    @Test
+    fun failedOrSupersededExternalPreviewDropsItsOwnCopyWithoutDispatch() = withTempRoots { importRoot, exportRoot ->
+        val backup = LibraryBackupSnapshot(1, 3, true)
+        val initial = HostSnapshot.empty.copy(generation = 1, libraryBackup = backup)
+        val bridge = FileActionBridgeClient(initial)
+        val store = HostSessionStore("koe-superseded", bridge = bridge)
+        val io = FakeSafIo()
+        val uri = Uri.parse("content://koe-test/document/2")
+        io.displayNames[uri] = "外部.koebackup"
+        val actions = AndroidFileActions(io, importRoot, exportRoot, Executor { it.run() })
+        actions.onSessionBound(store)
+        io.inputStreams[uri] = {
+            object : ByteArrayInputStream(ByteArray(8)) {
+                override fun close() = throw IOException("external stream failed to close")
+            }
+        }
+        actions.previewLibraryBackup(store, uri)
+        assertEquals("无法读取所选文件。", store.navigation.value.effectiveError)
+        assertTrue(importRoot.listFiles().orEmpty().isEmpty())
+        io.inputStreams[uri] = {
+            assertTrue(actions.copyingLibraryBackup.value)
+            val busy = initial.copy(generation = 2, libraryBackup = backup.copy(busy = true))
+            assertTrue(store.applySnapshotJson(HostJson.json.encodeToString(HostSnapshot.serializer(), busy)))
+            ByteArrayInputStream(ByteArray(8))
+        }
+        actions.previewLibraryBackup(store, uri)
+        assertTrue(bridge.commands.isEmpty())
+        assertTrue(importRoot.listFiles().orEmpty().isEmpty())
+        assertFalse(actions.copyingLibraryBackup.value)
+        assertTrue(io.deletedUris.isEmpty())
+        store.shutdown()
+    }
+
+    @Test
+    fun backupExportStreamsProjectedFileAndRejectsVanishedEntries() = withTempRoots { importRoot, exportRoot ->
+        val payload = ByteArray(175_000) { it.toByte() }
+        val source = File(exportRoot.parentFile, "saved.koebackup").apply { writeBytes(payload) }
+        val entry = LibraryBackupEntrySnapshot(source.name, source.absolutePath, 123, source.length(), 5, 1, true, false)
+        val bridge = FileActionBridgeClient(HostSnapshot.empty.copy(
+            generation = 1, libraryBackup = LibraryBackupSnapshot(7, 3, true, entries = listOf(entry)),
+        ))
+        val store = HostSessionStore("koe-backup", bridge = bridge)
+        val io = FakeSafIo()
+        val uri = Uri.parse("content://koe-test/document/export")
+        var largestWrite = 0
+        val output = object : ByteArrayOutputStream() {
+            override fun write(buffer: ByteArray, offset: Int, length: Int) {
+                largestWrite = maxOf(largestWrite, length)
+                super.write(buffer, offset, length)
+            }
+        }
+        io.outputProviders[uri] = { output }
+        val actions = AndroidFileActions(io, importRoot, exportRoot, Executor { it.run() })
+        actions.onSessionBound(store)
+        actions.saveLibraryBackup(store, source.name, uri)
+        assertArrayEquals(payload, output.toByteArray())
+        assertTrue(largestWrite in 1..65536)
+        assertTrue(io.deletedUris.isEmpty())
+        val missingTarget = Uri.parse("content://koe-test/document/missing")
+        actions.saveLibraryBackup(store, "removed", missingTarget)
+        assertEquals(listOf(missingTarget), io.deletedUris)
+        assertEquals("这份备份已不在清单中。", store.navigation.value.effectiveError)
+        assertTrue(bridge.commands.isEmpty())
+        assertTrue(source.exists())
+        store.shutdown()
     }
 
     @Test

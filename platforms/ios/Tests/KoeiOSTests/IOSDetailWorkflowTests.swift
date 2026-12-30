@@ -33,6 +33,120 @@ final class IOSDetailWorkflowTests: XCTestCase {
         XCTAssertTrue(store.loadDebugSnapshotFixtureJSON(String(decoding: data, as: UTF8.self)))
     }
 
+    func testTodayRecordingActionsOpenWithoutProcessingAndNextUsesCurrentID() throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ios-rich-snapshot", withExtension: "json"))
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let id = "rec-meeting-1"
+        let item = ["recordId": id, "title": "设计讨论", "reason": "等待整理", "action": "summarize"]
+        json["pendingQueue"] = ["totalCount": 24, "currentId": id, "nextId": "rec-B", "items": [item]] as [String: Any]
+        json["resumeListening"] = ["recordId": "rec-B", "title": "回访", "positionMs": 61_250, "durationMs": 307_000] as [String: Any]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        XCTAssertTrue(store.loadDebugSnapshotFixtureJSON(String(decoding: data, as: UTF8.self)))
+
+        var commands: [HostCommand] = []
+        let today = IOSTodayView(
+            store: store, onOpenDevice: {}, onOpenWorkspace: { _ in }, onOpenRecording: { commands.append($0) }
+        )
+        let actions = try today.inspect().find(TodayRecordingActions.self)
+        XCTAssertNoThrow(try actions.find(text: "等待整理"))
+        XCTAssertNoThrow(try actions.find(text: "01:01 / 05:07"))
+        try actions.find(viewWithAccessibilityIdentifier: "today-pending-recording-rec-meeting-1").button().tap()
+        try actions.find(viewWithAccessibilityIdentifier: "today-resume-listening").button().tap()
+        let detail = IOSRecordDetailView(store: store, recordId: id, onNextPending: { commands.append($0) })
+        let next = try detail.inspect().find(viewWithAccessibilityIdentifier: "record-detail-next-pending")
+        try next.find(ViewType.Button.self).tap()
+        XCTAssertEqual(commands, [.openPending(recordId: id), .resumeListening(recordId: "rec-B"), .nextPending(recordId: id)])
+        XCTAssertFalse(store.recentTraceEntries.contains { ["summarize", "transcribe"].contains($0.name) })
+        let process = try detail.inspect().find(viewWithAccessibilityIdentifier: "record-detail-process-pending")
+        try process.find(ViewType.Button.self).tap()
+        XCTAssertTrue(store.recentTraceEntries.contains { $0.name == "summarize" })
+    }
+
+    func testPartialCloudRetryDisplaysSavedChunkCountWithoutAutomaticProcessing() throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ios-rich-snapshot", withExtension: "json"))
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        var detail = try XCTUnwrap(json["detail"] as? [String: Any])
+        let id = try XCTUnwrap(detail["id"] as? String)
+        detail["completedCloudChunks"] = 3
+        detail["status"] = "转写失败"
+        json["detail"] = detail
+        let data = try JSONSerialization.data(withJSONObject: json)
+        XCTAssertTrue(store.loadDebugSnapshotFixtureJSON(String(decoding: data, as: UTF8.self)))
+        let view = try IOSRecordDetailView(store: store, recordId: id).inspect()
+        XCTAssertNoThrow(try view.find(text: "已保存 3 段转写。重试会复用原音和配置仍匹配的片段。其余片段会重新上传，可能再次计费。"))
+        XCTAssertFalse(store.recentTraceEntries.contains { $0.name == "transcribe" })
+    }
+
+    func testSummaryReviewOpensWithoutResubmittingAndLaterLeavesDraftUntouched() async throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ios-rich-snapshot", withExtension: "json"))
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        var detail = try XCTUnwrap(json["detail"] as? [String: Any])
+        let id = try XCTUnwrap(detail["id"] as? String)
+        let item = ["recordId": id, "title": "设计讨论", "reason": "新稿待复核", "action": "review"]
+        json["pendingQueue"] = ["totalCount": 1, "currentId": id, "items": [item]] as [String: Any]
+        let review: [String: Any] = [
+            "draftId": 9, "oldTitle": "原题", "newTitle": "新题", "oldText": "原稿", "newText": "修订稿",
+            "paragraphs": [], "changes": [["id": "c1", "kind": "added", "after": "安排访谈", "citations": []] as [String: Any]]
+        ]
+        detail["writing"] = [
+            "recordId": id, "inputVersion": 12, "revision": 2, "edited": true, "stale": false,
+            "text": "保留手改稿", "paragraphs": [], "review": review
+        ] as [String: Any]
+        json["detail"] = detail
+        let data = try JSONSerialization.data(withJSONObject: json)
+        XCTAssertTrue(store.loadDebugSnapshotFixtureJSON(String(decoding: data, as: UTF8.self)))
+        var mounted: IOSRecordDetailView?
+        var detailView = IOSRecordDetailView(store: store, recordId: id)
+        detailView.inspectOnAppear = { mounted = $0 }
+        let files = IOSFileActions(store: store, stagingRoot: directory.appendingPathComponent("exports"))
+        let host = UIHostingController(rootView: detailView.environment(files))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; mounted = nil }
+        window.layoutIfNeeded()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while mounted == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let view = try XCTUnwrap(mounted)
+        XCTAssertNoThrow(try view.inspect().find(text: "保留手改稿"))
+        XCTAssertNoThrow(try view.inspect().find(viewWithAccessibilityIdentifier: "record-writing-edit"))
+        let button = try view.inspect().find(viewWithAccessibilityIdentifier: "record-detail-review-writing")
+        try button.find(ViewType.Button.self).tap()
+        while host.presentedViewController == nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNotNil(host.presentedViewController)
+        XCTAssertThrowsError(try view.inspect().find(viewWithAccessibilityIdentifier: "record-detail-process-pending"))
+        let preview = try XCTUnwrap(RecordingReviewPreview(try XCTUnwrap(store.recordDetail.detail)))
+        let sheet = RecordingReviewSheet(preview: preview, store: store) { _ in XCTFail("Unexpected source navigation") }
+        let toggle = try sheet.inspect().find(viewWithAccessibilityIdentifier: "record-review-change-c1").toggle()
+        XCTAssertFalse(try toggle.isOn())
+        try sheet.inspect().find(viewWithAccessibilityIdentifier: "record-review-later").button().tap()
+        XCTAssertFalse(store.recentTraceEntries.contains { ["summarize", "review_summary"].contains($0.name) })
+        XCTAssertEqual(store.recordDetail.detail?.writing?.review?.draftId, 9)
+    }
+
+    func testSearchShowsOriginAndOpensMatchedSentenceOrDetail() throws {
+        try loadMeeting()
+        let record = try XCTUnwrap(store.records.first)
+        var commands: [HostCommand] = []
+        for segment in ["seg-1", nil] {
+            let hit = RecordSearchHitSnapshot(record: record, matchedSegmentId: segment, category: "item", snippet: "周五交付")
+            let results = IOSRecordSearchResultsList(
+                hits: [hit], isSearchPending: false,
+                onSelectRecord: { commands.append(.selectRecord(recordId: $0)) },
+                onOpenSource: { commands.append(.openSource(recordId: $0, segmentId: $1)) }
+            )
+            let button = try results.inspect().find(viewWithAccessibilityIdentifier: "records-search-hit-\(record.id)").button()
+            XCTAssertNoThrow(try button.find(text: "事项"))
+            try button.tap()
+        }
+        XCTAssertEqual(commands, [.openSource(recordId: record.id, segmentId: "seg-1"), .selectRecord(recordId: record.id)])
+    }
+
     func testGlobalMarkOnlyWhileRecording() throws {
         let actions = IOSCaptureActionButtons(store: store, mode: .meeting)
         let mark = "capture-action-mark"
@@ -256,5 +370,43 @@ final class IOSDetailWorkflowTests: XCTestCase {
         draft = "保留问题"
         try composer.inspect().find(button: "发送").tap()
         XCTAssertEqual(draft, "保留问题")
+    }
+}
+
+extension IOSDetailWorkflowTests {
+    func testSettingsHidesMissingBackupAndRequiresPreviewBeforeRestore() throws {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ios-rich-snapshot", withExtension: "json"))
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        func apply() throws {
+            let data = try JSONSerialization.data(withJSONObject: json)
+            XCTAssertTrue(store.loadDebugSnapshotFixtureJSON(String(decoding: data, as: UTF8.self)))
+        }
+        json.removeValue(forKey: "libraryBackup")
+        try apply()
+        let settings = IOSSettingsView(store: store)
+        XCTAssertThrowsError(try settings.inspect().find(viewWithAccessibilityIdentifier: "settings-library-backup"))
+        var backup: [String: Any] = [
+            "intervalDays": 7, "keepCount": 3, "includeAudio": true,
+            "busy": false, "status": "", "lastSuccessEpochSec": 1_800_000_000,
+            "entries": [["id": "a.koebackup", "path": "/test/a.koebackup", "createdEpochSec": 1_800_000_000,
+                         "byteCount": 5_120_000_000, "recordCount": 12, "audioCount": 9,
+                         "includeAudio": true, "scheduled": false] as [String: Any]]
+        ]
+        json["libraryBackup"] = backup
+        try apply()
+        XCTAssertNoThrow(try settings.inspect().find(viewWithAccessibilityIdentifier: "settings-library-backup"))
+        let controls = LibraryBackupControls(store: store, previewFile: { _ in }, export: { _ in })
+        XCTAssertNoThrow(try controls.inspect().find(viewWithAccessibilityIdentifier: "library-backup-create"))
+        XCTAssertThrowsError(try controls.inspect().find(viewWithAccessibilityIdentifier: "library-backup-restore"))
+        backup["preview"] = ["token": "synthetic", "createdEpochSec": 1_800_000_000,
+                             "recordCount": 12, "currentRecordCount": 4,
+                             "audioCount": 0, "includeAudio": false] as [String: Any]
+        json["libraryBackup"] = backup
+        try apply()
+        let preview = try controls.inspect()
+        XCTAssertNoThrow(try preview.find(text: "12 条记录 · 不含音频"))
+        XCTAssertNoThrow(try preview.find(viewWithAccessibilityIdentifier: "library-backup-cancel"))
+        XCTAssertNoThrow(try preview.find(viewWithAccessibilityIdentifier: "library-backup-restore"))
+        XCTAssertFalse(store.recentTraceEntries.contains { $0.name == "confirm_library_restore" })
     }
 }

@@ -16,7 +16,7 @@ struct IOSFileExportPresentation: ViewModifier {
     }
 }
 
-private struct IOSFilePicker: UIViewControllerRepresentable {
+struct IOSFilePicker: UIViewControllerRepresentable {
     let urls: [URL]
     let onFinish: (Bool) -> Void
 

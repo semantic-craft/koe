@@ -447,6 +447,8 @@ impl KoeRuntime {
             &mut self.notice,
         );
         self.platform = next_platform;
+        self.processing
+            .release_unsupported_retries(&self.store, &self.platform);
         if !self.platform.supports_system_audio {
             self.capture.disable_system_audio();
         }

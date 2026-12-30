@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use koe_engine::wav::OpusWave;
@@ -5,7 +6,10 @@ use serde_json::{Value, json};
 
 use crate::http_client::validate_remote_http_url_parsed;
 
-use super::{ProviderConfig, ProviderOutput, TranscriptSegment, MAX_RESPONSE_BYTES};
+use super::{
+    AsrCheckpoint, AsrChunk, ProviderConfig, ProviderOutput, SilenceSqueezePlan, TranscriptSegment,
+    MAX_RESPONSE_BYTES,
+};
 
 const SAMPLE_RATE: usize = 16_000;
 const BYTES_PER_SEC: usize = SAMPLE_RATE * 2;
@@ -237,16 +241,46 @@ fn map_blocking_result<T>(
     }
 }
 
+struct DeepSeekRecovery {
+    checkpoint: Arc<dyn AsrCheckpoint>,
+    source_sha256: String,
+    plan: SilenceSqueezePlan,
+}
+
+enum DeepSeekChunk {
+    Saved(String),
+    Upload {
+        body: Vec<u8>,
+        pending: Option<(Arc<dyn AsrCheckpoint>, AsrChunk)>,
+    },
+}
+
 async fn prepare_deepseek_chunk(
     pcm16: Vec<u8>,
     offset: usize,
     boundary: String,
-    filename: String,
-) -> Result<(Vec<u8>, usize, Vec<u8>), String> {
+    index: usize,
+    recovery: Option<Arc<DeepSeekRecovery>>,
+) -> Result<(Vec<u8>, usize, DeepSeekChunk), String> {
     let outcome = tokio::task::spawn_blocking(move || {
         let end = deepseek_chunk_end(&pcm16, offset);
+        let mut pending = None;
+        if let Some(recovery) = recovery {
+            let start_ms = pcm_byte_ms(offset);
+            let chunk = AsrChunk {
+                source_sha256: recovery.source_sha256.clone(),
+                index,
+                start_ms: recovery.plan.map_squeezed_ms_to_original_ms(start_ms),
+                end_ms: super::map_squeezed_end_ms(&recovery.plan, start_ms, pcm_byte_ms(end)),
+            };
+            if let Some(text) = recovery.checkpoint.load(&chunk)? {
+                return Ok((pcm16, end, DeepSeekChunk::Saved(text)));
+            }
+            pending = Some((recovery.checkpoint.clone(), chunk));
+        }
+        let filename = format!("chunk-{index}.wav");
         let body = build_wav_multipart(&boundary, &[], &filename, &pcm16[offset..end])?;
-        Ok((pcm16, end, body))
+        Ok((pcm16, end, DeepSeekChunk::Upload { body, pending }))
     })
     .await;
     map_blocking_result(outcome)
@@ -391,10 +425,60 @@ pub(super) async fn transcribe_doubao(
     Ok(ProviderOutput::Transcript { segments })
 }
 
+async fn upload_deepseek_chunk(
+    client: &reqwest::Client,
+    config: &ProviderConfig,
+    boundary: &str,
+    body: Vec<u8>,
+) -> Result<String, String> {
+    let mut req = client
+        .post(&config.endpoint)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body);
+    if !config.api_key.trim().is_empty() {
+        req = req.bearer_auth(&config.api_key);
+    }
+    let response = req.send().await.map_err(|error| {
+        if error.is_connect() {
+            "无法连接 DeepSeek 语音服务"
+        } else {
+            "DeepSeek 语音请求中断，结果未知；未自动重试"
+        }
+    })?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "DeepSeek 语音服务返回 HTTP {}；未自动重试",
+            response.status().as_u16()
+        ));
+    }
+    let bytes = read_bounded_bytes(response, MAX_RESPONSE_BYTES).await?;
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "DeepSeek 语音服务返回无效 JSON")?;
+    value
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_owned())
+        .ok_or_else(|| "DeepSeek 语音服务未返回有效的转写字段".into())
+}
+
 pub(super) async fn transcribe_deepseek(
     config: &ProviderConfig,
     mut pcm16: Vec<u8>,
+    source: Option<(&SilenceSqueezePlan, String)>,
 ) -> Result<ProviderOutput, String> {
+    let recovery =
+        source
+            .zip(config.asr_checkpoint.as_ref())
+            .map(|((plan, source_sha256), checkpoint)| {
+                Arc::new(DeepSeekRecovery {
+                    checkpoint: checkpoint.clone(),
+                    source_sha256,
+                    plan: plan.clone(),
+                })
+            });
     let client = build_http_client()?;
     let mut segments = Vec::new();
     let mut transcript_bytes = 0usize;
@@ -402,51 +486,37 @@ pub(super) async fn transcribe_deepseek(
     let mut index = 0;
     while offset < pcm16.len() {
         let boundary = format!("----KoeDeepSeekAsr{}", uuid::Uuid::new_v4().simple());
-        let filename = format!("chunk-{index}.wav");
         let end;
-        let body;
-        (pcm16, end, body) =
-            prepare_deepseek_chunk(pcm16, offset, boundary.clone(), filename).await?;
-        let mut req = client
-            .post(&config.endpoint)
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .body(body);
-        if !config.api_key.trim().is_empty() {
-            req = req.bearer_auth(&config.api_key);
+        let chunk;
+        (pcm16, end, chunk) =
+            prepare_deepseek_chunk(pcm16, offset, boundary.clone(), index, recovery.clone())
+                .await?;
+        let (mut text, pending) = match chunk {
+            DeepSeekChunk::Saved(text) => (text, None),
+            DeepSeekChunk::Upload { body, pending } => (
+                upload_deepseek_chunk(&client, config, &boundary, body).await?,
+                pending,
+            ),
+        };
+        transcript_bytes = transcript_bytes.saturating_add(text.len());
+        if transcript_bytes > MAX_RESPONSE_BYTES {
+            return Err("DeepSeek 转写累计文字超过 4 MiB 限制".into());
         }
-        let response = req.send().await.map_err(|error| {
-            if error.is_connect() {
-                "无法连接 DeepSeek 语音服务"
-            } else {
-                "DeepSeek 语音请求中断，结果未知；未自动重试"
-            }
-        })?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "DeepSeek 语音服务返回 HTTP {}；未自动重试",
-                response.status().as_u16()
-            ));
+        if let Some((checkpoint, chunk)) = pending {
+            text = map_blocking_result(
+                tokio::task::spawn_blocking(move || {
+                    checkpoint.save(&chunk, &text)?;
+                    Ok(text)
+                })
+                .await,
+            )?;
         }
-        let bytes = read_bounded_bytes(response, MAX_RESPONSE_BYTES).await?;
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|_| "DeepSeek 语音服务返回无效 JSON")?;
-        if let Some(text) = value
-            .get("text")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            transcript_bytes = transcript_bytes.saturating_add(text.len());
-            if transcript_bytes > MAX_RESPONSE_BYTES {
-                return Err("DeepSeek 转写累计文字超过 4 MiB 限制".into());
-            }
+        if !text.is_empty() {
+            // The common remapper and the runtime add original-time offsets exactly once.
             segments.push(TranscriptSegment {
                 start_ms: pcm_byte_ms(offset),
                 end_ms: pcm_byte_ms(end),
-                text: text.to_owned(),
+                text,
                 speaker: None,
             });
         }
@@ -972,7 +1042,7 @@ mod tests {
             let sibling_ran_during_deepseek = AtomicBool::new(false);
             let (chunks_res, ()) = tokio::join!(
                 async {
-                    let res = prepare_deepseek_chunk(long_pcm, 0, boundary.into(), "chunk-0.wav".into()).await;
+                    let res = prepare_deepseek_chunk(long_pcm, 0, boundary.into(), 0, None).await;
                     prep_done.store(true, Ordering::SeqCst);
                     res
                 },
@@ -981,7 +1051,10 @@ mod tests {
                         .store(!prep_done.load(Ordering::SeqCst), Ordering::SeqCst);
                 }
             );
-            let (pcm, end, prepared) = chunks_res.expect("offloaded deepseek prep succeeds");
+            let (pcm, end, chunk) = chunks_res.expect("offloaded deepseek prep succeeds");
+            let DeepSeekChunk::Upload { body: prepared, .. } = chunk else {
+                panic!("expected an upload without a recovery store");
+            };
             assert_eq!(pcm.as_ptr() as usize, pcm_address, "reuse the original input buffer");
             assert!((95_000..=96_000).contains(&pcm_byte_ms(end)));
             let start = prepared.windows(4).position(|w| w == b"RIFF").expect("WAV payload");

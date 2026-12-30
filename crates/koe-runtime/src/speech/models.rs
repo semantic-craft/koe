@@ -1,6 +1,8 @@
 use super::{ModelPreparation, ModelState, SpeechHost, SpeechModelCommand, SpeechState};
 use crate::command::Readiness;
-use koe_client_providers::{offline_speech_models, OfflineSpeechEvent, OfflineSpeechWorker};
+#[cfg(feature = "offline-speech")]
+use koe_client_providers::OfflineSpeechWorker;
+use koe_client_providers::{offline_speech_models, OfflineSpeechEvent};
 use koe_client_services::product_store::ProductStore;
 use koe_engine::product::SpeechEngine;
 use serde::Serialize;

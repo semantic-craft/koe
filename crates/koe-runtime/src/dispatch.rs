@@ -39,9 +39,13 @@ impl KoeRuntime {
         if self.is_quitting() && !allowed_while_quitting {
             return Err("正在退出，请先取消退出再开始新操作".into());
         }
+        let previous_request = self.selection.playback.request_id;
         match message {
             DispatchMessage::Intent(intent) => self.dispatch_intent(intent, now)?,
             DispatchMessage::Adapter(event) => self.dispatch_adapter_event(event, now)?,
+        }
+        if self.selection.playback.request_id != previous_request {
+            self.listening.flush();
         }
         self.capture
             .reconcile_session(&self.root, &self.store, &self.device, &self.speech);
@@ -298,6 +302,9 @@ impl KoeRuntime {
                 }
             }
             HostIntent::SelectRecord { record_id } => self.open_record(&record_id, None)?,
+            HostIntent::OpenPending { record_id } => self.open_pending(&record_id)?,
+            HostIntent::NextPending { record_id } => self.next_pending(&record_id)?,
+            HostIntent::ResumeListening { record_id } => self.resume_listening(&record_id)?,
             HostIntent::OpenSource {
                 record_id,
                 segment_id,
@@ -533,7 +540,32 @@ impl KoeRuntime {
             }
             HostIntent::StopAllDay => self.capture.stop_all_day(&mut self.device, &self.env)?,
             HostIntent::Transcribe { record_id } => self.start_transcription(&record_id)?,
-            HostIntent::SetMeetingAudioPolicy { policy } => self.set_meeting_audio_policy(&policy)?,
+            HostIntent::SetMeetingAudioPolicy { policy } => {
+                self.set_meeting_audio_policy(&policy)?
+            }
+            HostIntent::EditOrganizedText {
+                record_id,
+                input_version,
+                revision,
+                text,
+            } => {
+                self.edit_organized_text(&record_id, input_version, revision, text)?;
+            }
+            HostIntent::ReviewSummary {
+                record_id,
+                input_version,
+                draft_id,
+                accept,
+                accepted_change_ids,
+            } => {
+                self.review_summary(
+                    &record_id,
+                    input_version,
+                    draft_id,
+                    accept,
+                    &accepted_change_ids,
+                )?;
+            }
             HostIntent::Summarize { record_id } => {
                 if !self.voice_note_members_ready(&record_id) {
                     return Err("这篇录音还有缺段或片段未处理完成".into());
@@ -619,6 +651,12 @@ impl KoeRuntime {
                     self.notice = Some("已释放录音豆蓝牙控制权".into());
                 }
             }
+            HostIntent::SetBeanAutoDownload { enabled } => {
+                self.device.set_auto_download(&self.root, enabled)?;
+                if enabled {
+                    self.maybe_start_auto_offline_pull();
+                }
+            }
             HostIntent::SetBleAutoConnect { enabled } => {
                 if !enabled {
                     if let Some(reason) = self.release_to_phone_block_reason() {
@@ -702,6 +740,18 @@ impl KoeRuntime {
             HostIntent::DeviceStop => {
                 self.stop_device_recording();
             }
+            HostIntent::ConfigureLibraryBackup {
+                interval_days,
+                keep_count,
+                include_audio,
+            } => {
+                self.configure_library_backup(interval_days, keep_count, include_audio)?;
+            }
+            HostIntent::CreateLibraryBackup => self.create_library_backup(now, false)?,
+            HostIntent::DeleteLibraryBackup { id } => self.delete_library_backup(&id)?,
+            HostIntent::PreviewLibraryRestore { path } => self.preview_library_restore(&path)?,
+            HostIntent::CancelLibraryRestore => self.cancel_library_restore()?,
+            HostIntent::ConfirmLibraryRestore { token } => self.confirm_library_restore(&token)?,
             HostIntent::SetLocalAudioRetentionDays { days } => {
                 self.set_local_audio_retention_days(days, now)?;
             }
@@ -1384,8 +1434,11 @@ impl KoeRuntime {
         &mut self,
         now: u64,
     ) -> recording_assets::AudioRetentionEvictSummary {
+        // A scheduled backup starts in this same tick. Keep its source files
+        // stable until the worker returns, then resume the normal sweep.
         if self.env.is_replay_mode()
             || self.is_quitting()
+            || self.library_backup.busy()
             || !self.capture.view().is_idle
             || self.is_device_busy()
             || self.device.defer_dji_audio_cleanup()

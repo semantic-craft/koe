@@ -115,10 +115,15 @@ pub struct TransportSession {
     pub staged_transport_timestamp: Option<u32>,
     /// Whether the in-flight catalog listing was queried with end-time metadata (`0x1B 0x0E`).
     pub staged_with_end_time: bool,
+    staged_listing_incomplete: bool,
+    /// A delayed repeat of a multi-page tail cannot stand in for a new full listing.
+    last_catalog_tail: Option<Vec<u8>>,
     /// Whether at least one full catalog listing with end-time metadata (`0x1B 0x0E`) has completed.
     pub has_complete_catalog: bool,
     /// Whether the most recent catalog query timed out before all pages were received.
     pub catalog_timed_out: bool,
+    /// Page zero's first ID while a timed-out continuation may still arrive.
+    timed_out_catalog_head: Option<u32>,
     /// Number of consecutive 3-second timeout retries attempted for the initial catalog.
     pub catalog_timeout_retries: u8,
     /// Whether a catalog refresh request was deferred while a previous catalog query was in flight.
@@ -199,8 +204,11 @@ impl Clone for TransportSession {
             staged_catalog_entries: self.staged_catalog_entries.clone(),
             staged_transport_timestamp: self.staged_transport_timestamp,
             staged_with_end_time: self.staged_with_end_time,
+            staged_listing_incomplete: self.staged_listing_incomplete,
+            last_catalog_tail: self.last_catalog_tail.clone(),
             has_complete_catalog: self.has_complete_catalog,
             catalog_timed_out: self.catalog_timed_out,
+            timed_out_catalog_head: self.timed_out_catalog_head,
             catalog_timeout_retries: self.catalog_timeout_retries,
             catalog_refresh_queued: self.catalog_refresh_queued,
             catalog_started_for_subscribe: self.catalog_started_for_subscribe,
@@ -319,8 +327,11 @@ impl TransportSession {
             staged_catalog_entries: Vec::new(),
             staged_transport_timestamp: None,
             staged_with_end_time: false,
+            staged_listing_incomplete: false,
+            last_catalog_tail: None,
             has_complete_catalog: false,
             catalog_timed_out: false,
+            timed_out_catalog_head: None,
             catalog_timeout_retries: 0,
             catalog_refresh_queued: false,
             catalog_started_for_subscribe: false,
@@ -566,6 +577,8 @@ impl TransportSession {
     }
 
     pub(in crate::session) fn reset_staged_catalog(&mut self) {
+        self.staged_listing_incomplete = false;
+        self.last_catalog_tail = None;
         self.catalog_page_elapsed_ms = 0;
         self.catalog_activity_epoch_sec = None;
         self.staged_catalog_entries.clear();

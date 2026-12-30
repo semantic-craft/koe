@@ -584,8 +584,6 @@ fn staged_offline_pull_recovers_mid_pull_and_final_save_faults_with_zero_key_lea
 
     let sandbox = Sandbox::new();
     let staging_dir = sandbox.0.join(".bean-pull-staging");
-    let part_path = staging_dir.join(format!("{fid}.part"));
-    let meta_path = staging_dir.join(format!("{fid}.part.meta"));
 
     let session_key_1 = {
         let mut runtime = KoeRuntime::open(&sandbox.0).unwrap();
@@ -638,6 +636,12 @@ fn staged_offline_pull_recovers_mid_pull_and_final_save_faults_with_zero_key_lea
         sk
     };
 
+    let part_path = fs::read_dir(&staging_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "part"))
+        .expect("interrupted download preserves the original audio prefix");
+    let meta_path = part_path.with_extension("part.meta");
     assert_eq!(
         fs::metadata(&part_path).unwrap().len(),
         50 * OPUS_FRAME_BYTES as u64

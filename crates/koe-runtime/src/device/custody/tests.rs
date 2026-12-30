@@ -1293,6 +1293,9 @@ fn offline_priority_idle_preview_beats_fast_lane_debt_and_checkpoint() {
     use koe_engine::commands::DeviceCommands;
     let dir = Sandbox::new();
     let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    // A checkpoint can only be resumed after recognizing the same recorder.
+    let serial = Some("D3200COLLAR00001");
+    rt.device.catalog_history.observe(serial, None);
     let id = sealed_live(&mut rt);
     let preview = SYNCED_PREFIX_FILE_ID;
     let history = preview + 1;
@@ -1306,6 +1309,7 @@ fn offline_priority_idle_preview_beats_fast_lane_debt_and_checkpoint() {
 
     let mut rt = KoeRuntime::open(&dir.0).unwrap();
     rt.device.test_session_mut().set_session_key([1; 32]);
+    rt.device.catalog_history.observe(serial, None);
     rt.device.audio_inventory_cache.fast_lane_streak.set(3);
     rt.ingest_ble_chunk(
         &catalog_rx(&[

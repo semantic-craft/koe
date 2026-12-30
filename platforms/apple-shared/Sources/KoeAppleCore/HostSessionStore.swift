@@ -56,6 +56,7 @@ public final class HostSessionStore {
     static let encoder = JSONEncoder()
     private static let decoder = JSONDecoder()
 
+    @ObservationIgnored private var pendingBackupReleases: [() -> Void] = []
     @ObservationIgnored private var _core = HostSnapshotCore()
     @ObservationIgnored private var _pendingOffscreenSnapshot: HostSnapshot?
     @ObservationIgnored public var snapshot: HostSnapshot {
@@ -182,7 +183,21 @@ public final class HostSessionStore {
         return base.appendingPathComponent(isolated ? "KoeWorkspaceDevelopment" : "KoeWorkspace", isDirectory: true).path
     }
 
+    /// External file grants and staged copies must outlive the settings view during preflight.
+    public func releaseAfterLibraryBackup(_ release: @escaping () -> Void) {
+        guard snapshot.libraryBackup?.busy == true, !isShutDown else { return release() }
+        pendingBackupReleases.append(release)
+    }
+
+    private func releaseBackupFiles() {
+        guard !pendingBackupReleases.isEmpty else { return }
+        let releases = pendingBackupReleases
+        pendingBackupReleases.removeAll()
+        for release in releases { release() }
+    }
+
     public func shutdown() {
+        defer { releaseBackupFiles() }
         isShutDown = true
         isOpeningSession = false
         pendingDeferredCommands.removeAll()
@@ -599,6 +614,7 @@ public final class HostSessionStore {
                     }
                 }
             }
+            if decoded.libraryBackup?.busy != true { releaseBackupFiles() }
             if !isFixture, !decoded.dji.pendingOutbound.isEmpty {
                 bridgeActions.flushDjiOutbound(decoded.dji.pendingOutbound)
             }
@@ -677,12 +693,15 @@ public final class HostSessionStore {
             capture: _captureStudio.studio,
             dji: _djiSlice,
             inboxSync: _settings.inboxSync,
+            libraryBackup: _settings.libraryBackup,
             lifecycle: _core.lifecycle,
             activeCapture: _activeCapture,
             workspaces: workspaces,
             reviewCounts: _core.reviewCounts,
             recordWindow: _core.hasExplicitRecordWindow ? _recordsSlice.window : nil,
             recordSearch: _recordsSlice.search,
+            pendingQueue: _today.pendingQueue,
+            resumeListening: _today.resumeListening,
             version: _core.version,
             generation: _core.generation,
             section: _core.section,
@@ -718,8 +737,11 @@ public final class HostSessionStore {
               _settings.provider == decoded.provider,
               _settings.appUpdate == decoded.appUpdate,
               _settings.inboxSync == decoded.inboxSync,
+              _settings.libraryBackup == decoded.libraryBackup,
               _recordsSlice.records == decoded.records,
               _recordsSlice.search == decoded.recordSearch,
+              _today.pendingQueue == decoded.pendingQueue,
+              _today.resumeListening == decoded.resumeListening,
               _tasks == decoded.tasks,
               _memories == decoded.memories,
               _trashRecords == decoded.trashRecords,

@@ -101,6 +101,7 @@ pub(super) fn open_or_migrate(directory: &Path) -> Result<OpenedWorkspace, Store
             }
         }
         let (meta, headers) = backend.load_headers_and_meta()?;
+        backend.ensure_additive_columns()?;
         backend.enable_wal(&db_path)?;
         repair_private_permissions_if_present(&backup_path)?;
         if legacy_path.exists() && backup_path.exists() {
@@ -362,6 +363,6 @@ fn remove_if_present(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
-fn sync_directory(directory: &Path) -> io::Result<()> {
+pub(super) fn sync_directory(directory: &Path) -> io::Result<()> {
     fs::File::open(directory)?.sync_all()
 }

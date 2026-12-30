@@ -253,6 +253,7 @@ fun KoeModalSheet(
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
     verticalArrangement: Arrangement.Vertical = Arrangement.spacedBy(12.dp),
+    scrollContent: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -274,7 +275,7 @@ fun KoeModalSheet(
                 .fillMaxWidth()
                 .semantics { testTagsAsResourceId = true }
                 .imePadding()
-                .verticalScroll(rememberScrollState())
+                .then(if (scrollContent) Modifier.verticalScroll(rememberScrollState()) else Modifier)
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
                 .navigationBarsPadding(),
@@ -291,10 +292,13 @@ fun KoeFilterChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     trailingIcon: ImageVector? = null,
+    enabled: Boolean = true,
 ) {
     val colors = KoeTheme.colors
     Surface(
+        selected = selected,
         onClick = onClick,
+        enabled = enabled,
         modifier = modifier
             .minimumInteractiveComponentSize()
             .heightIn(min = 36.dp),
@@ -314,7 +318,7 @@ fun KoeFilterChip(
         ) {
             Text(
                 text = label,
-                color = if (selected) colors.onAccent else colors.textSecondary,
+                color = if (selected) colors.onAccent else if (enabled) colors.textSecondary else colors.textMuted,
                 fontSize = KoeFontSizes.xs,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 style = TextStyle(fontFeatureSettings = KoeTabularDigits),

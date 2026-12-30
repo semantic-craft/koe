@@ -803,16 +803,14 @@ struct TextInboxSyncBridgeTests {
             endBackgroundTask: { endedIDs.append($0) }
         )
 
+        // The detached worker writes the file before MainActor applies the
+        // migrated bookmark. The existing completion callback follows both.
         let deadline = ContinuousClock.now + .seconds(3)
-        while !FileManager.default.fileExists(atPath: movedInboxDir.appendingPathComponent("ack-fail.koepack").path),
-              ContinuousClock.now < deadline {
+        while !endedIDs.contains(88), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(15))
         }
         #expect(FileManager.default.fileExists(atPath: movedInboxDir.appendingPathComponent("ack-fail.koepack").path))
         #expect(liveStore.snapshot.inboxSync.inboxDir == movedInboxDir.standardizedFileURL.path)
-        while !endedIDs.contains(88), ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(15))
-        }
         #expect(endedIDs.filter { $0 == 88 }.count == 1)
     }
 

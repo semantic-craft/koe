@@ -11,3 +11,6 @@ mod navigation_tests;
 mod projection_contract_tests;
 mod voice_notes;
 mod verified_minutes;
+mod listening;
+mod library_backup;
+mod writing;

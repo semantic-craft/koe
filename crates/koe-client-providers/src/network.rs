@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use koe_engine::audio::silence_squeeze::SilenceSqueezePlan;
@@ -83,6 +84,29 @@ pub enum AsrTransportMode {
     DoubaoSeedWebSocket,
 }
 
+/// Identity of one DeepSeek request, before track and window offsets are added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsrChunk {
+    /// Digest of the original PCM window and the credential-free ASR recipe.
+    pub source_sha256: String,
+    /// Zero-based position in the silence-split window.
+    pub index: usize,
+    /// Start on the original (unsqueezed) window timeline.
+    pub start_ms: u64,
+    /// Exclusive end on the original (unsqueezed) window timeline.
+    pub end_ms: u64,
+}
+
+/// Optional durable store scoped to a single track and window by the caller.
+/// Both methods run on blocking workers. Failures must be safe to show to the user.
+pub trait AsrCheckpoint: Send + Sync {
+    /// Returns a verified result, including empty text for a confirmed silent chunk.
+    fn load(&self, chunk: &AsrChunk) -> Result<Option<String>, String>;
+
+    /// Commit this result before the next potentially billable upload.
+    fn save(&self, chunk: &AsrChunk, text: &str) -> Result<(), String>;
+}
+
 /// Per-request connection settings. Credentials are never read from disk or the environment.
 #[derive(Clone)]
 pub struct ProviderConfig {
@@ -92,6 +116,7 @@ pub struct ProviderConfig {
     pub(super) thinking: Option<ThinkingMode>,
     pub(super) asr_mode: AsrTransportMode,
     pub(super) vocabulary: Vec<String>,
+    asr_checkpoint: Option<Arc<dyn AsrCheckpoint>>,
 }
 
 impl ProviderConfig {
@@ -105,6 +130,7 @@ impl ProviderConfig {
             thinking: None,
             asr_mode: AsrTransportMode::DashScopeWebSocket,
             vocabulary: Vec::new(),
+            asr_checkpoint: None,
         }
     }
 
@@ -131,6 +157,13 @@ impl ProviderConfig {
         self
     }
 
+    /// Attach a per-window recovery store for DeepSeek batch transcription only.
+    #[must_use]
+    pub fn with_asr_checkpoint(mut self, checkpoint: Arc<dyn AsrCheckpoint>) -> Self {
+        self.asr_checkpoint = Some(checkpoint);
+        self
+    }
+
     /// Configures normalized ASR hot-word terms injected into supported cloud ASR requests.
     #[must_use]
     pub fn with_vocabulary(mut self, terms: &[String]) -> Self {
@@ -148,6 +181,7 @@ impl ProviderConfig {
             thinking: None,
             asr_mode: AsrTransportMode::DashScopeWebSocket,
             vocabulary: Vec::new(),
+            asr_checkpoint: None,
         }
     }
 }
@@ -257,7 +291,7 @@ pub enum ProviderLane {
 enum PoolControl {
     Submit {
         lane: ProviderLane,
-        request: ProviderRequest,
+        request: Box<ProviderRequest>,
     },
     Cancel {
         lane: ProviderLane,
@@ -435,7 +469,10 @@ impl ProviderPool {
         let op_id = request.operation_id;
         let controls = self.controls.as_ref().ok_or("云端工作线程不可用")?;
         controls
-            .try_send(PoolControl::Submit { lane, request })
+            .try_send(PoolControl::Submit {
+                lane,
+                request: Box::new(request),
+            })
             .map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_) => {
                     "云端任务控制队列已满，请稍后重试".to_string()
@@ -657,17 +694,38 @@ pub(super) fn qwen_vocabulary_object(model: &str, terms: &[String]) -> Option<Ma
 struct PreparedCloudAudio {
     pcm16: Vec<u8>,
     plan: SilenceSqueezePlan,
+    source_sha256: Option<String>,
 }
 
-async fn squeeze_cloud_pcm16(pcm16: Vec<u8>) -> Result<PreparedCloudAudio, String> {
+async fn squeeze_cloud_pcm16(
+    pcm16: Vec<u8>,
+    config: &ProviderConfig,
+) -> Result<PreparedCloudAudio, String> {
+    // Bump the recipe if normalization, the splitter, or the upload format changes.
+    // The endpoint and model are bound by digest; credentials never participate.
+    let recipe = (config.asr_mode == AsrTransportMode::DeepSeekHttp
+        && config.asr_checkpoint.is_some())
+    .then(|| {
+        serde_json::json!(["deepseek-pcm16-squeeze-v1", config.endpoint, config.model]).to_string()
+    });
     let outcome = tokio::task::spawn_blocking(move || {
+        let source_sha256 = recipe.map(|recipe| {
+            let mut hasher = koe_engine::hash::Sha256::new();
+            hasher.update(recipe.as_bytes());
+            hasher.update(&pcm16);
+            hasher.finalize_hex()
+        });
         let plan = SilenceSqueezePlan::analyze_pcm16_le(&pcm16);
         let pcm16 = if plan.was_squeezed() {
             plan.squeeze_pcm16_le(&pcm16)
         } else {
             pcm16
         };
-        PreparedCloudAudio { pcm16, plan }
+        PreparedCloudAudio {
+            pcm16,
+            plan,
+            source_sha256,
+        }
     })
     .await;
     match outcome {
@@ -717,11 +775,11 @@ const fn should_squeeze_cloud_pcm16(mode: AsrTransportMode) -> bool {
 async fn execute(config: ProviderConfig, task: ProviderTask) -> Result<ProviderOutput, String> {
     match task {
         ProviderTask::TranscribePcm16 { pcm16 } => {
-            let (pcm16, plan) = if should_squeeze_cloud_pcm16(config.asr_mode) {
-                let prepared = squeeze_cloud_pcm16(pcm16).await?;
-                (prepared.pcm16, Some(prepared.plan))
+            let (pcm16, plan, source_sha256) = if should_squeeze_cloud_pcm16(config.asr_mode) {
+                let prepared = squeeze_cloud_pcm16(pcm16, &config).await?;
+                (prepared.pcm16, Some(prepared.plan), prepared.source_sha256)
             } else {
-                (pcm16, None)
+                (pcm16, None, None)
             };
             let mut output = match config.asr_mode {
                 AsrTransportMode::DashScopeWebSocket => asr::transcribe(&config, &pcm16).await?,
@@ -738,7 +796,8 @@ async fn execute(config: ProviderConfig, task: ProviderTask) -> Result<ProviderO
                     http_asr::transcribe_doubao(&config, pcm16).await?
                 }
                 AsrTransportMode::DeepSeekHttp => {
-                    http_asr::transcribe_deepseek(&config, pcm16).await?
+                    http_asr::transcribe_deepseek(&config, pcm16, plan.as_ref().zip(source_sha256))
+                        .await?
                 }
             };
             if let (Some(plan), ProviderOutput::Transcript { segments }) = (&plan, &mut output) {
@@ -898,6 +957,81 @@ mod tests {
         );
         assert_eq!(segments[1].start_ms, (speech_ms + pause_ms) as u64);
         assert_eq!(segments[1].end_ms, (speech_ms * 2 + pause_ms) as u64);
+    }
+
+    struct SavedResult(String);
+
+    impl AsrCheckpoint for SavedResult {
+        fn load(&self, _: &AsrChunk) -> Result<Option<String>, String> {
+            Ok(Some(self.0.clone()))
+        }
+
+        fn save(&self, _: &AsrChunk, _: &str) -> Result<(), String> {
+            panic!("a verified chunk must never be resubmitted")
+        }
+    }
+
+    #[test]
+    fn deepseek_checkpoint_binds_unsqueezed_audio_route_and_model_but_not_credentials() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/asr", listener.local_addr().unwrap());
+        let config = ProviderConfig::new(endpoint, "model-a".into(), "fixture-a".into())
+            .with_asr_mode(AsrTransportMode::DeepSeekHttp)
+            .with_asr_checkpoint(Arc::new(SavedResult("saved".into())));
+        let pcm = vec![0; 32_000 * 4];
+        let prepare =
+            |pcm, cfg: &ProviderConfig| rt.block_on(squeeze_cloud_pcm16(pcm, cfg)).unwrap();
+        let original = prepare(pcm.clone(), &config);
+        assert!(original.plan.was_squeezed());
+        let mut changed = pcm.clone();
+        changed[32_000] = 1;
+        let other = prepare(changed, &config);
+        assert_eq!(other.pcm16, original.pcm16);
+        assert_ne!(other.source_sha256, original.source_sha256);
+        let mut rotated = config.clone();
+        rotated.api_key = "fixture-b".into();
+        assert_eq!(
+            prepare(pcm.clone(), &rotated).source_sha256,
+            original.source_sha256
+        );
+        rotated.model = "model-b".into();
+        assert_ne!(
+            prepare(pcm.clone(), &rotated).source_sha256,
+            original.source_sha256
+        );
+        rotated = config.clone();
+        rotated.endpoint.push_str("/v2");
+        assert_ne!(
+            prepare(pcm.clone(), &rotated).source_sha256,
+            original.source_sha256
+        );
+
+        let task = || ProviderTask::TranscribePcm16 { pcm16: pcm.clone() };
+        let result = rt.block_on(execute(config.clone(), task())).unwrap();
+        assert_eq!(
+            result,
+            ProviderOutput::Transcript {
+                segments: vec![TranscriptSegment {
+                    start_ms: 0,
+                    end_ms: 4_000,
+                    speaker: None,
+                    text: "saved".into(),
+                }]
+            }
+        );
+        let oversized =
+            config.with_asr_checkpoint(Arc::new(SavedResult("x".repeat(MAX_RESPONSE_BYTES + 1))));
+        let err = rt.block_on(execute(oversized, task())).unwrap_err();
+        assert!(err.contains("4 MiB"));
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

@@ -6,8 +6,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
-import com.semanticcraft.koe.core.DeviceSnapshot
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -18,10 +20,13 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.semanticcraft.koe.core.BeanCatalogSnapshot
+import com.semanticcraft.koe.core.DeviceSnapshot
 import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.TimeLabel
 import com.semanticcraft.koe.ui.components.KoeBadge
+import com.semanticcraft.koe.ui.components.KoeModalSheet
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
@@ -111,6 +116,55 @@ internal fun DeviceFilesSection(device: DeviceSnapshot, store: HostSessionStore,
                                 },
                             )
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun DeviceHistorySheet(history: BeanCatalogSnapshot, onDismiss: () -> Unit, onOpenRecord: (String) -> Unit) {
+    val colors = KoeTheme.colors
+    KoeModalSheet(onDismissRequest = onDismiss, scrollContent = false) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            WorkspaceTitle("历史清单 ${history.knownCount} 条", Modifier.weight(1f))
+            KoePrimaryButton("返回", onDismiss, isPrimary = false)
+        }
+        LazyColumn(
+            modifier = Modifier.weight(1f, fill = false).fillMaxWidth().testTag("device-history-list"),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                val check = if (history.current) "本次核对" else "上次核对"
+                Text("$check · ${TimeLabel.date(history.lastCheckedEpochSec)}", color = colors.textSecondary, fontSize = KoeFontSizes.sm)
+                Text(
+                    "未列出 ${history.notListedCount} 条，其中 ${history.neverSavedCount} 条未曾保存到本机。未列出不代表录音已删除。",
+                    color = colors.textSecondary, fontSize = KoeFontSizes.xs,
+                )
+            }
+            items(history.entries, key = { it.id }) { entry ->
+                HorizontalDivider(color = colors.border)
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "录音 ${entry.id}", color = colors.textPrimary, fontSize = KoeFontSizes.sm,
+                            style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                        )
+                        Text(entry.status, color = colors.textPrimary, fontSize = KoeFontSizes.sm,
+                            fontWeight = if (entry.listed) FontWeight.Normal else FontWeight.SemiBold)
+                        Text(
+                            "${TimeLabel.duration(entry.durationMs)} · 上次见到 ${TimeLabel.date(entry.lastSeenEpochSec)}",
+                            color = colors.textSecondary, fontSize = KoeFontSizes.xs,
+                            style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                        )
+                    }
+                    entry.recordId?.takeIf { it.isNotBlank() }?.let { id ->
+                        KoePrimaryButton("查看记录", { onOpenRecord(id) }, isPrimary = false)
                     }
                 }
             }

@@ -361,6 +361,11 @@ public struct CaptureView: View {
                 }
             }
 
+            BeanRecordingControls(device: device, send: { store.send($0) }) { id in
+                store.send(.selectRecord(recordId: id))
+            }
+            .font(.system(size: AppFontSizes.sm, weight: .medium))
+
             if device.connected {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {

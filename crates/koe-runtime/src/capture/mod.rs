@@ -9,7 +9,7 @@ pub(crate) use flow::{ActiveCapture, CaptureFlowDeps};
 pub(crate) use microphone::{
     MicChunkStep, MicDelivery, MicSavePrep, MicrophoneSnapshotDto, MicrophoneStatus,
 };
-pub(crate) use playback::PlaybackSnapshotDto;
+pub(crate) use playback::{ListeningState, PlaybackSnapshotDto, ResumeListening};
 pub(crate) use studio::{CaptureSelection, CaptureStudioDto};
 
 use self::microphone::MicrophoneSession;

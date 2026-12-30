@@ -573,3 +573,230 @@ fn set_hydrated_cache_capacity_bounds_memory_and_title_heavy_search_ranks_body_m
         .collect();
     assert_eq!(grouped_top3, top3);
 }
+
+#[test]
+fn old_sqlite_segments_stay_readonly_until_first_write_open_and_keep_revisions() {
+    use koe_engine::domain::SegmentId;
+    use koe_engine::product::SourceRef;
+    let dir = TempDir::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    seed_pair(&mut store);
+    drop(store);
+    let path = dir.0.join(WORKSPACE_DB_FILE);
+    let has_revision = || {
+        rusqlite::Connection::open(&path).unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('record_segments') WHERE name = 'segment_revision')",
+            [], |row| row.get::<_, bool>(0),
+        ).unwrap()
+    };
+    if has_revision() {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE record_segments DROP COLUMN segment_revision")
+            .unwrap();
+    }
+    let readonly = ProductStore::open_readonly_fast(&dir.0).unwrap();
+    assert_eq!(
+        readonly
+            .record("a")
+            .unwrap()
+            .aggregate
+            .spine
+            .first()
+            .unwrap()
+            .revision,
+        1
+    );
+    drop(readonly);
+    assert!(!has_revision());
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    let source = SourceRef {
+        record_id: "a".into(),
+        segment_id: SegmentId::new(1).unwrap(),
+    };
+    for text in ["edited twice", "alpha decision"] {
+        store
+            .transact_record("a", |w| w.edit_segment_text(&source, text))
+            .unwrap();
+    }
+    let before = store
+        .record("a")
+        .unwrap()
+        .aggregate
+        .spine
+        .first()
+        .unwrap()
+        .revision;
+    assert_eq!(before, 3);
+    drop(store);
+    let store = ProductStore::open(&dir.0).unwrap();
+    assert_eq!(
+        store
+            .record("a")
+            .unwrap()
+            .aggregate
+            .spine
+            .first()
+            .unwrap()
+            .revision,
+        before
+    );
+    let portable = codec::decode(&store.export_json().unwrap()).unwrap();
+    assert_eq!(
+        portable
+            .record("a")
+            .unwrap()
+            .aggregate
+            .spine
+            .first()
+            .unwrap()
+            .revision,
+        before
+    );
+    assert!(has_revision());
+}
+
+#[test]
+fn legacy_item_edits_survive_sqlite_upgrade_and_json_restore() {
+    use koe_engine::domain::SegmentId;
+    use koe_engine::product::ItemKind;
+    let dir = TempDir::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    seed_pair(&mut store);
+    let source = SourceRef {
+        record_id: "a".into(),
+        segment_id: SegmentId::new(1).unwrap(),
+    };
+    let id = store
+        .transact_record("a", |w| {
+            w.propose_item(ItemKind::Task, "alpha", vec![source])
+        })
+        .unwrap();
+    let published = store.state().items[&id].clone();
+    drop(store);
+    let path = dir.0.join(WORKSPACE_DB_FILE);
+    let has_marker = || {
+        rusqlite::Connection::open(&path).unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sourced_items') WHERE name = 'user_edited')",
+            [], |row| row.get::<_, bool>(0),
+        ).unwrap()
+    };
+    if has_marker() {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("ALTER TABLE sourced_items DROP COLUMN user_edited")
+            .unwrap();
+    }
+    let readonly = ProductStore::open_readonly_fast(&dir.0).unwrap();
+    assert_eq!(readonly.state().items[&id], published);
+    drop(readonly);
+    assert!(!has_marker());
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    store
+        .transact_item(&id, |w| {
+            w.edit_item(&id, "beta", None)?;
+            w.edit_item(&id, "alpha", None)
+        })
+        .unwrap();
+    drop(store);
+    let store = ProductStore::open(&dir.0).unwrap();
+    let mut restored = codec::decode(&store.export_json().unwrap()).unwrap();
+    restored.withdraw_voice_note_proposals(&[published]);
+    assert_eq!(restored.items()[&id].text, "alpha");
+}
+
+fn check_pre_upgrade_edits(legacy_json: bool) {
+    use koe_engine::minutes::parse_meeting_minutes_json;
+    use koe_engine::product::AnalysisStage;
+    let dir = TempDir::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    seed_pair(&mut store);
+    let (renamed, rescheduled, untouched) = store
+        .transact_record("a", |w| {
+            let old = parse_meeting_minutes_json(
+                r#"{"schemaVersion":2,"title":"安排","overview":"核对任务","topics":[],
+                    "actions":[{"text":"收集材料","sources":["S1"]},
+                               {"text":"交报告","due":"周一","sources":["S1"]},
+                               {"text":"整理归档","sources":["S1"]}]}"#,
+                &w.record("a").unwrap().aggregate.spine,
+            )
+            .unwrap();
+            let key = w.begin_analysis("a", AnalysisStage::Summarizing)?;
+            w.complete_summary(&key, old)?;
+            let id = |name| {
+                w.items()
+                    .values()
+                    .find(|i| i.text == name)
+                    .unwrap()
+                    .id
+                    .clone()
+            };
+            let ids = (id("收集材料"), id("交报告"), id("整理归档"));
+            w.edit_item(&ids.0, "收集原始材料", None)?;
+            w.edit_item(&ids.1, "交报告", Some("周三".into()))?;
+            Ok(ids)
+        })
+        .unwrap();
+    // The old app persisted the edited fields but had no ownership marker.
+    if legacy_json {
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(&store.export_json().unwrap()).unwrap();
+        for item in legacy["items"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("user_edited");
+        }
+        drop(store);
+        fs::remove_file(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        fs::write(dir.0.join(PRODUCT_WORKSPACE_FILE), legacy.to_string()).unwrap();
+    } else {
+        drop(store);
+        rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE))
+            .unwrap()
+            .execute_batch("ALTER TABLE sourced_items DROP COLUMN user_edited")
+            .unwrap();
+    }
+    for remove in [false, true] {
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        store
+            .transact_record("a", |w| {
+                let mut next = w.record("a").unwrap().published_minutes().unwrap().clone();
+                if remove {
+                    next.actions.clear();
+                } else {
+                    next.actions[0].claim = "收集原始材料".into();
+                    next.actions[1].due = Some("周三".into());
+                    next.actions[2].due = Some("周四".into());
+                }
+                let key = w.begin_analysis("a", AnalysisStage::Summarizing)?;
+                w.stage_summary_review(&key, None, next.clone())?;
+                w.resolve_summary_draft("a", key.attempt, key.input_revision, Some(&next))?;
+                let key = w.begin_analysis("a", AnalysisStage::Summarizing)?;
+                w.complete_summary(&key, next)
+            })
+            .unwrap();
+        if !remove {
+            assert_eq!(store.state().items[&untouched].due.as_deref(), Some("周四"));
+        }
+    }
+    let store = ProductStore::open(&dir.0).unwrap();
+    let items = store.state().items;
+    assert!(!items.contains_key(&untouched));
+    assert_eq!(
+        items.get(&renamed).map(|i| i.text.as_str()),
+        Some("收集原始材料")
+    );
+    assert_eq!(
+        items.get(&rescheduled).and_then(|i| i.due.as_deref()),
+        Some("周三")
+    );
+    assert_eq!(items.len(), 2);
+}
+
+#[test]
+fn pre_upgrade_sqlite_edits_survive_matching_then_withdrawn_suggestions() {
+    check_pre_upgrade_edits(false);
+}
+
+#[test]
+fn pre_upgrade_json_edits_survive_matching_then_withdrawn_suggestions() {
+    check_pre_upgrade_edits(true);
+}

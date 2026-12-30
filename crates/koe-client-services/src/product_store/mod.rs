@@ -3,7 +3,9 @@
 mod codec;
 mod error;
 mod header;
+pub mod library_backup;
 mod migrate;
+mod record_match;
 mod sqlite;
 mod sqlite_fts;
 mod voice_note_read;
@@ -18,6 +20,7 @@ pub use voice_notes::{VoiceNoteMember, VoiceNoteMembers};
 
 pub use header::{RecordHeader, RecordMinutesSummary};
 pub use koe_engine::context::{SearchFilter, SearchQuery};
+pub use record_match::{RecordSearchCategory, RecordSearchMatch};
 pub use sqlite_fts::{
     FtsOptimizeReceipt, FTS_OPTIMIZE_COOLDOWN_SEC, FTS_OPTIMIZE_WRITE_THRESHOLD,
 };
@@ -341,6 +344,14 @@ impl ProductStore {
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, StoreError> {
         let directory = directory.as_ref();
         let lock = WorkspaceLockGuard::acquire(directory)?;
+        library_backup::recover(directory)?;
+        Self::load_exclusive(directory, Some(lock))
+    }
+
+    fn load_exclusive(
+        directory: &Path,
+        lock: Option<WorkspaceLockGuard>,
+    ) -> Result<Self, StoreError> {
         let (backend, meta, headers) = migrate::open_or_migrate(directory)?;
         let (has_trashed_records, next_trashed_expiry_ms) = compute_trash_summary(&headers);
         let mut store = Self {
@@ -360,7 +371,7 @@ impl ProductStore {
             uncertain: false,
             readonly: false,
             backend,
-            _lock: Some(lock),
+            _lock: lock,
         };
         let pending_ids: Vec<String> = store
             .headers
@@ -547,6 +558,16 @@ impl ProductStore {
     #[must_use]
     pub fn record_header(&self, id: &str) -> Option<&RecordHeader> {
         self.headers.get(id)
+    }
+
+    /// User-authored prose has no sentence-level evidence. Read just its text
+    /// on the discovery path without pulling the whole transcript into the LRU.
+    #[must_use]
+    pub fn edited_writing(&self, id: &str) -> Option<String> {
+        if self.uncertain || !self.record_header(id)?.edited_writing {
+            return None;
+        }
+        self.backend.edited_writing(id).ok().flatten()
     }
 
     /// Queries lightweight committed recording headers matching `query` in deterministic identifier order.

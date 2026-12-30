@@ -41,11 +41,13 @@ pub fn read_checked_string(target: &Path) -> io::Result<String> {
     fs::read_to_string(target)
 }
 
-/// Reads at most `max_bytes` from a regular file opened without following its final symlink on Unix.
-///
-/// On Unix the opened file must deny group and other access. Special files are rejected
-/// using metadata from the same descriptor, with a nonblocking open to avoid waiting on a FIFO.
-pub fn read_private_regular_file(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+/// Opens a bounded regular file without blocking on special files or following
+/// its final symlink on Unix. Callers streaming large media must also bound reads.
+pub fn open_regular_file_nofollow(path: &Path, max_bytes: u64) -> io::Result<fs::File> {
+    checked_file(path, max_bytes).map(|(file, _)| file)
+}
+
+fn checked_file(path: &Path, max_bytes: u64) -> io::Result<(fs::File, fs::Metadata)> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -55,12 +57,37 @@ pub fn read_private_regular_file(path: &Path, max_bytes: usize) -> io::Result<Ve
     }
     let file = options.open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+    if !metadata.is_file() || metadata.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid cache file type or size",
+            "invalid regular file type or size",
         ));
     }
+    Ok((file, metadata))
+}
+
+// The file can grow after the descriptor check. Bound the actual read too.
+fn read_bounded(file: fs::File, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Reads at most `max_bytes` from a regular file opened without following its final symlink on Unix.
+///
+/// On Unix the opened file must deny group and other access. Special files are rejected
+/// using metadata from the same descriptor, with a nonblocking open to avoid waiting on a FIFO.
+pub fn read_private_regular_file(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let (file, metadata) = checked_file(path, max_bytes as u64)?;
+    #[cfg(not(unix))]
+    let _ = metadata;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -71,46 +98,14 @@ pub fn read_private_regular_file(path: &Path, max_bytes: usize) -> io::Result<Ve
             ));
         }
     }
-    let mut bytes = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "cache file exceeds size limit",
-        ));
-    }
-    Ok(bytes)
+    read_bounded(file, max_bytes)
 }
 
 /// Reads at most `max_bytes` from a regular file opened with `O_NOFOLLOW | O_NONBLOCK` on Unix
 /// without requiring `0600` owner-only permissions (suitable for cloud/shared transit files).
 pub fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid regular file type or size",
-        ));
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds size limit",
-        ));
-    }
-    Ok(bytes)
+    let file = open_regular_file_nofollow(path, max_bytes as u64)?;
+    read_bounded(file, max_bytes)
 }
 
 struct TempFileCleanupGuard {
@@ -210,9 +205,17 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Atomically writes `bytes` with owner-only (`0600` on Unix) permissions set before rename.
 pub fn write_atomic_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_private_stream(target, |f| f.write_all(bytes))
+}
+
+/// Streams an owner-only file to a sibling temporary file, fsyncs and publishes it atomically.
+pub fn write_atomic_private_stream(
+    target: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     write_atomic_with(target, true, |f| {
         crate::fault_injection::check(crate::fault_injection::FsFaultPoint::AtomicWrite)?;
-        f.write_all(bytes)?;
+        write(f)?;
         crate::fault_injection::check(crate::fault_injection::FsFaultPoint::AtomicSync)?;
         f.sync_all()
     })
@@ -268,6 +271,30 @@ impl Drop for WorkspaceLockGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_reader_rechecks_size_when_a_file_grows_after_open() {
+        let dir = std::env::temp_dir().join(format!("koe-base-read-{}", process::id()));
+        fs::create_dir(&dir).expect("create temporary directory");
+        let path = dir.join("fixture");
+        write_atomic_private(&path, b"abcd").expect("save fixture");
+        let file = open_regular_file_nofollow(&path, 4).expect("exact size");
+        assert_eq!(
+            read_private_regular_file(&path, 4).expect("read exact size"),
+            b"abcd"
+        );
+        assert_eq!(
+            read_regular_file_nofollow(&path, 4).expect("read exact size"),
+            b"abcd"
+        );
+        fs::write(&path, b"abcde").expect("append after open");
+        let result = read_bounded(file, 4);
+        fs::remove_dir_all(dir).expect("clean read fixture");
+        assert_eq!(
+            result.expect_err("must reject growth").kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn workspace_lock_excludes_another_writer_in_same_process() {

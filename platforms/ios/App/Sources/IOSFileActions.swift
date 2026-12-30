@@ -35,15 +35,25 @@ final class IOSFileActions {
         do {
             let directory = try makeDirectory()
             defer { remove(directory) }
-            let copy: URL = try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(with: Result { try Self.stageImport(url, in: directory) })
-                }
-            }
+            let copy = try await Self.stage(url, in: directory, kind: .record)
             try dispatch(.importFile(path: copy.path))
             Self.logger.info("导入文件完成")
         } catch {
             report("导入失败", error)
+        }
+    }
+
+    func previewLibraryBackup(_ url: URL) async {
+        do {
+            let directory = try makeDirectory()
+            defer { store.releaseAfterLibraryBackup { [self] in remove(directory) } }
+            let copy = try await Self.stage(url, in: directory, kind: .libraryBackup)
+            guard let current = store.snapshot.libraryBackup, !current.busy, current.preview == nil else {
+                throw FileActionError("备份状态已更新，请稍后重新选择。")
+            }
+            try dispatch(.previewLibraryRestore(path: copy.path))
+        } catch {
+            report("无法预检备份", error)
         }
     }
 
@@ -147,14 +157,31 @@ final class IOSFileActions {
         store.reportNativeError("\(operation)：\(error.localizedDescription)")
     }
 
-    private nonisolated static func stageImport(_ source: URL, in directory: URL) throws -> URL {
+    enum Selection: Sendable { case record, libraryBackup }
+
+    nonisolated static func stage(_ source: URL, in directory: URL, kind: Selection) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result { try stageImport(source, in: directory, kind: kind) })
+            }
+        }
+    }
+
+    private nonisolated static func stageImport(_ source: URL, in directory: URL, kind: Selection) throws -> URL {
         let name = source.lastPathComponent
         guard source.isFileURL, !source.pathComponents.contains(".."),
               !name.contains("/"), !name.contains("\\"), !name.contains("\0") else {
             throw FileActionError("文件名包含无效的路径字符。")
         }
-        guard ["wav", "txt", "md", "koepack"].contains(source.pathExtension.lowercased()) else {
-            throw FileActionError("支持 WAV、TXT、Markdown 和 Koe 资料包。")
+        switch kind {
+        case .record:
+            guard ["wav", "txt", "md", "koepack"].contains(source.pathExtension.lowercased()) else {
+                throw FileActionError("支持 WAV、TXT、Markdown 和 Koe 资料包。")
+            }
+        case .libraryBackup:
+            guard source.pathExtension.lowercased() == "koebackup" else {
+                throw FileActionError("请选择 .koebackup 备份文件。")
+            }
         }
 
         let scoped = source.startAccessingSecurityScopedResource()
@@ -171,7 +198,10 @@ final class IOSFileActions {
         var copyError: Error?
         NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordinationError) { readableURL in
             do {
-                try copyFile(readableURL, to: destination)
+                switch kind {
+                case .record: try copyFile(readableURL, to: destination)
+                case .libraryBackup: try LibraryBackupFile.copy(readableURL, to: destination)
+                }
             } catch {
                 copyError = error
             }

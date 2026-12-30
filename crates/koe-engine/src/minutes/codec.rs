@@ -6,7 +6,7 @@ use super::grounding::{
 use super::json::{extract_json_object, JsonValue};
 use crate::domain::{
     MeetingMinutes, MinuteCause, MinuteCustomSection, MinuteFishbone, MinutePoint, MinuteTerm,
-    MinuteTermAdoption, MinuteTopic, SegmentId, UtteranceSpine,
+    MinuteTermAdoption, MinuteTopic, SegmentId, SummaryChapter, UtteranceSpine,
 };
 
 // Keep the actual source substring when the model only changed ASCII capitalization.
@@ -30,6 +30,40 @@ fn heard_in_sources<'a>(
         let i = text.to_ascii_lowercase().find(&folded)?;
         text.get(i..i + heard.len())
     })
+}
+
+// Headings partition the original spine. A malformed set is unusable as a
+// whole. Never sort, merge repetitions, or repair the model's source numbers.
+fn chronological_chapters(
+    value: &JsonValue,
+    spine: &UtteranceSpine,
+) -> Option<Vec<SummaryChapter>> {
+    let rows = value.as_array()?;
+    if rows.len() > spine.len() {
+        return None;
+    }
+    let mut result = Vec::with_capacity(rows.len());
+    let mut last = 0;
+    for item in rows {
+        let row = item.as_object()?;
+        let title = row.get("title")?.as_str()?.trim();
+        let id = SegmentId::parse_citation(row.get("start")?.as_str()?)?;
+        if title.is_empty()
+            || title.chars().count() > 80
+            || title.chars().any(char::is_control)
+            || (last == 0 && id.ordinal() != 1)
+            || id.ordinal() <= last
+        {
+            return None;
+        }
+        last = id.ordinal();
+        result.push(SummaryChapter {
+            title: title.to_owned(),
+            segment_id: id,
+            start_ms: spine.get(id)?.start_ms,
+        });
+    }
+    Some(result)
 }
 
 /// Parses persisted [`MeetingMinutes`] JSON against `spine`, enforcing full lexical grounding
@@ -430,6 +464,11 @@ fn parse_meeting_minutes_json_inner(
         actions,
         questions,
         fishbones: top_fishbones,
+        chapters: map
+            .get("chapters")
+            .and_then(|value| chronological_chapters(value, spine))
+            .unwrap_or_default(),
+        organized: parse_point_list("organized")?,
         terms,
         custom_sections,
         review_items,
@@ -554,6 +593,28 @@ pub fn encode_meeting_minutes_json(minutes: &MeetingMinutes) -> String {
         JsonValue::Array(minutes.questions.iter().map(encode_point).collect()),
     );
 
+    if !minutes.chapters.is_empty() {
+        let chapters = minutes
+            .chapters
+            .iter()
+            .map(|chapter| {
+                JsonValue::Object(BTreeMap::from([
+                    ("title".into(), JsonValue::String(chapter.title.clone())),
+                    (
+                        "start".into(),
+                        JsonValue::String(chapter.segment_id.to_string()),
+                    ),
+                ]))
+            })
+            .collect();
+        root.insert("chapters".into(), JsonValue::Array(chapters));
+    }
+    if !minutes.organized.is_empty() {
+        root.insert(
+            "organized".into(),
+            JsonValue::Array(minutes.organized.iter().map(encode_point).collect()),
+        );
+    }
     if !minutes.custom_sections.is_empty() {
         let mut custom_map = BTreeMap::new();
         for sec in &minutes.custom_sections {

@@ -58,11 +58,13 @@ struct IOSRecordDetailView: View {
     let recordId: String
     var onOpenRelatedSource: (SourceSnapshot) -> Void = { _ in }
     var onAsk: () -> Void = {}
+    var onNextPending: (HostCommand) -> Void = { _ in }
     #if DEBUG
     var inspectOnAppear: ((Self) -> Void)?
     #endif
     @Environment(\.dismiss) private var dismiss
     @State private var edit: IOSRecordEdit?
+    @State private var review: RecordingReviewPreview?
     @Environment(IOSFileActions.self) private var files
 
     @State private var origin: IOSReadingOrigin?
@@ -145,12 +147,12 @@ struct IOSRecordDetailView: View {
                                                 let chapter = chapters[index]
                                                 Button {
                                                     guard let source = detail.transcriptSource(chapter.segmentId) else { return }
-                                                openSource(source, in: detail, chapter: true)
-                                            } label: {
+                                                    openSource(source, in: detail, chapter: true)
+                                                } label: {
                                                     HStack {
                                                         if detail.segments.first(where: { $0.id == chapter.segmentId })?.timed != false {
-                                                        Text(TimeLabel.duration(chapter.startMs)).monospacedDigit()
-                                                    }
+                                                            Text(TimeLabel.duration(chapter.startMs)).monospacedDigit()
+                                                        }
                                                         Text(chapter.title).multilineTextAlignment(.leading)
                                                     }
                                                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -214,6 +216,12 @@ struct IOSRecordDetailView: View {
         .sheet(item: $edit) {
             IOSRecordEditorSheet(store: store, edit: $0, existingSpeakers: detail?.speakers.map(\.name) ?? [])
                 .tint(IOSColors.brand)
+        }
+        .sheet(item: $review) { preview in
+            RecordingReviewSheet(preview: preview, store: store) { segment in
+                openSource(preview.detail.source(for: segment), in: preview.detail)
+            }
+            .tint(IOSColors.brand)
         }
         .navigationTitle(detail?.title ?? fallbackRecord?.title ?? "记录详情")
         .navigationBarTitleDisplayMode(.inline)
@@ -288,14 +296,40 @@ struct IOSRecordDetailView: View {
                     .foregroundStyle(IOSColors.textMuted)
                     .monospacedDigit()
                 VStack(spacing: 6) {
+                    if let pending = store.recordDetail.pendingRecording, pending.reason != detail.status {
+                        Text(pending.reason)
+                            .font(IOSFonts.subheadline)
+                            .foregroundStyle(IOSColors.textSecondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if let hint = detail.transcriptionRetryHint {
+                        Text(hint)
+                            .font(IOSFonts.footnote)
+                            .foregroundStyle(IOSColors.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityIdentifier("record-cloud-retry-hint")
+                    }
                     HStack(spacing: 8) {
-                        IOSPrimaryButton("整理纪要", systemImage: "doc.text", isPrimary: true, fillsWidth: true) {
-                            store.send(.summarize(recordId: detail.id))
-                        }
-                        if detail.canRetranscribe {
-                            IOSPrimaryButton("重新转写", systemImage: "waveform", isPrimary: false, fillsWidth: true) {
-                                store.send(.transcribe(recordId: detail.id))
+                        if let preview = RecordingReviewPreview(detail) {
+                            IOSPrimaryButton("查看新稿", fillsWidth: true, minimumHeight: 44) { review = preview }
+                                .accessibilityIdentifier("record-detail-review-writing")
+                        } else if let action = store.recordDetail.pendingRecording?.processingAction {
+                            IOSPrimaryButton(action.title, fillsWidth: true, minimumHeight: 44) {
+                                store.send(action.command)
                             }
+                            .disabled(detail.isProcessing)
+                            .accessibilityIdentifier("record-detail-process-pending")
+                        } else if store.recordDetail.nextPending == nil && store.recordDetail.pendingRecording == nil {
+                            standardProcessingButtons(detail)
+                                .disabled(detail.isProcessing)
+                        }
+                        if let next = store.recordDetail.nextPending {
+                            IOSPrimaryButton("下一条", isPrimary: false, fillsWidth: true, minimumHeight: 44) {
+                                onNextPending(next)
+                            }
+                            .accessibilityHint("跳过当前录音，打开下一条待处理录音")
+                            .accessibilityIdentifier("record-detail-next-pending")
                         }
                     }
                     HStack(spacing: 8) {
@@ -314,9 +348,29 @@ struct IOSRecordDetailView: View {
     }
 
     @ViewBuilder
+    private func standardProcessingButtons(_ detail: RecordDetailSnapshot) -> some View {
+        IOSPrimaryButton(detail.currentMinutes == nil ? "整理纪要" : "重新整理纪要", systemImage: "doc.text", isPrimary: true, fillsWidth: true) {
+            store.send(.summarize(recordId: detail.id))
+        }
+        if detail.canRetranscribe {
+            IOSPrimaryButton("重新转写", systemImage: "waveform", isPrimary: false, fillsWidth: true) {
+                store.send(.transcribe(recordId: detail.id))
+            }
+        }
+    }
+
+    @ViewBuilder
     private func summarySection(_ detail: RecordDetailSnapshot, slice: RecordDetailSlice) -> some View {
         let sections = SummarySectionItem.keyed(detail.visibleSummary)
-        if detail.minutesStale {
+        if let writing = detail.writing {
+            IOSCard {
+                RecordingWritingView(writing: writing, detail: detail, store: store) { segment in
+                    openSource(detail.source(for: segment), in: detail)
+                }
+            }
+            .id("record-writing")
+        }
+        if detail.minutesStale && detail.writing?.review == nil {
             IOSCard {
                 VStack(alignment: .leading, spacing: 8) {
                     Label("原文已修改，当前纪要需要更新", systemImage: "exclamationmark.triangle.fill")
@@ -392,7 +446,7 @@ struct IOSRecordDetailView: View {
                     }
                 }
             }
-        } else if detail.showsEmptyMinutes {
+        } else if detail.showsEmptyMinutes && detail.writing == nil {
             IOSEmptyState(
                 icon: "doc.plaintext",
                 title: "暂无纪要摘要",

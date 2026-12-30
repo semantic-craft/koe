@@ -8,6 +8,9 @@ use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 
 use super::StoreError;
+use writing::{decode_writing, writing_ref, WritingDto};
+
+mod writing;
 
 fn default_ble_auto_connect() -> bool {
     true
@@ -262,6 +265,8 @@ struct RecordDto {
     minutes_revision: Option<u64>,
     segments: Vec<SegmentDto>,
     minutes: Option<String>,
+    #[serde(default)]
+    writing: Option<WritingDto<String>>,
     bookmarks: Vec<u64>,
     highlighted_segments: Vec<u32>,
     #[serde(default)]
@@ -280,6 +285,8 @@ struct RecordDto {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecordMetadataDto {
+    #[serde(default)]
+    writing: Option<WritingDto<String>>,
     #[serde(default)]
     speech_engine: Option<String>,
     #[serde(default)]
@@ -301,6 +308,8 @@ struct RecordMetadataDto {
 #[serde(deny_unknown_fields)]
 struct RecordHeaderMetadataDto {
     #[serde(default)]
+    writing: Option<WritingDto<serde::de::IgnoredAny>>,
+    #[serde(default)]
     speech_engine: Option<String>,
     #[serde(default)]
     speech_model_id: Option<String>,
@@ -319,6 +328,8 @@ struct RecordHeaderMetadataDto {
 
 #[derive(Serialize)]
 struct RecordMetadataRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    writing: Option<WritingDto<&'a str>>,
     speech_engine: Option<&'static str>,
     speech_model_id: Option<&'a str>,
     capture_lanes: CaptureLanesSeq<'a>,
@@ -382,6 +393,8 @@ impl From<CaptureLaneDto> for CaptureLaneRecord {
 #[serde(deny_unknown_fields)]
 struct SegmentDto {
     id: u32,
+    #[serde(default)]
+    revision: Option<u32>,
     text: String,
     #[serde(default)]
     original_text: Option<String>,
@@ -446,6 +459,8 @@ pub(super) struct ItemDto {
     review: String,
     completed: bool,
     due: Option<String>,
+    #[serde(default)]
+    user_edited: bool,
 }
 
 #[derive(Deserialize)]
@@ -694,6 +709,8 @@ struct RecordRef<'a> {
     minutes_revision: Option<u64>,
     segments: SegmentsSeq<'a>,
     minutes: MinutesJsonRef<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    writing: Option<WritingDto<&'a str>>,
     bookmarks: &'a [u64],
     highlighted_segments: HighlightedSegmentsSeq<'a>,
     analysis: AnalysisRef<'a>,
@@ -737,6 +754,7 @@ impl<'a> RecordRef<'a> {
             minutes_revision: record.minutes_revision(),
             segments: SegmentsSeq(&a.spine),
             minutes: MinutesJsonRef(a.minutes.as_ref()),
+            writing: writing_ref(&record.writing),
             bookmarks: a.bookmarks.as_slice(),
             highlighted_segments: HighlightedSegmentsSeq(&record.highlighted_segments),
             analysis: AnalysisRef::from_analysis(&record.analysis),
@@ -801,6 +819,13 @@ struct CaptureSpanRef {
     sample_count: u64,
 }
 
+// The v1 representation already describes a first speaker assignment and a
+// single text correction. Only persist the counter for histories that cannot
+// be reconstructed from those fields (including an edit reverted to source).
+fn inferred_revision(speaker: bool, corrected: bool) -> u32 {
+    1 + u32::from(speaker) + u32::from(corrected)
+}
+
 struct SegmentsSeq<'a>(&'a UtteranceSpine);
 impl Serialize for SegmentsSeq<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -808,6 +833,9 @@ impl Serialize for SegmentsSeq<'_> {
         for s in self.0 {
             seq.serialize_element(&SegmentRef {
                 id: s.id.ordinal(),
+                revision: (s.revision
+                    != inferred_revision(s.speaker.is_some(), s.original_text.is_some()))
+                .then_some(s.revision),
                 text: s.text.as_str(),
                 original_text: s.original_text.as_deref(),
                 start_ms: s.start_ms,
@@ -826,6 +854,8 @@ impl Serialize for SegmentsSeq<'_> {
 #[derive(Serialize)]
 struct SegmentRef<'a> {
     id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<u32>,
     text: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     original_text: Option<&'a str>,
@@ -988,6 +1018,7 @@ impl<'a> From<&'a SourcedItem> for ItemRef<'a> {
             },
             completed: item.completed,
             due: item.due.as_deref(),
+            user_edited: item.user_edited,
         }
     }
 }
@@ -1001,6 +1032,8 @@ pub(super) struct ItemRef<'a> {
     review: &'static str,
     completed: bool,
     due: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    user_edited: bool,
 }
 
 struct SourcesSeq<'a>(&'a [SourceRef]);
@@ -1164,9 +1197,17 @@ struct EvidenceRef<'a> {
 }
 
 pub(super) fn encode_canonical(workspace: &ProductWorkspace) -> Result<Vec<u8>, StoreError> {
+    encode_workspace(workspace, true)
+}
+
+/// Portable archives never carry account bindings, endpoints or host policies.
+pub(super) fn encode_workspace(
+    workspace: &ProductWorkspace,
+    local: bool,
+) -> Result<Vec<u8>, StoreError> {
     let mut bytes = serde_json::to_vec(&WorkspaceHeadRef {
-        provider: Some(ProviderRef::from_config(workspace.provider_configuration())),
-        ble_auto_connect: workspace.ble_auto_connect(),
+        provider: local.then(|| ProviderRef::from_config(workspace.provider_configuration())),
+        ble_auto_connect: local && workspace.ble_auto_connect(),
         migrations: MigrationsSeq(workspace.migrations()),
         purged_bean_file_ids: workspace.purged_bean_file_ids(),
         version: 1,
@@ -1206,7 +1247,25 @@ pub(super) fn encode_canonical(workspace: &ProductWorkspace) -> Result<Vec<u8>, 
 }
 
 pub(super) fn decode(raw: &str) -> Result<ProductWorkspace, StoreError> {
-    let dto: WorkspaceDto = serde_json::from_str(raw).map_err(|e| invalid(e.to_string()))?;
+    decode_workspace(raw, None)
+}
+
+pub(super) fn decode_workspace(
+    raw: &str,
+    local: Option<(&ProviderConfiguration, bool, u64)>,
+) -> Result<ProductWorkspace, StoreError> {
+    let mut dto: WorkspaceDto = serde_json::from_str(raw).map_err(|e| invalid(e.to_string()))?;
+    if let Some((_, auto_connect, revision)) = local {
+        if dto.provider.is_some() {
+            return Err(invalid("备份包含不能迁移的服务配置"));
+        }
+        dto.ble_auto_connect = auto_connect;
+        dto.revision = dto
+            .revision
+            .max(revision)
+            .checked_add(1)
+            .ok_or_else(|| invalid("无效的备份版本"))?;
+    }
     if dto.version != 1 {
         return Err(invalid("unsupported workspace version"));
     }
@@ -1219,7 +1278,10 @@ pub(super) fn decode(raw: &str) -> Result<ProductWorkspace, StoreError> {
             .filter(|&id| id > 0),
     );
     let state = PersistedWorkspaceState {
-        provider_configuration: dto.provider.map(Into::into).unwrap_or_default(),
+        provider_configuration: local
+            .map(|(config, _, _)| config.clone())
+            .or_else(|| dto.provider.map(Into::into))
+            .unwrap_or_default(),
         ble_auto_connect: dto.ble_auto_connect,
         migrations: dto.migrations.into_iter().map(Into::into).collect(),
         purged_bean_file_ids,
@@ -1375,6 +1437,8 @@ pub(super) type DecodedHeaderMeta = (
     Option<RequestKey>,
     Option<u64>,
     bool,
+    Option<(bool, u64)>,
+    bool,
 );
 
 pub(super) fn decode_record_header_metadata(
@@ -1404,6 +1468,8 @@ pub(super) fn decode_record_header_metadata(
         completed_request,
         dto.next_track_window_ms,
         has_highlights,
+        dto.writing.as_ref().and_then(WritingDto::draft_version),
+        dto.writing.as_ref().is_some_and(WritingDto::has_edit),
     ))
 }
 
@@ -1441,6 +1507,7 @@ fn normalize_legacy_no_speech(analysis: AnalysisState) -> AnalysisState {
 
 pub(super) fn encode_record_metadata(record: &ProductRecord) -> Result<String, StoreError> {
     serde_json::to_string(&RecordMetadataRef {
+        writing: writing_ref(&record.writing),
         speech_engine: record.speech_engine.as_ref().map(SpeechEngine::as_str),
         speech_model_id: match &record.speech_engine {
             Some(SpeechEngine::Downloaded(id)) => Some(id.as_str()),
@@ -1495,6 +1562,7 @@ pub(super) fn apply_record_metadata(
         .collect::<Result<_, StoreError>>()?;
     out.completed_request = dto.completed_request.map(KeyDto::into_key);
     out.next_track_window_ms = dto.next_track_window_ms;
+    out.writing = decode_writing(dto.writing)?;
     Ok(())
 }
 
@@ -1560,6 +1628,16 @@ impl RecordDto {
                     segment.target_language.unwrap_or_default(),
                 );
             }
+            let saved = a
+                .spine
+                .get(id)
+                .ok_or_else(|| invalid("missing transcript segment"))?;
+            let revision = segment.revision.unwrap_or_else(|| {
+                inferred_revision(saved.speaker.is_some(), saved.original_text.is_some())
+            });
+            if revision != saved.revision && !a.spine.restore_segment_revision(id, revision) {
+                return Err(invalid("invalid transcript revision"));
+            }
         }
         let analysis = normalize_legacy_no_speech(self.analysis.into_analysis()?);
         let minutes_revision = match (&self.minutes, self.minutes_revision) {
@@ -1621,6 +1699,7 @@ impl RecordDto {
         Ok(PersistedProductRecord {
             aggregate: a,
             minutes_json: self.minutes,
+            writing: decode_writing(self.writing)?,
             title: self.title,
             origin,
             mode,
@@ -1713,6 +1792,7 @@ impl ItemDto {
             },
             completed: self.completed,
             due: self.due,
+            user_edited: self.user_edited,
         })
     }
 }

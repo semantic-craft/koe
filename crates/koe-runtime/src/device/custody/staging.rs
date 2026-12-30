@@ -45,6 +45,7 @@ struct ActivePartWriter {
 
 pub(super) struct DiskBeanPullStaging {
     root: PathBuf,
+    pub(super) owner: String,
     active: Mutex<Option<ActivePartWriter>>,
     revision: AtomicU64,
     #[cfg(test)]
@@ -52,9 +53,10 @@ pub(super) struct DiskBeanPullStaging {
 }
 
 impl DiskBeanPullStaging {
-    pub(super) fn new(root: PathBuf) -> Self {
+    pub(super) fn new(root: PathBuf, owner: &str) -> Self {
         Self {
             root,
+            owner: owner.to_owned(),
             active: Mutex::new(None),
             revision: AtomicU64::new(1),
             #[cfg(test)]
@@ -93,17 +95,23 @@ impl DiskBeanPullStaging {
             .flatten()
             .filter_map(|entry| {
                 let name = entry.ok()?.file_name();
-                name.to_str()?.strip_suffix(".part")?.parse().ok()
+                let (owner, id) = name.to_str()?.strip_suffix(".part")?.split_once('.')?;
+                if owner != self.owner {
+                    return None;
+                }
+                id.parse().ok()
             })
             .collect()
     }
 
     pub(super) fn part_path(&self, file_id: u32) -> PathBuf {
-        self.staging_dir().join(format!("{file_id}.part"))
+        self.staging_dir()
+            .join(format!("{}.{file_id}.part", self.owner))
     }
 
     fn meta_path(&self, file_id: u32) -> PathBuf {
-        self.staging_dir().join(format!("{file_id}.part.meta"))
+        self.staging_dir()
+            .join(format!("{}.{file_id}.part.meta", self.owner))
     }
 
     fn ensure_staging_dir(&self) -> Result<PathBuf, String> {
@@ -735,8 +743,8 @@ pub(super) fn save_staged_opus_slice_range(
 pub(super) fn save_raw_reader_opus_slice_range_auto_id<R: Read + Seek>(
     root: &Path,
     file_id: u32,
-    seg_idx: usize,
-    total_segments: usize,
+    batch_id: &str,
+    (seg_idx, total_segments): (usize, usize),
     raw_reader: &mut R,
     start_slice: u32,
     end_slice: u32,
@@ -759,10 +767,17 @@ pub(super) fn save_raw_reader_opus_slice_range_auto_id<R: Read + Seek>(
     let file = buf_writer
         .into_inner()
         .map_err(|e| save_err(e.into_error()))?;
-    let seg_id = if total_segments == 1 {
-        format!("bean-{file_id}-{}", &seg_digest[..16])
+    // Different notes can share an identical cut (e.g. silence) but a
+    // record belongs to just one note. Keep the audio receipt byte-derived.
+    let address = if batch_id == format!("bean-offline-{file_id}") {
+        seg_digest.clone()
     } else {
-        format!("bean-{file_id}-{}-{}", seg_idx + 1, &seg_digest[..12])
+        koe_engine::hash::sha256_hex(format!("{batch_id}:{seg_digest}").as_bytes())
+    };
+    let seg_id = if total_segments == 1 {
+        format!("bean-{file_id}-{}", &address[..16])
+    } else {
+        format!("bean-{file_id}-{}-{}", seg_idx + 1, &address[..12])
     };
     let target = recording_assets::opus_path(root, &seg_id)?;
     reject_symlink_path(&target).map_err(save_err)?;

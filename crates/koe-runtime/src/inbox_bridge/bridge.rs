@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use koe_client_base::atomic_fs::{
-    read_checked_string, read_regular_file_nofollow, reject_symlink_path, write_atomic_private,
+    read_regular_file_nofollow, reject_symlink_path, write_atomic_private,
 };
 use koe_client_services::{
     product_store::{ProductStore, RecordQuery, StoreError},
@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::host::platform::HostPlatformKind;
 
-const INBOX_BRIDGE_STATE_FILE: &str = "inbox-bridge.json";
+mod persistence;
+
 const INBOX_OUTBOX_DIR: &str = "inbox-outbox";
 const MAX_TRANSIT_KOEPACK_BYTES: usize = 16 * 1024 * 1024;
 const IDLE_POLL_INTERVAL_MS: u64 = 1_000;
@@ -88,23 +89,6 @@ pub(crate) struct InboxBridgeState {
 }
 
 impl InboxBridgeState {
-    pub(crate) fn open(root: &Path) -> Result<Self, String> {
-        let path = root.join(INBOX_BRIDGE_STATE_FILE);
-        reject_symlink_path(&path).map_err(|e| format!("收件箱桥接状态路径无效：{e}"))?;
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = read_checked_string(&path).map_err(|e| format!("无法读取收件箱桥接状态：{e}"))?;
-        let disk: InboxBridgeDiskState =
-            serde_json::from_str(&raw).map_err(|e| format!("收件箱桥接状态格式无效：{e}"))?;
-        Ok(Self {
-            disk,
-            last_idle_poll_sec: None,
-            idle_poll_elapsed_ms: 0,
-            last_outbox_check: None,
-        })
-    }
-
     pub(crate) fn dto(
         &self,
         root: &Path,
@@ -350,20 +334,6 @@ impl InboxBridgeState {
         } else {
             false
         }
-    }
-
-    fn persist_and_commit(
-        &mut self,
-        root: &Path,
-        next: InboxBridgeDiskState,
-    ) -> Result<(), String> {
-        let bytes =
-            serde_json::to_vec_pretty(&next).map_err(|e| format!("序列化收件箱桥接状态失败：{e}"))?;
-        let path = root.join(INBOX_BRIDGE_STATE_FILE);
-        write_atomic_private(&path, &bytes)
-            .map_err(|e| format!("保存收件箱桥接状态失败：{e}"))?;
-        self.disk = next;
-        Ok(())
     }
 
     fn ingest_desktop_inbox(

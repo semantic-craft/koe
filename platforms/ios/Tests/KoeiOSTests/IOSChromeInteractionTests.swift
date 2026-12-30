@@ -21,7 +21,8 @@ final class IOSChromeInteractionTests: XCTestCase {
                 playback["asset"] = asset
                 json["playback"] = playback
                 let data = try JSONSerialization.data(withJSONObject: json)
-                XCTAssertTrue(store.loadDebugSnapshotFixtureJSON(String(decoding: data, as: UTF8.self)))
+                let fixture = try XCTUnwrap(String(data: data, encoding: .utf8))
+                XCTAssertTrue(store.loadDebugSnapshotFixtureJSON(fixture))
                 let id = try XCTUnwrap(store.navigation.detailId)
                 let view = IOSPlayerBarView(store: store, recordId: id, preferences: preferences)
                 let bar = try view.inspect()
@@ -97,11 +98,13 @@ final class IOSChromeInteractionTests: XCTestCase {
         XCTAssertEqual(store.settings.inboxSync.inboxDir, inboxDir)
 
         var evaluateCount = 0
+        var evaluatedSyncTime: UInt64?
         var evaluatedStates: [InboxFolderAccessState] = []
         let settingsView = IOSSettingsView(
             store: store,
             accessEvaluator: { path, ws, userDefaults in
                 evaluateCount += 1
+                evaluatedSyncTime = store.settings.inboxSync.lastSyncedAtEpochSec
                 let state = InboxBookmarkStore.evaluateAccess(configuredPath: path, workspacePath: ws, defaults: userDefaults)
                 evaluatedStates.append(state)
                 return state
@@ -129,6 +132,14 @@ final class IOSChromeInteractionTests: XCTestCase {
         let exportedPacks = (try? FileManager.default.contentsOfDirectory(atPath: inboxDir))?.filter { $0.hasSuffix(".koepack") } ?? []
         XCTAssertEqual(exportedPacks.count, 1)
 
+        // Export updates the access key before SwiftUI delivers onChange.
+        // Count unrelated work only after the view has observed that export.
+        if keyWindow != nil {
+            let syncedAt = try XCTUnwrap(store.settings.inboxSync.lastSyncedAtEpochSec)
+            try await waitUntil { evaluatedSyncTime == syncedAt }
+            XCTAssertEqual(evaluatedSyncTime, syncedAt)
+            XCTAssertEqual(evaluateCount, countAfterAppear + 1)
+        }
         let countBeforeUnrelatedUpdates = evaluateCount
         store.send(.navigate(section: "library"))
         store.send(.setLocalAudioRetentionDays(days: 30))
@@ -185,7 +196,9 @@ final class IOSChromeInteractionTests: XCTestCase {
         let store = session.store
 
         let unconfiguredView = IOSSettingsView(store: store, bookmarkDefaults: defaults)
-        let unconfiguredInspected = try unconfiguredView.inspect()
+        let inspectSettings = { try unconfiguredView.environment(session.fileActions).inspect() }
+        let unconfiguredInspected = try inspectSettings()
+        XCTAssertNoThrow(try unconfiguredInspected.find(IOSLibraryBackupView.self))
         XCTAssertThrowsError(try unconfiguredInspected.find(text: "iCloud Drive · KoeInbox"))
         XCTAssertNoThrow(try unconfiguredInspected.find(button: "选择同步目录"))
         XCTAssertThrowsError(try unconfiguredInspected.find(button: "立即同步"))
@@ -232,23 +245,23 @@ final class IOSChromeInteractionTests: XCTestCase {
         store.clearError()
 
         XCTAssertTrue(unconfiguredView.handleInboxFolderImport(.success([notesICloudDir])))
-        let notesInspected = try IOSSettingsView(store: store, bookmarkDefaults: defaults).inspect()
+        let notesInspected = try inspectSettings()
         XCTAssertNoThrow(try notesInspected.find(text: "iCloud Drive · Notes"))
 
         XCTAssertTrue(unconfiguredView.handleInboxFolderImport(.success([cloudRootDir])))
-        let cloudRootInspected = try IOSSettingsView(store: store, bookmarkDefaults: defaults).inspect()
+        let cloudRootInspected = try inspectSettings()
         XCTAssertNoThrow(try cloudRootInspected.find(text: "iCloud Drive"))
         XCTAssertThrowsError(try cloudRootInspected.find(text: "iCloud Drive · iCloud Drive"))
 
         XCTAssertTrue(unconfiguredView.handleInboxFolderImport(.success([localSandboxInboxDir])))
-        let localInspected = try IOSSettingsView(store: store, bookmarkDefaults: defaults).inspect()
+        let localInspected = try inspectSettings()
         XCTAssertNoThrow(try localInspected.find(text: "本机沙盒目录（未跨设备同步）"))
 
         XCTAssertTrue(unconfiguredView.handleInboxFolderImport(.success([mockICloudDir])))
         XCTAssertTrue(store.settings.inboxSync.enabled)
         XCTAssertEqual(store.settings.inboxSync.inboxDir, mockICloudDir.path)
 
-        let configuredInspected = try IOSSettingsView(store: store, bookmarkDefaults: defaults).inspect()
+        let configuredInspected = try inspectSettings()
         XCTAssertNoThrow(try configuredInspected.find(text: "iCloud Drive · KoeInbox"))
         try configuredInspected.find(button: "立即同步").tap()
         XCTAssertTrue(store.recentTraceEntries.contains { $0.name == "poll_inbox_sync" })

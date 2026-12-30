@@ -60,6 +60,9 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case clearError
 
     case selectRecord(recordId: String)
+    case openPending(recordId: String)
+    case nextPending(recordId: String)
+    case resumeListening(recordId: String)
     case openVoiceSource(
         recordId: String, segmentId: String, inputVersion: UInt64, markMs: UInt64? = nil, detailId: String? = nil
     )
@@ -125,6 +128,8 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case ask(question: String, scope: String, recordId: String?)
     case transcribe(recordId: String)
     case summarize(recordId: String)
+    case editOrganizedText(recordId: String, inputVersion: UInt64, revision: UInt64, text: String)
+    case reviewSummary(recordId: String, inputVersion: UInt64, draftId: UInt64, accept: Bool, acceptedChangeIds: [String])
 
     case playback(isPlaying: Bool)
     case selectPlaybackLane(lane: String)
@@ -144,6 +149,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case deviceDownload(fileId: UInt32)
     case deviceDownloadAll
     case setBleAutoConnect(enabled: Bool)
+    case setBeanAutoDownload(enabled: Bool)
 
     case configureSpeech(engine: String, modelId: String? = nil)
     case prepareSpeechModel(modelId: String)
@@ -167,6 +173,12 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case clearProviderCredential(provider: String? = nil)
     case checkAppUpdate
     case setLocalAudioRetentionDays(days: UInt32)
+    case configureLibraryBackup(intervalDays: Int, keepCount: Int, includeAudio: Bool)
+    case createLibraryBackup
+    case previewLibraryRestore(path: String)
+    case cancelLibraryRestore
+    case confirmLibraryRestore(token: String)
+    case deleteLibraryBackup(id: String)
     case configureInboxSync(enabled: Bool, inboxDir: String? = nil)
     case pollInboxSync
     case ackInboxOutboxExport(fileName: String, error: String? = nil)
@@ -176,6 +188,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case micLedOff, noiseCancellation, txAutoRecordMode, txLowBatteryAutoRecord, rxChannelMode, rxSafetyTrack
         case volumeId, expectedCount, confirmToken, slot, active
         case inputVersion, markMs, detailId
+        case revision, draftId, accept, acceptedChangeIds
         case type, section, recordId, recordIds, segmentId, path, directory, title, text, stayOnPage
         case project, date, archived, includeAnalysis, includeSources
         case windowDays, query, limit
@@ -185,6 +198,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case engine, modelId, policy, apiKey, deepseekApiKey, doubaoApiKey, clearDoubaoApiKey, asrProvider, asrModel, llmProvider
         case model, enableThinking, qwenWorkspaceId, asrEndpoint, chatEndpoint, authorize, provider
         case days, inboxDir, fileName, error
+        case id, token, intervalDays, keepCount, includeAudio
     }
 
     public var commandType: String {
@@ -193,6 +207,9 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .back: "back"
         case .clearError: "clear_error"
         case .selectRecord: "select_record"
+        case .openPending: "open_pending"
+        case .nextPending: "next_pending"
+        case .resumeListening: "resume_listening"
         case .openVoiceSource: "open_voice_source"
         case .openSource: "open_source"
         case .importFile: "import_file"
@@ -236,6 +253,8 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .ask: "ask"
         case .transcribe: "transcribe"
         case .summarize: "summarize"
+        case .editOrganizedText: "edit_organized_text"
+        case .reviewSummary: "review_summary"
         case .playback: "playback"
         case .selectPlaybackLane: "select_playback_lane"
         case .setPlaybackRate: "set_playback_rate"
@@ -252,6 +271,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .deviceDownload: "device_download"
         case .deviceDownloadAll: "device_download_all"
         case .setBleAutoConnect: "set_ble_auto_connect"
+        case .setBeanAutoDownload: "set_bean_auto_download"
         case .configureSpeech: "configure_speech"
         case .prepareSpeechModel: "prepare_speech_model"
         case .cancelSpeechModel: "cancel_speech_model"
@@ -261,6 +281,12 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .clearProviderCredential: "clear_provider_credential"
         case .checkAppUpdate: "check_app_update"
         case .setLocalAudioRetentionDays: "set_local_audio_retention_days"
+        case .configureLibraryBackup: "configure_library_backup"
+        case .createLibraryBackup: "create_library_backup"
+        case .previewLibraryRestore: "preview_library_restore"
+        case .cancelLibraryRestore: "cancel_library_restore"
+        case .confirmLibraryRestore: "confirm_library_restore"
+        case .deleteLibraryBackup: "delete_library_backup"
         case .configureInboxSync: "configure_inbox_sync"
         case .pollInboxSync: "poll_inbox_sync"
         case .ackInboxOutboxExport: "ack_inbox_outbox_export"
@@ -273,11 +299,15 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         switch self {
         case .startSystemAudioMeeting, .markActiveCapture, .back, .clearError, .emptyTrash, .dismissUndoTrash,
              .deviceOpenGuide, .deviceOnboardingNext, .deviceCloseGuide, .deviceRefresh, .deviceRelease,
-             .deviceDownloadAll, .cancelSpeechModel, .checkAppUpdate, .pollInboxSync:
+             .deviceDownloadAll, .cancelSpeechModel, .checkAppUpdate, .pollInboxSync,
+             .createLibraryBackup, .cancelLibraryRestore:
             break
         case let .navigate(section):
             try c.encode(section, forKey: .section)
         case let .selectRecord(recordId),
+             let .openPending(recordId),
+             let .nextPending(recordId),
+             let .resumeListening(recordId),
              let .promoteRecordToMeeting(recordId),
              let .trashRecord(recordId),
              let .restoreRecord(recordId),
@@ -317,7 +347,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
             try c.encodeIfPresent(volumeId, forKey: .volumeId)
             try c.encodeIfPresent(expectedCount, forKey: .expectedCount)
             try c.encodeIfPresent(confirmToken, forKey: .confirmToken)
-        case let .importFile(path):
+        case let .importFile(path), let .previewLibraryRestore(path):
             try c.encode(path, forKey: .path)
         case let .createNote(title, text, stayOnPage):
             try c.encode(title, forKey: .title)
@@ -373,6 +403,17 @@ public enum HostCommand: Encodable, Equatable, Sendable {
             try c.encode(itemId, forKey: .itemId)
             try c.encode(text, forKey: .text)
             try c.encodeIfPresent(due, forKey: .due)
+        case let .editOrganizedText(recordId, inputVersion, revision, text):
+            try c.encode(recordId, forKey: .recordId)
+            try c.encode(inputVersion, forKey: .inputVersion)
+            try c.encode(revision, forKey: .revision)
+            try c.encode(text, forKey: .text)
+        case let .reviewSummary(recordId, inputVersion, draftId, accept, acceptedChangeIds):
+            try c.encode(recordId, forKey: .recordId)
+            try c.encode(inputVersion, forKey: .inputVersion)
+            try c.encode(draftId, forKey: .draftId)
+            try c.encode(accept, forKey: .accept)
+            try c.encode(acceptedChangeIds, forKey: .acceptedChangeIds)
         case let .editSegmentText(recordId, segmentId, text):
             try c.encode(recordId, forKey: .recordId)
             try c.encode(segmentId, forKey: .segmentId)
@@ -412,7 +453,8 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case let .selectCaptureSource(source):
             try c.encode(source, forKey: .source)
         case let .setCaptureSystemAudio(enabled),
-             let .setBleAutoConnect(enabled):
+             let .setBleAutoConnect(enabled),
+             let .setBeanAutoDownload(enabled):
             try c.encode(enabled, forKey: .enabled)
         case let .deviceDownload(fileId):
             try c.encode(fileId, forKey: .fileId)
@@ -445,6 +487,14 @@ public enum HostCommand: Encodable, Equatable, Sendable {
             try c.encode(authorize, forKey: .authorize)
         case let .setLocalAudioRetentionDays(days):
             try c.encode(days, forKey: .days)
+        case let .configureLibraryBackup(intervalDays, keepCount, includeAudio):
+            try c.encode(intervalDays, forKey: .intervalDays)
+            try c.encode(keepCount, forKey: .keepCount)
+            try c.encode(includeAudio, forKey: .includeAudio)
+        case let .confirmLibraryRestore(token):
+            try c.encode(token, forKey: .token)
+        case let .deleteLibraryBackup(id):
+            try c.encode(id, forKey: .id)
         case let .configureInboxSync(enabled, inboxDir):
             try c.encode(enabled, forKey: .enabled)
             try c.encodeIfPresent(inboxDir, forKey: .inboxDir)

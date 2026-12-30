@@ -450,7 +450,7 @@ pub fn validate_minutes_grounding(
         }
     }
 
-    for d in &minutes.decisions {
+    for d in minutes.decisions.iter().chain(&minutes.organized) {
         validate_point(d, spine)?;
     }
     for a in &minutes.actions {
@@ -546,7 +546,7 @@ pub fn validate_minutes_citations(
             }
         }
     }
-    for d in &minutes.decisions {
+    for d in minutes.decisions.iter().chain(&minutes.organized) {
         validate_citation_slice(&d.claim, &d.citations, spine)?;
     }
     for a in &minutes.actions {

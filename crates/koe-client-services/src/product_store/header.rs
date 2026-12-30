@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use koe_engine::dji::import::LiveRecordingWindow;
-use koe_engine::domain::MeetingMinutes;
+use koe_engine::domain::{MeetingMinutes, SegmentId};
 use koe_engine::product::{
     AllDaySegment, AnalysisStage, AnalysisState, CaptureLaneRecord, ProductError, ProductRecord,
     RecordMode, RecordOrigin, RecordRetention, RequestKey, SpeechEngine, MAX_PROJECT_NAME_CHARS,
@@ -39,6 +39,8 @@ pub(super) struct PersistedRecordHeader {
     pub(super) completed_request: Option<RequestKey>,
     pub(super) next_track_window_ms: Option<u64>,
     pub(super) has_highlights: bool,
+    pub(super) draft_version: Option<(bool, u64)>,
+    pub(super) edited_writing: bool,
     pub(super) record_version: u64,
 }
 
@@ -67,6 +69,8 @@ pub struct RecordHeader {
     capture_lanes: Vec<CaptureLaneRecord>,
     has_minutes: bool,
     has_highlights: bool,
+    draft_version: Option<(bool, u64)>,
+    pub(super) edited_writing: bool,
     has_completed_request: bool,
     next_track_window_ms: Option<u64>,
     record_version: u64,
@@ -105,6 +109,12 @@ impl RecordHeader {
             capture_lanes: record.capture_lanes.clone(),
             has_minutes: a.minutes.is_some(),
             has_highlights: record.has_highlights(),
+            edited_writing: record.writing.edited.is_some(),
+            draft_version: record
+                .writing
+                .draft
+                .as_ref()
+                .map(|d| (d.whole, d.input_version)),
             has_completed_request: record.completed_request().is_some(),
             next_track_window_ms: record.next_track_window_ms,
             record_version,
@@ -212,6 +222,8 @@ impl RecordHeader {
                 capture_lanes: input.capture_lanes,
                 has_minutes,
                 has_highlights: input.has_highlights,
+                draft_version: input.draft_version,
+                edited_writing: input.edited_writing,
                 has_completed_request: input.completed_request.is_some(),
                 next_track_window_ms: input.next_track_window_ms,
                 record_version: input.record_version,
@@ -560,6 +572,12 @@ impl RecordHeader {
         self.has_highlights
     }
 
+    /// Whether the unpublished draft belongs to a whole note, and its input version.
+    #[must_use]
+    pub const fn draft_version(&self) -> Option<(bool, u64)> {
+        self.draft_version
+    }
+
     /// Returns `true` when retained structured minutes lag behind `content_revision`.
     #[must_use]
     pub const fn is_minutes_stale(&self) -> bool {
@@ -593,15 +611,18 @@ impl RecordHeader {
         !self.capture_lanes.is_empty()
     }
 
+    /// Identifies a recorded channel without cloning its capture timeline.
+    #[must_use]
+    pub fn has_audio_lane(&self, lane: &str) -> bool {
+        self.capture_lanes
+            .iter()
+            .any(|l| l.lane == lane && l.asset_id.is_some())
+    }
+
     /// Returns clones of microphone and system lanes when macOS dual-lane system audio is present.
     #[must_use]
     pub fn system_audio_lanes(&self) -> Vec<CaptureLaneRecord> {
-        if self.has_dji_tx_lanes()
-            || !self
-                .capture_lanes
-                .iter()
-                .any(|l| l.lane == "system" && l.asset_id.is_some())
-        {
+        if self.has_dji_tx_lanes() || !self.has_audio_lane("system") {
             return Vec::new();
         }
         self.capture_lanes
@@ -683,15 +704,7 @@ impl RecordHeader {
     /// Returns all candidate audio basenames owned by this recording.
     #[must_use]
     pub fn owned_audio_filenames(&self) -> BTreeSet<String> {
-        let mut files = BTreeSet::new();
-        files.insert(format!("{}.wav", self.id));
-        files.insert(format!("{}.opus", self.id));
-        for lane in &self.capture_lanes {
-            if let Some(asset_id) = &lane.asset_id {
-                files.insert(format!("{asset_id}.wav"));
-            }
-        }
-        files
+        CaptureLaneRecord::owned_audio_filenames(&self.id, &self.capture_lanes)
     }
 
     /// Process-local monotonic mutation version assigned to this committed recording.
@@ -707,23 +720,100 @@ pub struct RecordMinutesSummary {
     title: String,
     overview: String,
     decision_count: usize,
+    // Summary snapshots are cloned by list projections. Share the optional
+    // extra fields rather than cloning every paragraph per projection.
+    fields: std::sync::Arc<[SummaryField]>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SummaryField {
+    pub(super) text: String,
+    pub(super) source: Option<SegmentId>,
+    pub(super) prose: bool,
+}
+
+impl SummaryField {
+    // Older minutes display a topic summary, its points, or just the heading.
+    // Only index the visible fallback and keep each point's own citations.
+    pub(super) fn append_topic(
+        fields: &mut Vec<Self>,
+        heading: Self,
+        summary: &str,
+        points: impl ExactSizeIterator<Item = Self>,
+    ) {
+        if !summary.is_empty() {
+            fields.push(Self {
+                text: summary.to_owned(),
+                ..heading
+            });
+        } else if points.len() == 0 {
+            fields.push(heading);
+        } else {
+            fields.extend(points);
+        }
+    }
 }
 
 impl RecordMinutesSummary {
-    pub(super) fn new(title: String, overview: String, decision_count: usize) -> Self {
+    pub(super) fn new(
+        title: String,
+        overview: String,
+        decision_count: usize,
+        fields: impl Iterator<Item = SummaryField>,
+    ) -> Self {
         Self {
             title,
             overview,
             decision_count,
+            fields: fields.collect(),
         }
     }
 
     pub(super) fn from_minutes(minutes: &MeetingMinutes) -> Self {
-        Self {
-            title: minutes.title.trim().to_owned(),
-            overview: minutes.overview.trim().to_owned(),
-            decision_count: minutes.decisions.len(),
+        let chapters = minutes.chapters.iter().map(|c| SummaryField {
+            text: c.title.clone(),
+            source: Some(c.segment_id),
+            prose: false,
+        });
+        let paragraph = |text: &str, citations: &[SegmentId]| SummaryField {
+            text: text.to_owned(),
+            source: match citations {
+                [id] => Some(*id),
+                _ => None,
+            },
+            prose: true,
+        };
+        let point = |p: &koe_engine::domain::MinutePoint| paragraph(&p.claim, &p.citations);
+        let mut prose: Vec<_> = minutes.organized.iter().map(point).collect();
+        if prose.is_empty() {
+            for topic in &minutes.topics {
+                SummaryField::append_topic(
+                    &mut prose,
+                    paragraph(&topic.title, &topic.citations),
+                    &topic.summary,
+                    topic.points.iter().map(point),
+                );
+            }
         }
+        Self::new(
+            minutes.title.trim().to_owned(),
+            minutes.overview.trim().to_owned(),
+            minutes.decisions.len(),
+            chapters.chain(prose),
+        )
+    }
+
+    pub(super) fn matching_field(
+        &self,
+        lower: &str,
+        edited: bool,
+    ) -> Option<(&str, Option<SegmentId>)> {
+        self.fields
+            .iter()
+            .filter(|f| !(edited && f.prose))
+            .map(|f| (f.text.as_str(), f.source))
+            .chain([(self.title(), None), (self.overview(), None)])
+            .find(|(text, _)| text.to_lowercase().contains(lower))
     }
 
     /// Generated subject, independent of the editable recording name.

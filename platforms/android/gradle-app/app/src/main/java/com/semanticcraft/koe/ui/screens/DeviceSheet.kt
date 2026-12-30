@@ -19,15 +19,15 @@ import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -63,6 +63,16 @@ fun DeviceSheet(
     val isReleased = today.beanControlState == "released"
     // A BLE link can exist before the recorder accepts device authentication.
     val unauthenticated = device.phase == "connected" && !device.connected
+    val history = device.catalogHistory
+    var showingHistory by rememberSaveable(history != null) { mutableStateOf(false) }
+    fun openRecord(id: String) {
+        onDismiss()
+        onOpenRecord(id)
+    }
+    if (showingHistory && history != null) {
+        DeviceHistorySheet(history, onDismiss = { showingHistory = false }, onOpenRecord = ::openRecord)
+        return
+    }
 
     KoeModalSheet(onDismissRequest = onDismiss, modifier = modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -342,27 +352,15 @@ fun DeviceSheet(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = "启动时自动连接录音豆",
-                    color = colors.textPrimary,
-                    fontSize = KoeFontSizes.xs,
-                    fontWeight = FontWeight.Medium,
-                )
-                Switch(
-                    checked = device.autoConnect,
-                    onCheckedChange = { enabled -> store.send(HostCommand.SetBleAutoConnect(enabled)) },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = colors.brand,
-                        uncheckedThumbColor = colors.textMuted,
-                        uncheckedTrackColor = colors.bgSubtle,
-                        uncheckedBorderColor = colors.border,
-                    ),
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                WorkspaceSwitch("启动时自动连接录音豆", device.autoConnect) {
+                    store.send(HostCommand.SetBleAutoConnect(it))
+                }
+                WorkspaceSwitch("自动取回录音", device.autoDownload, "关闭后，正在取回的录音会完成，仍可手动取回。") {
+                    store.send(HostCommand.SetBeanAutoDownload(it))
+                }
+                if (history != null) KoePrimaryButton(
+                    "历史清单 ${history.knownCount} 条", { showingHistory = true }, isPrimary = false,
                 )
             }
 
@@ -389,10 +387,7 @@ fun DeviceSheet(
             }
             DjiImportCard()
             if (device.connected || device.files.isNotEmpty()) {
-                DeviceFilesSection(device, store) { id ->
-                    onDismiss()
-                    onOpenRecord(id)
-                }
+                DeviceFilesSection(device, store, ::openRecord)
             }
 
         }

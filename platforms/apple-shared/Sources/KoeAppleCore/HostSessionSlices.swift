@@ -161,6 +161,9 @@ public struct TodaySlice: Equatable, Sendable {
     public let beanControlState: String
     public let recordCount: Int
     public let proposedActionCount: Int
+    public let pendingQueue: PendingQueueSnapshot
+    public let resumeListening: ResumeListeningSnapshot?
+    public var hasRecordingActions: Bool { !pendingQueue.items.isEmpty || resumeListening != nil }
     public let deviceName: String
     public let deviceConnected: Bool
     public let deviceState: String
@@ -178,6 +181,8 @@ public struct TodaySlice: Equatable, Sendable {
         beanControlState = snapshot.workspaces?.picker.beanControlState
             ?? (owner == "phone" ? "released" : "this_device")
         recordCount = snapshot.recordWindow?.totalLiveCount ?? snapshot.records.count
+        pendingQueue = snapshot.pendingQueue
+        resumeListening = snapshot.resumeListening
         proposedActionCount = snapshot.reviewCounts?.proposedActionCount
             ?? (snapshot.tasks.reduce(0) { $0 + ($1.state == "proposed" ? 1 : 0) }
                 + snapshot.memories.reduce(0) { $0 + ($1.state == "proposed" ? 1 : 0) })
@@ -217,18 +222,31 @@ public struct RecordDetailSlice: Equatable, Sendable {
     public let focusSegmentId: String?
     public let recordTasks: [TaskSnapshot]
     public let recordMemories: [MemorySnapshot]
+    public let pendingRecording: PendingRecordingSnapshot?
+    public let nextPending: HostCommand?
 
     public static let empty = RecordDetailSlice(snapshot: .empty)
 
     public init(snapshot: HostSnapshot) {
         detail = snapshot.detail
         focusSegmentId = snapshot.focusSegmentId
-        if let detailId = snapshot.detail?.id {
+        let queue = snapshot.pendingQueue
+        if let currentId = queue.currentId, currentId == snapshot.detail?.id {
+            pendingRecording = queue.items.first { $0.recordId == currentId }
+            nextPending = queue.nextId == nil ? nil : .nextPending(recordId: currentId)
+        } else {
+            pendingRecording = nil
+            nextPending = nil
+        }
+        if let detail, !snapshot.tasks.isEmpty || !snapshot.memories.isEmpty {
+            // Whole-note segments retain the physical record IDs used by citations.
+            var recordIds = Set(detail.segments.lazy.compactMap(\.recordId))
+            recordIds.insert(detail.id)
             recordTasks = snapshot.tasks.filter {
-                $0.state != "dismissed" && $0.sources.contains { $0.recordId == detailId }
+                $0.state != "dismissed" && $0.sources.contains { recordIds.contains($0.recordId) }
             }
             recordMemories = snapshot.memories.filter {
-                $0.state != "dismissed" && $0.sources.contains { $0.recordId == detailId }
+                $0.state != "dismissed" && $0.sources.contains { recordIds.contains($0.recordId) }
             }
         } else {
             recordTasks = []
@@ -254,6 +272,7 @@ public struct SettingsSlice: Equatable, Sendable {
     public let provider: ProviderSnapshot
     public let appUpdate: AppUpdateSnapshot
     public let inboxSync: InboxSyncSnapshot
+    public let libraryBackup: LibraryBackupSnapshot?
 
     public static let empty = SettingsSlice(snapshot: .empty)
 
@@ -262,6 +281,7 @@ public struct SettingsSlice: Equatable, Sendable {
         provider = snapshot.provider
         appUpdate = snapshot.appUpdate
         inboxSync = snapshot.inboxSync
+        libraryBackup = snapshot.libraryBackup
     }
 }
 

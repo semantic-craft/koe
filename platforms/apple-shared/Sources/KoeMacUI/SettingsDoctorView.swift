@@ -44,6 +44,9 @@ public struct SettingsDoctorView: View {
                 case .hardware:
                     CaptureView(store: store)
                     RetentionAndInboxSyncSettingsCard(store: store)
+                    if store.settings.libraryBackup != nil {
+                        LibraryBackupSettingsCard(store: store)
+                    }
                 case .models:
                     VStack(alignment: .leading, spacing: AppSpacing.sm) {
                         presetBar(speechEngine: speech.engine)
@@ -472,6 +475,49 @@ struct RetentionAndInboxSyncSettingsCard: View {
             AppColors.warning
         case .unavailable:
             AppColors.danger
+        }
+    }
+}
+
+struct LibraryBackupSettingsCard: View {
+    let store: HostSessionStore
+
+    var body: some View {
+        KoeCard {
+            VStack(alignment: .leading, spacing: 16) {
+                Label("整库备份与恢复", systemImage: "externaldrive")
+                    .font(.system(size: AppFontSizes.md, weight: .medium))
+                    .foregroundStyle(AppColors.textPrimary)
+                LibraryBackupControls(store: store, previewFile: preview, export: export)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings-library-backup")
+    }
+
+    private func preview(_ url: URL) async {
+        let scoped = url.startAccessingSecurityScopedResource()
+        store.send(.previewLibraryRestore(path: url.path))
+        if scoped {
+            store.releaseAfterLibraryBackup { url.stopAccessingSecurityScopedResource() }
+        }
+    }
+
+    private func export(_ entry: LibraryBackupSnapshot.Entry) async {
+        let source = URL(fileURLWithPath: entry.path)
+        let panel = NSSavePanel()
+        panel.title = "导出备份"
+        panel.nameFieldStringValue = source.lastPathComponent
+        panel.allowedContentTypes = [UTType(filenameExtension: "koebackup") ?? .data]
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+        let scoped = destination.startAccessingSecurityScopedResource()
+        defer { if scoped { destination.stopAccessingSecurityScopedResource() } }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try LibraryBackupFile.export(source, to: destination)
+            }.value
+        } catch {
+            store.reportNativeError("无法导出备份：\(error.localizedDescription)")
         }
     }
 }

@@ -239,6 +239,15 @@ pub(crate) enum HostIntent {
     SelectRecord {
         record_id: String,
     },
+    OpenPending {
+        record_id: String,
+    },
+    NextPending {
+        record_id: String,
+    },
+    ResumeListening {
+        record_id: String,
+    },
     OpenVoiceSource {
         record_id: String,
         segment_id: String,
@@ -400,6 +409,19 @@ pub(crate) enum HostIntent {
     SetMeetingAudioPolicy {
         policy: String,
     },
+    EditOrganizedText {
+        record_id: String,
+        input_version: u64,
+        revision: u64,
+        text: String,
+    },
+    ReviewSummary {
+        record_id: String,
+        input_version: u64,
+        draft_id: u64,
+        accept: bool,
+        accepted_change_ids: Vec<String>,
+    },
     Summarize {
         record_id: String,
     },
@@ -457,6 +479,9 @@ pub(crate) enum HostIntent {
     DeviceCloseGuide,
     DeviceRefresh,
     DeviceRelease,
+    SetBeanAutoDownload {
+        enabled: bool,
+    },
     SetBleAutoConnect {
         enabled: bool,
     },
@@ -466,6 +491,22 @@ pub(crate) enum HostIntent {
     DeviceDownloadAll,
     DeviceStart,
     DeviceStop,
+    ConfigureLibraryBackup {
+        interval_days: u32,
+        keep_count: u32,
+        include_audio: bool,
+    },
+    CreateLibraryBackup,
+    DeleteLibraryBackup {
+        id: String,
+    },
+    PreviewLibraryRestore {
+        path: String,
+    },
+    CancelLibraryRestore,
+    ConfirmLibraryRestore {
+        token: String,
+    },
     SetLocalAudioRetentionDays {
         days: u32,
     },

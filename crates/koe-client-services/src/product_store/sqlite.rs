@@ -24,11 +24,14 @@ use serde::{Deserialize, Serialize};
 
 use super::codec;
 use super::error::{invalid, map_open_error, map_write_error, StoreError};
-use super::header::{preview_text, PersistedRecordHeader, RecordHeader, RecordMinutesSummary};
+use super::header::{
+    preview_text, PersistedRecordHeader, RecordHeader, RecordMinutesSummary, SummaryField,
+};
 use super::sqlite_fts;
 use super::voice_notes::RecordChange;
 use super::{VoiceNoteMembers, VoiceNotes};
 
+mod backup;
 pub(super) mod voice_edition;
 pub(super) mod voice_history;
 
@@ -110,6 +113,7 @@ CREATE TABLE IF NOT EXISTS record_segments (
     provider TEXT,
     translation TEXT,
     target_language TEXT,
+    segment_revision INTEGER,
     PRIMARY KEY (record_id, segment_id)
 );
 
@@ -129,7 +133,8 @@ CREATE TABLE IF NOT EXISTS sourced_items (
     review TEXT NOT NULL,
     completed INTEGER NOT NULL,
     due TEXT,
-    sources_json TEXT NOT NULL
+    sources_json TEXT NOT NULL,
+    user_edited INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS record_search_fts USING fts5(
@@ -173,11 +178,73 @@ struct MinutesSummaryJson {
     overview: String,
     #[serde(default)]
     decisions: Option<Vec<serde::de::IgnoredAny>>,
+    #[serde(default)]
+    chapters: Vec<ChapterJson>,
+    #[serde(default)]
+    organized: Vec<ParagraphJson>,
+    #[serde(default)]
+    topics: Vec<TopicJson>,
+}
+
+#[derive(Deserialize)]
+struct ChapterJson {
+    title: String,
+    start: String,
+}
+
+#[derive(Deserialize)]
+struct ParagraphJson {
+    text: String,
+    sources: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct TopicJson {
+    #[serde(flatten)]
+    heading: ParagraphJson,
+    summary: Option<String>,
+    points: Option<Vec<ParagraphJson>>,
+}
+
+impl From<MinutesSummaryJson> for RecordMinutesSummary {
+    fn from(value: MinutesSummaryJson) -> Self {
+        let chapters = value.chapters.into_iter().map(|c| SummaryField {
+            text: c.title,
+            source: SegmentId::parse_citation(&c.start),
+            prose: false,
+        });
+        let paragraph = |p: ParagraphJson| SummaryField {
+            text: p.text,
+            source: match p.sources.as_slice() {
+                [id] => SegmentId::parse_citation(id),
+                _ => None,
+            },
+            prose: true,
+        };
+        let mut prose: Vec<_> = value.organized.into_iter().map(paragraph).collect();
+        if prose.is_empty() {
+            for topic in value.topics {
+                SummaryField::append_topic(
+                    &mut prose,
+                    paragraph(topic.heading),
+                    topic.summary.as_deref().unwrap_or_default(),
+                    topic.points.unwrap_or_default().into_iter().map(paragraph),
+                );
+            }
+        }
+        Self::new(
+            value.title.trim().to_owned(),
+            value.overview.trim().to_owned(),
+            value.decisions.map_or(0, |d| d.len()),
+            chapters.chain(prose),
+        )
+    }
 }
 
 #[derive(Debug)]
 pub(super) struct SqliteBackend {
     conn: Connection,
+    segment_revisions: bool,
     fts_self_heal_count: AtomicU64,
     fts_maintenance_ready: AtomicBool,
 }
@@ -218,6 +285,7 @@ impl SqliteBackend {
             tx.commit().map_err(map_write_error)?;
         }
         Ok(Self {
+            segment_revisions: Self::has_segment_revisions(&conn)?,
             conn,
             fts_self_heal_count: AtomicU64::new(0),
             fts_maintenance_ready: AtomicBool::new(true),
@@ -240,6 +308,7 @@ impl SqliteBackend {
         )
         .map_err(map_open_error)?;
         Ok(Self {
+            segment_revisions: Self::has_segment_revisions(&conn)?,
             conn,
             fts_self_heal_count: AtomicU64::new(0),
             fts_maintenance_ready: AtomicBool::new(false),
@@ -265,6 +334,7 @@ impl SqliteBackend {
         )
         .map_err(map_open_error)?;
         Ok(Self {
+            segment_revisions: Self::has_segment_revisions(&conn)?,
             conn,
             fts_self_heal_count: AtomicU64::new(0),
             fts_maintenance_ready: AtomicBool::new(false),
@@ -302,6 +372,7 @@ impl SqliteBackend {
         conn.execute_batch("PRAGMA query_only = ON;")
             .map_err(map_open_error)?;
         Ok(Self {
+            segment_revisions: Self::has_segment_revisions(&conn)?,
             conn,
             fts_self_heal_count: AtomicU64::new(0),
             fts_maintenance_ready: AtomicBool::new(true),
@@ -330,6 +401,52 @@ impl SqliteBackend {
                     .fetch_add(1, AtomicOrdering::Relaxed);
             },
         )
+    }
+
+    fn has_segment_revisions(conn: &Connection) -> Result<bool, StoreError> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('record_segments') WHERE name='segment_revision')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_open_error)
+    }
+
+    // Additive v2 extensions. Old rows retain the original reconstruction
+    // rules. Read-only callers never need to alter the file.
+    pub(super) fn ensure_additive_columns(&mut self) -> Result<(), StoreError> {
+        if !self.segment_revisions {
+            self.conn
+                .execute_batch("ALTER TABLE record_segments ADD COLUMN segment_revision INTEGER")
+                .map_err(map_write_error)?;
+            self.segment_revisions = true;
+        }
+        if !has_item_edit_marker(&self.conn)? {
+            self.conn
+                .execute_batch(
+                    "ALTER TABLE sourced_items ADD COLUMN user_edited INTEGER NOT NULL DEFAULT 0",
+                )
+                .map_err(map_write_error)?;
+        }
+        Ok(())
+    }
+
+    fn segment_rows(
+        &self,
+        clause: &'static str,
+    ) -> Result<rusqlite::CachedStatement<'_>, StoreError> {
+        let revision = if self.segment_revisions {
+            "segment_revision"
+        } else {
+            "NULL"
+        };
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT record_id, segment_id, start_ms, end_ms, speaker, text, \
+             original_text, language, provider, translation, target_language, {revision} \
+             FROM record_segments {clause}"
+            ))
+            .map_err(map_open_error)
     }
 
     pub(super) fn read_migration_header(&self) -> Result<(i64, String), StoreError> {
@@ -365,7 +482,7 @@ impl SqliteBackend {
         tx.commit().map_err(map_write_error)
     }
 
-    pub(super) fn checkpoint_and_verify_integrity(&self) -> Result<(), StoreError> {
+    pub(super) fn checkpoint(&self) -> Result<(), StoreError> {
         let (busy, _, _): (i64, i64, i64) = self
             .conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -377,6 +494,11 @@ impl SqliteBackend {
                 "SQLite WAL checkpoint blocked during migration".into(),
             ));
         }
+        Ok(())
+    }
+
+    pub(super) fn checkpoint_and_verify_integrity(&self) -> Result<(), StoreError> {
+        self.checkpoint()?;
         let mut stmt = self
             .conn
             .prepare("PRAGMA integrity_check")
@@ -413,7 +535,7 @@ impl SqliteBackend {
     pub(super) fn load_workspace(&self) -> Result<ProductWorkspace, StoreError> {
         let meta = read_meta_row(&self.conn)?;
         let (mut records, expected_seg_counts, index_by_id) = load_records(&self.conn)?;
-        load_segments(&self.conn, &mut records, &index_by_id)?;
+        load_segments(self, &mut records, &index_by_id)?;
         for (record, expected_count) in records.iter().zip(expected_seg_counts) {
             if record.aggregate.spine.len() != expected_count {
                 return Err(invalid("record segment_count mismatch"));
@@ -540,17 +662,10 @@ impl SqliteBackend {
             return Ok(None);
         };
         {
-            let mut seg_stmt = self
-                .conn
-                .prepare_cached(
-                    "SELECT segment_id, start_ms, end_ms, speaker, text, \
-                            original_text, language, provider, translation, target_language \
-                     FROM record_segments WHERE record_id = ?1 ORDER BY segment_id ASC",
-                )
-                .map_err(map_open_error)?;
+            let mut seg_stmt = self.segment_rows("WHERE record_id = ?1 ORDER BY segment_id ASC")?;
             let mut seg_rows = seg_stmt.query([id]).map_err(map_open_error)?;
             while let Some(row) = seg_rows.next().map_err(map_open_error)? {
-                append_segment_from_row(&mut persisted.aggregate, row, 0)?;
+                append_segment_from_row(&mut persisted.aggregate, row)?;
             }
         }
         if persisted.aggregate.spine.len() != expected_seg_count {
@@ -570,7 +685,7 @@ impl SqliteBackend {
 
     pub(super) fn load_all_records(&self) -> Result<Vec<ProductRecord>, StoreError> {
         let (mut records, expected_seg_counts, index_by_id) = load_records(&self.conn)?;
-        load_segments(&self.conn, &mut records, &index_by_id)?;
+        load_segments(self, &mut records, &index_by_id)?;
         for (record, expected_count) in records.iter().zip(expected_seg_counts) {
             if record.aggregate.spine.len() != expected_count {
                 return Err(invalid("record segment_count mismatch"));
@@ -606,6 +721,28 @@ impl SqliteBackend {
         Ok(row.map(|(text, start_ms)| (text, sql_to_u64(start_ms))))
     }
 
+    pub(super) fn load_search_segment_info(
+        &self,
+        record_id: &str,
+        segment_id: SegmentId,
+    ) -> Result<Option<(String, u64, u64)>, StoreError> {
+        self.conn
+            .prepare_cached(
+                "SELECT speaker, start_ms, end_ms FROM record_segments \
+                 WHERE record_id = ?1 AND segment_id = ?2",
+            )
+            .map_err(map_open_error)?
+            .query_row(params![record_id, segment_id.ordinal()], |row| {
+                Ok((
+                    row.get(0)?,
+                    sql_to_u64(row.get(1)?),
+                    sql_to_u64(row.get(2)?),
+                ))
+            })
+            .optional()
+            .map_err(map_open_error)
+    }
+
     pub(super) fn load_segment_evidence_batch(
         &self,
         refs: &[(&str, SegmentId)],
@@ -635,21 +772,22 @@ impl SqliteBackend {
         record_id: &str,
         max_duration_ms: u64,
     ) -> Result<Option<UtteranceSegment>, StoreError> {
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "SELECT segment_id, start_ms, end_ms, speaker, text, \
-                        original_text, language, provider, translation, target_language \
-                 FROM record_segments WHERE record_id = ?1 AND segment_id = 1",
-            )
-            .map_err(map_open_error)?;
+        let mut stmt = self.segment_rows("WHERE record_id = ?1 AND segment_id = 1")?;
         let mut rows = stmt.query([record_id]).map_err(map_open_error)?;
         let Some(row) = rows.next().map_err(map_open_error)? else {
             return Ok(None);
         };
         let mut spine = UtteranceSpine::new(record_id.to_owned());
-        append_segment_to_spine(&mut spine, Some(max_duration_ms), row, 0)?;
+        append_segment_to_spine(&mut spine, Some(max_duration_ms), row)?;
         Ok(spine.first().cloned())
+    }
+
+    pub(super) fn edited_writing(&self, id: &str) -> Result<Option<String>, StoreError> {
+        self.conn
+            .prepare_cached("SELECT json_extract(metadata_json, '$.writing.edited.text') FROM records WHERE id=?1")
+            .map_err(map_open_error)?
+            .query_row([id], |row| row.get(0))
+            .map_err(map_open_error)
     }
 
     pub(super) fn load_minutes_summary(
@@ -668,11 +806,7 @@ impl SqliteBackend {
         };
         let parsed: MinutesSummaryJson =
             serde_json::from_str(&json).map_err(|e| invalid(e.to_string()))?;
-        Ok(Some(RecordMinutesSummary::new(
-            parsed.title.trim().to_owned(),
-            parsed.overview.trim().to_owned(),
-            parsed.decisions.map_or(0, |d| d.len()),
-        )))
+        Ok(Some(parsed.into()))
     }
 
     pub(super) fn load_all_minutes_summaries(
@@ -689,14 +823,7 @@ impl SqliteBackend {
             let json: String = row.get(1).map_err(map_open_error)?;
             let parsed: MinutesSummaryJson =
                 serde_json::from_str(&json).map_err(|e| invalid(e.to_string()))?;
-            out.insert(
-                id,
-                RecordMinutesSummary::new(
-                    parsed.title.trim().to_owned(),
-                    parsed.overview.trim().to_owned(),
-                    parsed.decisions.map_or(0, |d| d.len()),
-                ),
-            );
+            out.insert(id, parsed.into());
         }
         Ok(out)
     }
@@ -715,13 +842,7 @@ impl SqliteBackend {
             let json: String = row.get(1).map_err(map_open_error)?;
             let parsed = serde_json::from_str::<MinutesSummaryJson>(&json)
                 .ok()
-                .map(|p| {
-                    RecordMinutesSummary::new(
-                        p.title.trim().to_owned(),
-                        p.overview.trim().to_owned(),
-                        p.decisions.map_or(0, |d| d.len()),
-                    )
-                });
+                .map(Into::into);
             out.insert(id, parsed);
         }
         Ok(out)
@@ -1194,8 +1315,8 @@ fn insert_segment_row(
     tx.prepare_cached(
         "INSERT INTO record_segments ( \
             record_id, segment_id, start_ms, end_ms, speaker, text, \
-            original_text, language, provider, translation, target_language \
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            original_text, language, provider, translation, target_language, segment_revision \
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )
     .map_err(map_write_error)?
     .execute(params![
@@ -1210,6 +1331,7 @@ fn insert_segment_row(
         segment.provider.as_str(),
         segment.translation.as_deref(),
         segment.target_language.as_deref(),
+        segment.revision,
     ])
     .map_err(map_write_error)?;
     Ok(tx.last_insert_rowid())
@@ -1385,15 +1507,16 @@ fn upsert_item(tx: &Transaction<'_>, item: &SourcedItem) -> Result<(), StoreErro
         .collect();
     let sources_json = serde_json::to_string(&sources).map_err(|e| invalid(e.to_string()))?;
     tx.prepare_cached(
-        "INSERT INTO sourced_items (id, kind, text, review, completed, due, sources_json) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+        "INSERT INTO sourced_items (id, kind, text, review, completed, due, sources_json, user_edited) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
          ON CONFLICT(id) DO UPDATE SET \
             kind = excluded.kind, \
             text = excluded.text, \
             review = excluded.review, \
             completed = excluded.completed, \
             due = excluded.due, \
-            sources_json = excluded.sources_json",
+            sources_json = excluded.sources_json, \
+            user_edited = excluded.user_edited",
     )
     .map_err(map_write_error)?
     .execute(params![
@@ -1411,6 +1534,7 @@ fn upsert_item(tx: &Transaction<'_>, item: &SourcedItem) -> Result<(), StoreErro
         i64::from(item.completed),
         item.due.as_deref(),
         sources_json,
+        i64::from(item.user_edited),
     ])
     .map_err(map_write_error)?;
     Ok(())
@@ -1556,6 +1680,8 @@ fn load_headers(conn: &Connection) -> Result<(BTreeMap<String, RecordHeader>, u6
             completed_request,
             next_track_window_ms,
             has_highlights,
+            draft_version,
+            edited_writing,
         ) = codec::decode_record_header_metadata(&metadata_json, &analysis_kind)?;
         let (header, record_max_attempt) = RecordHeader::from_persisted(PersistedRecordHeader {
             id: id.clone(),
@@ -1580,6 +1706,8 @@ fn load_headers(conn: &Connection) -> Result<(BTreeMap<String, RecordHeader>, u6
             completed_request,
             next_track_window_ms,
             has_highlights,
+            draft_version,
+            edited_writing,
             record_version: ProductWorkspace::alloc_record_version(),
         })
         .map_err(|e| invalid(e.to_string()))?;
@@ -1642,6 +1770,7 @@ fn decode_persisted_record_row(row: &Row<'_>) -> Result<(PersistedProductRecord,
     let mut persisted = PersistedProductRecord {
         aggregate: RecordingAggregate::new(id, file_id, created_at, duration_ms),
         minutes_json: None,
+        writing: Default::default(),
         title,
         origin,
         mode,
@@ -1692,27 +1821,25 @@ fn load_records(conn: &Connection) -> Result<LoadedRecords, StoreError> {
 fn append_segment_from_row(
     agg: &mut RecordingAggregate,
     row: &Row<'_>,
-    col_offset: usize,
 ) -> Result<(), StoreError> {
-    append_segment_to_spine(&mut agg.spine, Some(agg.duration_ms), row, col_offset)
+    append_segment_to_spine(&mut agg.spine, Some(agg.duration_ms), row)
 }
 
 fn append_segment_to_spine(
     spine: &mut UtteranceSpine,
     max_duration_ms: Option<u64>,
     row: &Row<'_>,
-    col_offset: usize,
 ) -> Result<(), StoreError> {
-    let seg_id_raw: i64 = row.get(col_offset).map_err(map_open_error)?;
-    let start_ms = sql_to_u64(row.get::<_, i64>(col_offset + 1).map_err(map_open_error)?);
-    let end_ms = sql_to_u64(row.get::<_, i64>(col_offset + 2).map_err(map_open_error)?);
-    let speaker: String = row.get(col_offset + 3).map_err(map_open_error)?;
-    let text: String = row.get(col_offset + 4).map_err(map_open_error)?;
-    let original_text: Option<String> = row.get(col_offset + 5).map_err(map_open_error)?;
-    let language: Option<String> = row.get(col_offset + 6).map_err(map_open_error)?;
-    let provider: Option<String> = row.get(col_offset + 7).map_err(map_open_error)?;
-    let translation: Option<String> = row.get(col_offset + 8).map_err(map_open_error)?;
-    let target_language: Option<String> = row.get(col_offset + 9).map_err(map_open_error)?;
+    let seg_id_raw: i64 = row.get(1).map_err(map_open_error)?;
+    let start_ms = sql_to_u64(row.get::<_, i64>(2).map_err(map_open_error)?);
+    let end_ms = sql_to_u64(row.get::<_, i64>(3).map_err(map_open_error)?);
+    let speaker: String = row.get(4).map_err(map_open_error)?;
+    let text: String = row.get(5).map_err(map_open_error)?;
+    let original_text: Option<String> = row.get(6).map_err(map_open_error)?;
+    let language: Option<String> = row.get(7).map_err(map_open_error)?;
+    let provider: Option<String> = row.get(8).map_err(map_open_error)?;
+    let translation: Option<String> = row.get(9).map_err(map_open_error)?;
+    let target_language: Option<String> = row.get(10).map_err(map_open_error)?;
 
     let expected_ordinal = spine.len() + 1;
     let seg_ordinal =
@@ -1745,28 +1872,27 @@ fn append_segment_to_spine(
     if let Some(tr) = translation {
         spine.set_translation(id, tr, target_language.unwrap_or_default());
     }
+    if let Some(revision) = row.get::<_, Option<u32>>(11).map_err(map_open_error)? {
+        if !spine.restore_segment_revision(id, revision) {
+            return Err(invalid("invalid transcript revision"));
+        }
+    }
     Ok(())
 }
 
 fn load_segments(
-    conn: &Connection,
+    backend: &SqliteBackend,
     records: &mut [PersistedProductRecord],
     index_by_id: &HashMap<String, usize>,
 ) -> Result<(), StoreError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT record_id, segment_id, start_ms, end_ms, speaker, text, \
-                    original_text, language, provider, translation, target_language \
-             FROM record_segments ORDER BY record_id ASC, segment_id ASC",
-        )
-        .map_err(map_open_error)?;
+    let mut stmt = backend.segment_rows("ORDER BY record_id ASC, segment_id ASC")?;
     let mut rows = stmt.query([]).map_err(map_open_error)?;
     while let Some(row) = rows.next().map_err(map_open_error)? {
         let record_id: String = row.get(0).map_err(map_open_error)?;
         let &rec_idx = index_by_id
             .get(&record_id)
             .ok_or_else(|| invalid("orphan segment row"))?;
-        append_segment_from_row(&mut records[rec_idx].aggregate, row, 1)?;
+        append_segment_from_row(&mut records[rec_idx].aggregate, row)?;
     }
     Ok(())
 }
@@ -1791,12 +1917,26 @@ fn load_minutes(
     Ok(())
 }
 
+fn has_item_edit_marker(conn: &Connection) -> Result<bool, StoreError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sourced_items') WHERE name='user_edited')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(map_open_error)
+}
+
 fn load_items(conn: &Connection) -> Result<Vec<SourcedItem>, StoreError> {
+    let marker = if has_item_edit_marker(conn)? {
+        "user_edited"
+    } else {
+        "0"
+    };
     let mut stmt = conn
-        .prepare(
-            "SELECT id, kind, text, review, completed, due, sources_json \
-             FROM sourced_items ORDER BY id ASC",
-        )
+        .prepare(&format!(
+            "SELECT id, kind, text, review, completed, due, sources_json, {marker} \
+             FROM sourced_items ORDER BY id ASC"
+        ))
         .map_err(map_open_error)?;
     let mut rows = stmt.query([]).map_err(map_open_error)?;
     let mut items = Vec::new();
@@ -1808,6 +1948,11 @@ fn load_items(conn: &Connection) -> Result<Vec<SourcedItem>, StoreError> {
         let completed_raw: i64 = row.get(4).map_err(map_open_error)?;
         let due: Option<String> = row.get(5).map_err(map_open_error)?;
         let sources_json: String = row.get(6).map_err(map_open_error)?;
+        let user_edited = match row.get::<_, i64>(7).map_err(map_open_error)? {
+            0 => false,
+            1 => true,
+            _ => return Err(invalid("invalid item edit flag")),
+        };
 
         let kind = match kind_raw.as_str() {
             "task" => ItemKind::Task,
@@ -1845,6 +1990,7 @@ fn load_items(conn: &Connection) -> Result<Vec<SourcedItem>, StoreError> {
             review,
             completed,
             due,
+            user_edited,
         });
     }
     Ok(items)

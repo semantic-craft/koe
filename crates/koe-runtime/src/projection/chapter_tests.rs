@@ -24,6 +24,8 @@ fn summary(spine: &UtteranceSpine, citations: &[u32]) -> MeetingMinutes {
         fishbones: vec![],
         terms: vec![],
         custom_sections: vec![],
+        chapters: vec![],
+        organized: vec![],
         review_items: vec![],
     }
 }

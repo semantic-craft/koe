@@ -63,7 +63,7 @@ struct IOSRecordsView: View {
                     Image(systemName: "magnifyingglass")
                         .font(IOSFonts.footnote)
                         .foregroundStyle(IOSColors.textMuted)
-                    TextField("搜索全部历史标题或内容…", text: $query.text)
+                    TextField("搜索全部历史记录", text: $query.text)
                         .font(IOSFonts.subheadline)
                         .foregroundStyle(IOSColors.textPrimary)
                         .submitLabel(.search)

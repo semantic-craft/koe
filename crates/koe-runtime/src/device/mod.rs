@@ -101,6 +101,7 @@ pub(crate) struct DeviceHub {
     status_poll_elapsed_ms: u64,
     audio_inventory_cache: custody::AudioInventoryCache,
     auto_pull_idle_key: Option<custody::AutoPullIdleKey>,
+    catalog_history: custody::CatalogHistory,
     #[cfg(any(test, feature = "test-support"))]
     offline_all_day_min_duration_ms_override: Option<u64>,
     #[cfg(any(test, feature = "test-support"))]
@@ -190,6 +191,7 @@ impl DeviceHub {
     }
 
     fn disconnect(&mut self) {
+        self.catalog_history.reset_link();
         self.clear_pull_requests();
         self.explicitly_disconnected = true;
         self.explicit_disconnect_count = self.explicit_disconnect_count.saturating_add(1);
@@ -260,6 +262,7 @@ impl DeviceHub {
                 }
             }
             "connecting" => {
+                self.catalog_history.reset_link();
                 self.explicitly_disconnected = false;
                 self.connection = Some(connection.to_string());
                 self.outbound.clear();
@@ -283,6 +286,7 @@ impl DeviceHub {
                 self.outbound.extend(frames);
             }
             "disconnected" if self.connection.as_deref() == Some(connection) => {
+                self.catalog_history.reset_link();
                 self.connection = None;
                 self.outbound.clear();
                 self.auto_pull_attempted.clear();
@@ -374,6 +378,29 @@ impl DeviceHub {
 
     fn accept(&mut self, outcome: SessionIngestOutcome) -> bool {
         let changed = outcome != SessionIngestOutcome::default();
+        if outcome.catalog_updated && outcome.completed_catalog.is_none() {
+            self.catalog_history.incomplete();
+        }
+        if outcome.completed_catalog.is_some()
+            || outcome.telemetry_updated
+            || outcome.session_key_established
+            || outcome.binding_auth_updated
+        {
+            let status = self.session.status();
+            if status.handshake_complete {
+                let serial = status.telemetry.as_ref().map(|t| t.serial_number.as_str());
+                if self
+                    .catalog_history
+                    .observe(serial, outcome.completed_catalog)
+                {
+                    self.session
+                        .detach_previous_recorder(outcome.catalog_updated);
+                    self.clear_pull_requests();
+                    self.resume_after_disconnect = false;
+                    self.auto_pull_attempted.clear();
+                }
+            }
+        }
         self.immediate_ble_change |= changed
             && (outcome.slices_unpacked_count == 0
                 || outcome.telemetry_updated
@@ -523,6 +550,8 @@ pub(crate) struct DeviceDto<'a> {
     files: Vec<DeviceFileDto<'a>>,
     progress: f64,
     auto_connect: bool,
+    auto_download: bool,
+    catalog_history: Option<custody::CatalogDto>,
     explicit_disconnect_count: u64,
     teardown_stop_frames_hex: Vec<String>,
     guide: Option<GuideDto>,
@@ -597,7 +626,8 @@ pub(crate) struct BeanCaptureStepInfo {
 impl DeviceHub {
     pub(crate) fn open(root: &Path, wakeup: WakeupSignal) -> Result<Self, String> {
         let dji_case = dji_case::DjiCase::open(root, wakeup)?;
-        let hub = Self::from_case(dji_case);
+        let mut hub = Self::from_case(dji_case);
+        hub.catalog_history = custody::CatalogHistory::open(root);
         let _ = hub.offline_staging_handle(root);
         Ok(hub)
     }
@@ -641,6 +671,7 @@ impl DeviceHub {
             status_poll_elapsed_ms: 0,
             audio_inventory_cache: custody::AudioInventoryCache::default(),
             auto_pull_idle_key: None,
+            catalog_history: custody::CatalogHistory::default(),
             #[cfg(any(test, feature = "test-support"))]
             offline_all_day_min_duration_ms_override: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -904,6 +935,7 @@ impl DeviceHub {
             return Err("取回队列已满，请稍后重试".into());
         }
         on_catalog_match(store, file_id)?;
+        self.catalog_history.restore_download(root, file_id)?;
         if promote {
             self.active_pull_is_manual = true;
         } else if !queued {
@@ -1138,6 +1170,12 @@ impl DeviceHub {
             files,
             progress,
             auto_connect: store.state().ble_auto_connect,
+            auto_download: self.catalog_history.auto_download(),
+            catalog_history: self.catalog_history.dto(
+                store,
+                connected,
+                device.is_catalog_loading(),
+            ),
             explicit_disconnect_count: self.explicit_disconnect_count,
             teardown_stop_frames_hex,
             guide: self.guide_dto(),

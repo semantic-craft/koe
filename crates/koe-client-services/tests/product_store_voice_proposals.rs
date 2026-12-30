@@ -145,3 +145,29 @@ fn replacement_with_fewer_actions_retires_only_removed_proposals() {
         .unwrap();
     assert!(store.state().items.is_empty());
 }
+
+#[test]
+fn whole_note_cannot_reclaim_pending_edits_that_return_to_the_published_values() {
+    let dir = support::Directory::new("pending-edits");
+    let mut store = dir.open();
+    let mut minutes = seed(&mut store);
+    let ids = publish(&mut store, &minutes);
+    store
+        .transact_records(&["a", "b"], |w| {
+            w.edit_item(&ids[0], "周五前完成压测验收", None)?;
+            w.edit_item(&ids[0], "周五前完成压测验收", Some("周五".into()))?;
+            w.edit_item(&ids[1], "待复核", None)?;
+            w.edit_item(&ids[1], "按70%灰度推进", None)
+        })
+        .unwrap();
+    drop(store);
+    let mut store = dir.open();
+    minutes.actions[0].due = None;
+    minutes.decisions.clear();
+    assert!(publish(&mut store, &minutes).is_empty());
+    assert_eq!(store.state().items[&ids[0]].due.as_deref(), Some("周五"));
+    assert_eq!(store.state().items[&ids[1]].text, "按70%灰度推进");
+    minutes.actions.clear();
+    assert!(publish(&mut store, &minutes).is_empty());
+    assert_eq!(store.state().items.len(), 2);
+}

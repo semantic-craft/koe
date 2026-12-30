@@ -20,9 +20,13 @@ impl TransportSession {
         self.catalog_page_elapsed_ms = 0;
         self.catalog_activity_epoch_sec = None;
         self.catalog_timed_out = false;
+        self.timed_out_catalog_head = None;
         self.catalog_timeout_retries = 0;
-        if self.staged_with_end_time || self.catalog_legacy_fallback_attempted {
+        if !self.staged_listing_incomplete
+            && (self.staged_with_end_time || self.catalog_legacy_fallback_attempted)
+        {
             self.has_complete_catalog = true;
+            outcome.completed_catalog = Some(self.staged_seen_wire_ids.iter().copied().collect());
         }
         self.raw_catalog = std::mem::take(&mut self.staged_catalog_entries);
         self.catalog = self
@@ -199,6 +203,23 @@ impl TransportSession {
                 let _ = self.maybe_trigger_binding_auth(now_epoch_sec, outcome, true);
                 return;
             }
+            let with_end_time = pkt.cmd_id == RxCmd::FILE_LIST_NO_END_ID || is_1b_0e;
+            if self.catalog_load_phase == CatalogLoadPhase::Idle
+                && self.last_catalog_tail.as_ref() == Some(&pkt.payload)
+            {
+                return;
+            }
+            let page = OfflineFileList::parse(&pkt.payload, with_end_time);
+            // Replies carry no page number. After a continuation times out,
+            // accept the first reply only if it repeats a full page zero.
+            // Otherwise wait for the actual reply or the next retry.
+            if self.catalog_load_phase == CatalogLoadPhase::AwaitingFirstPage
+                && self.timed_out_catalog_head.take().is_some_and(|head| {
+                    page.wire_ids.len() < 10 || page.wire_ids.first() != Some(&head)
+                })
+            {
+                return;
+            }
             let is_0356_plus = self.binding_auth_required_by_device
                 || self.telemetry.as_ref().is_some_and(|t| {
                     crate::protocol::binding::requires_binding_auth(&t.firmware_version)
@@ -226,10 +247,9 @@ impl TransportSession {
                     .push(DeviceCommands::list_files_legacy(0));
                 return;
             }
-            let with_end_time = pkt.cmd_id == RxCmd::FILE_LIST_NO_END_ID || is_1b_0e;
-            let page = OfflineFileList::parse(&pkt.payload, with_end_time);
             match self.catalog_load_phase {
                 CatalogLoadPhase::Idle => {
+                    self.staged_listing_incomplete = self.catalog_timed_out;
                     if self.catalog_timed_out {
                         self.staged_catalog_entries = self.raw_catalog.clone();
                         self.staged_seen_wire_ids =
@@ -266,6 +286,9 @@ impl TransportSession {
                 }
             }
 
+            self.staged_listing_incomplete |= pkt.payload.len() < 2
+                || page.file_count as usize != page.wire_ids.len()
+                || self.staged_with_end_time != with_end_time;
             let mut new_wire_id_seen = false;
             for &wid in &page.wire_ids {
                 if self.staged_seen_wire_ids.insert(wid) {
@@ -311,6 +334,10 @@ impl TransportSession {
                 };
                 outcome.outbound_tx_frames.push(next_tx);
             } else {
+                // A full page at the cap or with no progress is not proof of absence.
+                self.staged_listing_incomplete |= page.file_count >= 10;
+                self.last_catalog_tail = (current_page > 0 && !self.staged_listing_incomplete)
+                    .then(|| pkt.payload.clone());
                 self.finalize_staged_catalog(now_epoch_sec, outcome);
             }
     }

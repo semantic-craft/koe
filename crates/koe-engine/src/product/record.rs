@@ -1,5 +1,8 @@
 use super::*;
 
+mod writing;
+pub use writing::{EditedNote, RecordWriting, SummaryDraft};
+
 /// Maximum Unicode scalar value count for a normalized speaker label.
 pub const MAX_SPEAKER_NAME_CHARS: usize = 40;
 
@@ -44,11 +47,27 @@ pub enum MinutesFreshness {
     },
 }
 
+enum ClaimMatch {
+    Published,
+    Changed,
+    Unrelated,
+}
+
 impl ProductRecord {
     /// Revision of `content_revision` at which `aggregate.minutes` was generated, if present.
     #[must_use]
     pub const fn minutes_revision(&self) -> Option<u64> {
         self.minutes_revision
+    }
+
+    /// A live prefix is provisional, even if it covers the whole transcript.
+    /// Its actions have not been published to the review list.
+    #[must_use]
+    pub fn published_minutes(&self) -> Option<&MeetingMinutes> {
+        self.aggregate
+            .minutes
+            .as_ref()
+            .filter(|_| matches!(self.live_summary, AnalysisState::Idle))
     }
 
     /// Computes whether structured minutes are absent, fresh, or stale relative to `content_revision`.
@@ -127,6 +146,8 @@ pub struct PersistedProductRecord {
     pub aggregate: RecordingAggregate,
     /// Raw serialized meeting minutes JSON awaiting single-pass parse and validation, if present.
     pub minutes_json: Option<String>,
+    /// User edits and unpublished summaries are separate from the approved minutes.
+    pub writing: RecordWriting,
     /// Display title of the record.
     pub title: String,
     /// Source origin of the record.
@@ -269,6 +290,7 @@ impl ProductWorkspace {
                 live_summary: AnalysisState::Idle,
                 content_revision: 0,
                 minutes_revision: None,
+                writing: RecordWriting::default(),
                 highlighted_segments: BTreeSet::new(),
                 capture_lanes: Vec::new(),
                 all_day: None,
@@ -465,8 +487,15 @@ impl ProductWorkspace {
             .records
             .get_mut(id)
             .ok_or(ProductError::UnknownRecord)?;
-        if stage == AnalysisStage::Summarizing {
-            record.live_summary = AnalysisState::Idle;
+        if stage == AnalysisStage::Summarizing
+            && !matches!(record.live_summary, AnalysisState::Idle)
+        {
+            // Invalidate any late live request, but retain the provenance of a
+            // provisional prefix across finalization, failure and restart.
+            record.live_summary = match record.minutes_revision {
+                Some(input_revision) => AnalysisState::Ready { input_revision },
+                None => AnalysisState::Idle,
+            };
         }
         record.analysis = AnalysisState::Pending {
             key: key.clone(),
@@ -735,23 +764,18 @@ impl ProductWorkspace {
         record.require_pending(key, AnalysisStage::Summarizing)?;
         validate_minutes_grounding(&minutes, &record.aggregate.spine)
             .map_err(|_| ProductError::InvalidEvidence)?;
-        let candidates: Vec<_> = minutes
-            .actions
-            .iter()
-            .map(|p| {
-                (
-                    ItemKind::Task,
-                    p.claim.clone(),
-                    p.citations.clone(),
-                    p.due.clone(),
-                )
+        let previous = record
+            .published_minutes()
+            .filter(|_| !record.is_minutes_stale());
+        let candidates: Vec<_> = new_proposals(&minutes, previous)
+            .map(|(kind, p)| {
+                let due = if kind == ItemKind::Task {
+                    p.due.clone()
+                } else {
+                    None
+                };
+                (kind, p.claim.clone(), p.citations.clone(), due)
             })
-            .chain(
-                minutes
-                    .decisions
-                    .iter()
-                    .map(|p| (ItemKind::Memory, p.claim.clone(), p.citations.clone(), None)),
-            )
             .collect();
         // Older stores may still contain proposals from an invalidated summary.
         record.retire_stale_note_candidates(&mut self.items);
@@ -759,13 +783,7 @@ impl ProductWorkspace {
         // transcript revision. Keep stable IDs for identical proposals.
         if record.mode == RecordMode::Meeting {
             self.items.retain(|_, item| {
-                !record.matches_proposal(item)
-                    || minutes.actions.iter().any(|point| {
-                        item.text == point.claim.trim()
-                            && item.due == point.due
-                            && point.citations.iter().copied()
-                                .eq(item.sources.iter().map(|s| s.segment_id))
-                    })
+                !record.matches_proposal(item) || ProductRecord::retain_claim(item, &minutes)
             });
         }
         record.aggregate.minutes = Some(minutes);
@@ -840,6 +858,7 @@ impl ProductRecord {
             project: _,
             content_revision: _,
             minutes_revision: _,
+            writing: _,
             highlighted_segments: _,
             capture_lanes: _,
             all_day: _,
@@ -863,6 +882,7 @@ impl ProductRecord {
             project: _,
             content_revision: _,
             minutes_revision: _,
+            writing: _,
             highlighted_segments: _,
             capture_lanes: _,
             all_day: _,
@@ -901,34 +921,75 @@ impl ProductRecord {
     fn matches_proposal(&self, item: &SourcedItem) -> bool {
         let eligible = self.mode == RecordMode::QuickNote
             || (self.mode == RecordMode::Meeting && item.kind == ItemKind::Task);
-        if !eligible
-            || item.review != ReviewState::Proposed
+        eligible && matches!(self.published_claim(item), ClaimMatch::Published)
+    }
+
+    // Explicitly selected withdrawals can include decisions in any mode.
+    // Automatic retirement above remains limited to its original categories.
+    fn published_claim(&self, item: &SourcedItem) -> ClaimMatch {
+        if !item.is_unedited_proposal()
             || item
                 .sources
                 .iter()
                 .any(|s| s.record_id != self.aggregate.recording_id)
         {
-            return false;
+            return ClaimMatch::Unrelated;
         }
         let Some(minutes) = self.aggregate.minutes.as_ref() else {
-            return false;
+            return ClaimMatch::Unrelated;
         };
         let points = match item.kind {
             ItemKind::Task => &minutes.actions,
             ItemKind::Memory => &minutes.decisions,
         };
-        points.iter().any(|point| {
-            // Match the normalized source set produced by propose_with_due.
-            item.text == point.claim.trim()
-                && item.due == point.due
-                && point
-                    .citations
-                    .iter()
-                    .copied()
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .eq(item.sources.iter().map(|s| s.segment_id))
-        })
+        let mut result = ClaimMatch::Unrelated;
+        for point in points {
+            if !Self::same_sources(item, point) {
+                continue;
+            }
+            // Several proposals can share an utterance. Check every candidate
+            // before concluding that an old, unmarked item has been edited.
+            if item.text == point.claim.trim()
+                && (item.kind != ItemKind::Task || item.due == point.due)
+            {
+                return ClaimMatch::Published;
+            }
+            result = ClaimMatch::Changed;
+        }
+        result
+    }
+
+    // The caller checks the old publication, including the original deadline,
+    // before allowing an in-place update.
+    fn retain_claim(item: &mut SourcedItem, next: &MeetingMinutes) -> bool {
+        let points = match item.kind {
+            ItemKind::Task => &next.actions,
+            ItemKind::Memory => &next.decisions,
+        };
+        let Some(point) = points
+            .iter()
+            .find(|point| item.text == point.claim.trim() && Self::same_sources(item, point))
+        else {
+            return false;
+        };
+        if item.kind == ItemKind::Task {
+            item.due.clone_from(&point.due);
+        }
+        true
+    }
+
+    fn same_sources(item: &SourcedItem, point: &crate::domain::MinutePoint) -> bool {
+        if let [only] = point.citations.as_slice() {
+            return matches!(item.sources.as_slice(), [source] if source.segment_id == *only);
+        }
+        // Match the normalized source set produced by propose_with_due.
+        point
+            .citations
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .eq(item.sources.iter().map(|s| s.segment_id))
     }
 
     fn retire_stale_note_candidates(&self, items: &mut BTreeMap<String, SourcedItem>) {
@@ -938,6 +999,7 @@ impl ProductRecord {
     }
 
     pub(super) fn advance_content_revision(&mut self, items: &mut BTreeMap<String, SourcedItem>) {
+        self.writing.invalidate_draft();
         let was_stale = self.is_minutes_stale();
         self.content_revision = self.content_revision.saturating_add(1);
         if !was_stale {
@@ -1075,6 +1137,7 @@ impl ProductRecord {
         } else {
             input.mode
         };
+        record.writing = input.writing;
         record.project = project;
         record.all_day = input.all_day;
         record.speech_engine = input.speech_engine;
@@ -1186,6 +1249,7 @@ impl ProductRecord {
             live_summary: AnalysisState::Idle,
             content_revision,
             minutes_revision,
+            writing: RecordWriting::default(),
             highlighted_segments,
             capture_lanes: Vec::new(),
             all_day: None,
@@ -1215,6 +1279,30 @@ pub(super) fn validate_persisted_project(
             Ok(Some(raw))
         }
     }
+}
+
+// A previous suggestion may have been edited or reviewed since publication.
+// Carrying it forward in the minutes must not create another task or memory.
+fn new_proposals<'a>(
+    minutes: &'a MeetingMinutes,
+    previous: Option<&'a MeetingMinutes>,
+) -> impl Iterator<Item = (ItemKind, &'a crate::domain::MinutePoint)> {
+    let actions = minutes.actions.iter().map(|point| (ItemKind::Task, point));
+    let decisions = minutes
+        .decisions
+        .iter()
+        .map(|point| (ItemKind::Memory, point));
+    actions.chain(decisions).filter(move |(kind, point)| {
+        !previous.is_some_and(|old| {
+            let points = match kind {
+                ItemKind::Task => &old.actions,
+                ItemKind::Memory => &old.decisions,
+            };
+            points
+                .iter()
+                .any(|p| p.claim.trim() == point.claim.trim() && p.citations == point.citations)
+        })
+    })
 }
 
 mod voice_note;

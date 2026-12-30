@@ -149,7 +149,9 @@ impl StructuredMinutesDto {
         voice_note: bool,
         meeting_overview: bool,
     ) -> Self {
-        let chapters = if voice_note {
+        let chapters = if !minutes.chapters.is_empty() {
+            minutes.chapters.clone()
+        } else if voice_note {
             spine.transcript_chapters()
         } else {
             minutes.derive_chapters(spine)
@@ -560,8 +562,12 @@ impl KoeRuntime {
         let action_items = selected_record_id
             .map(|id| items.for_record(id))
             .unwrap_or_default();
-        let can_summarize = selected_header
-            .is_some_and(|r| r.segment_count() > 0 && configured && !r.is_analysis_pending());
+        let can_summarize = selected_header.is_some_and(|r| {
+            r.segment_count() > 0
+                && configured
+                && !r.is_analysis_pending()
+                && !self.has_summary_review(r)
+        });
         let can_start = capture_selection.can_start && cap.is_idle;
 
         (

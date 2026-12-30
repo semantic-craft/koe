@@ -419,6 +419,23 @@ impl UtteranceSpine {
         true
     }
 
+    /// Reinstates the durable source revision after loading text and speaker.
+    /// This is not a new edit. Earlier formats reconstruct revisions as before.
+    pub fn restore_segment_revision(&mut self, id: SegmentId, revision: u32) -> bool {
+        let Some(segment) = self.segments.get_mut(id.zero_based_index()) else {
+            return false;
+        };
+        if revision == 0 {
+            return false;
+        }
+        self.revision = self
+            .revision
+            .saturating_sub(u64::from(segment.revision))
+            .saturating_add(u64::from(revision));
+        segment.revision = revision;
+        true
+    }
+
     /// Restores persisted `original_text` onto segment `id` without advancing revisions,
     /// self-healing empty or redundant values matching `seg.text` back to `None`.
     pub fn restore_original_text(&mut self, id: SegmentId, original_text: String) -> bool {
@@ -620,6 +637,10 @@ pub struct MeetingMinutes {
     pub terms: Vec<MinuteTerm>,
     /// User-defined or template-driven custom sections.
     pub custom_sections: Vec<MinuteCustomSection>,
+    /// Chronological anchors independent of thematic topic order. Empty for older responses.
+    pub chapters: Vec<SummaryChapter>,
+    /// Contiguous prose paragraphs with their own transcript references.
+    pub organized: Vec<MinutePoint>,
     /// Grounding review warnings or flagged items (`reviewItems`).
     pub review_items: Vec<String>,
 }
@@ -627,7 +648,7 @@ pub struct MeetingMinutes {
 /// A transcript anchor for a chronological section or a legacy meeting topic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryChapter {
-    /// Excerpt from the opening utterance, or the meeting topic heading.
+    /// Semantic heading, opening utterance excerpt, or meeting topic title.
     pub title: String,
     /// Start time of the anchored utterance.
     pub start_ms: u64,
