@@ -70,6 +70,11 @@ impl SpeechState {
             }
             _ => return Err("无法识别语音引擎".into()),
         };
+        #[cfg(feature = "offline-speech")]
+        let leaving_offline = matches!(
+            store.state().provider.speech_engine,
+            SpeechEngine::Downloaded(_)
+        ) && !matches!(engine, SpeechEngine::Downloaded(_));
         store
             .transact_meta_and_items(|w| {
                 let mut c = w.provider_configuration().clone();
@@ -77,14 +82,31 @@ impl SpeechState {
                 w.configure_provider(c)
             })
             .map_err(|e| e.to_string())?;
+        #[cfg(feature = "offline-speech")]
+        if leaving_offline
+            && !self.has_active_downloaded_session()
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(OfflineSpeechWorker::unload)
+        {
+            // A switch back can arrive before the worker acknowledges the unload.
+            if let Some(id) = self.loaded_model_id.clone() {
+                self.update_residency(id, false);
+            }
+        }
         if let SpeechEngine::Downloaded(id) = engine {
-            if self.loaded_model_id.as_deref() != Some(&id)
-                && self.models.get(&id).is_some_and(|s| s.bytes > 0)
-            {
+            if !self.model_available(&id) && self.models.get(&id).is_some_and(|s| s.bytes > 0) {
                 self.prepare_speech_model(&id, replay_mode)?;
             }
         }
         Ok(())
+    }
+
+    fn has_active_downloaded_session(&self) -> bool {
+        self.sessions
+            .values()
+            .any(|s| s.is_downloaded() && !s.is_terminal())
     }
 
     fn prepare_speech_model(&mut self, id: &str, replay_mode: bool) -> Result<(), String> {
@@ -97,11 +119,7 @@ impl SpeechState {
         if self.preparation.is_some() {
             return Err("请等待当前模型准备结束；取消后也需等待后台确认".into());
         }
-        if self
-            .sessions
-            .values()
-            .any(|s| s.is_downloaded() && !s.is_terminal())
-        {
+        if self.has_active_downloaded_session() {
             return Err("请等待当前本机转写结束后切换模型".into());
         }
         let worker = self.ensure_worker()?;
@@ -111,6 +129,7 @@ impl SpeechState {
             cancelled: false,
         });
         self.loaded_model_id = None;
+        self.unloaded_model_id = None;
         for state in self.models.values_mut().filter(|s| s.state == "ready") {
             state.state = "downloaded".into();
         }
@@ -126,11 +145,7 @@ impl SpeechState {
     }
 
     fn cancel_speech_model(&mut self, notice: &mut Option<String>) {
-        if self
-            .sessions
-            .values()
-            .any(|s| s.is_downloaded() && !s.is_terminal())
-        {
+        if self.has_active_downloaded_session() {
             *notice = Some("请先结束当前本机转写".into());
             return;
         }
@@ -138,6 +153,7 @@ impl SpeechState {
             preparation.cancelled = true;
         }
         self.loaded_model_id = None;
+        self.unloaded_model_id = None;
         for state in self.models.values_mut().filter(|s| s.state == "ready") {
             state.state = "downloaded".into();
         }
@@ -182,14 +198,39 @@ impl SpeechState {
         }
     }
 
+    #[cfg(feature = "offline-speech")]
+    pub(super) fn update_residency(&mut self, id: String, resident: bool) {
+        if !self.model_available(&id) {
+            return;
+        }
+        if let Some(model) = self.models.get_mut(&id) {
+            model.state = if resident { "ready" } else { "downloaded" }.into();
+        }
+        if resident {
+            self.loaded_model_id = Some(id);
+            self.unloaded_model_id = None;
+        } else {
+            self.loaded_model_id = None;
+            self.unloaded_model_id = Some(id);
+        }
+    }
+
     pub(super) fn poll_offline_speech(&mut self, host: &mut SpeechHost<'_>) -> bool {
-        let events = self
-            .worker
-            .as_ref()
-            .map_or_else(Vec::new, OfflineSpeechWorker::poll);
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        #[cfg(feature = "offline-speech")]
+        let (events, change) = worker.poll_with_residency();
+        #[cfg(not(feature = "offline-speech"))]
+        let events = worker.poll();
         let changed = !events.is_empty();
         for event in events {
             self.accept_offline_speech_event(host, event);
+        }
+        #[cfg(feature = "offline-speech")]
+        if let Some((model_id, resident)) = change {
+            self.update_residency(model_id, resident);
+            return true;
         }
         changed
     }
@@ -252,6 +293,7 @@ impl SpeechState {
                     return;
                 }
                 self.loaded_model_id = None;
+                self.unloaded_model_id = None;
                 self.models.insert(
                     model_id,
                     ModelState {
