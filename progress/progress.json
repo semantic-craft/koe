@@ -391,9 +391,21 @@
         "reason": null,
         "state": "open",
         "updated_at": "2026-12-24T15:51:10Z"
+      },
+      {
+        "number": 994,
+        "reason": "completed",
+        "state": "closed",
+        "updated_at": "2026-12-31T03:00:36Z"
+      },
+      {
+        "number": 995,
+        "reason": "completed",
+        "state": "closed",
+        "updated_at": "2026-12-31T03:00:42Z"
       }
     ],
-    "main": "0f266cfebda64b77769401d5c58d245d98a4550a",
+    "main": "5c38c5fa7f0dd0f68603cdf7fc8d530ece68f50d",
     "open_pulls": [],
     "pulls": [
       {
@@ -2475,6 +2487,38 @@
         "merged": true,
         "number": 992,
         "state": "closed"
+      },
+      {
+        "base": "0f266cfebda64b77769401d5c58d245d98a4550a",
+        "head": "556624cdc234192f9eb24ca17ddbc8f16468307c",
+        "merge_commit": "12d26b1d4692609e166a5ca73efcf24cf9d2b343",
+        "merged": true,
+        "number": 993,
+        "state": "closed"
+      },
+      {
+        "base": "12d26b1d4692609e166a5ca73efcf24cf9d2b343",
+        "head": "7c61c1b15ed52169ab76a02149ebb056498c892d",
+        "merge_commit": "7493faf6024ae8c2503333504c0318bc7357f5ca",
+        "merged": true,
+        "number": 996,
+        "state": "closed"
+      },
+      {
+        "base": "7493faf6024ae8c2503333504c0318bc7357f5ca",
+        "head": "4ba4858bfd0cc24ef47bec701f7d8e74ae1ed602",
+        "merge_commit": "fc5716b9bb606a63ea3ba6e34c6cf51eb7fed9db",
+        "merged": true,
+        "number": 997,
+        "state": "closed"
+      },
+      {
+        "base": "fc5716b9bb606a63ea3ba6e34c6cf51eb7fed9db",
+        "head": "4ea50eb0e6d51e0576e535780078e4d6c87bd038",
+        "merge_commit": "5c38c5fa7f0dd0f68603cdf7fc8d530ece68f50d",
+        "merged": true,
+        "number": 998,
+        "state": "closed"
       }
     ],
     "releases": [
@@ -2551,7 +2595,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-29T20:35:51.872677Z",
+  "observed_at": "2026-12-31T09:18:43.232384Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -2641,78 +2685,131 @@
       "id": "rust-product",
       "items": [
         {
-          "id": "tri-platform-playback-ux-intelligence-v2100",
-          "title": "三端波形回听与倍速权威、高频体验齐平、术语热词闭环、跨记录查重与 v2.10.0 发版（#978–#992）",
-          "status": "done",
-          "summary": "完成全端音频回听体验、日常交互齐平、术语自进化闭环、跨记录查重与多日演进引擎升级并发布 v2.10.0（构建 26，#992）：纯 Rust WAV/PCM16 波形提取与 16 槽有界缓存投射（#983，KOE_NO_WAVEFORM_PEAKS=1 可回退），将播放倍速（1.0x/1.25x/1.5x/2.0x）与稀疏时间轴防错位波形抑制收口至 Rust 快照权威（#989）；Apple（#986）与 Android（#987）升级可点可拖波形进度条、±15s 跳转、跨重启倍速恢复、iOS NowPlaying 倍速同步与 Android AudioTrack 倍速 + Notification.MediaStyle 锁屏通知；三端补齐标重点、说话人一键合并、带引文摘录、macOS 快捷键与问 AI 任选记录（#982/#984/#985）；打通术语纠错与热词自进化闭环（#988/#991）、跨记录待办查重/改期轻提示（KOE_NO_ITEM_DEDUP_HINTS=1 可回退）、跨模式多日演进打包器与六套件离线评测 quality_eval --strict 6/6（#990）、koe-accept.py v2 兼容修复（#981）及会议摘要逐句核实回听与录音豆引导对齐（#978/#979/#980）。GitHub Release v2.10.0 已上传 Apple 公证 Koe-2.10.0-macos-arm64.zip（Notary e43f45a3-3835-4597-b9f9-0d73f4601126，SHA-256 38b8f985...）与签名 Koe-2.10.0-android-arm64.apk（Run 52591307184），Karios 与 Helios 双机已安装运行公证版 2.10.0（26）；iOS TestFlight Build 26 待 Helios 屏幕/钥匙串解锁后执行 scripts/release-ios-testflight.sh 上传。",
           "evidence": [
             {
               "kind": "pull",
-              "ref": 978,
-              "note": "squash 1c33b5f8：会议摘要逐句核实回听、复核承诺与改口并按观点摘引。"
+              "note": "squash fc5716b9：三端接入录音待处理、整理稿逐项复核、按设备历史清单与独立自动取回、DeepSeek 分段续传与整库备份恢复。",
+              "ref": 997
             },
             {
               "kind": "pull",
-              "ref": 982,
-              "note": "squash bda298c6：iOS 全局标重点、说话人一键合并、带引文摘录、DJI 导入卡片与列表/设置齐平。"
+              "note": "squash 5c38c5fa：修复三端缺原音时的回听入口、仅 Opus 按需解码预览与纪要缺少段落来源时的一次纠正重试。",
+              "ref": 998
+            },
+            {
+              "kind": "issue",
+              "note": "2026-12-31 已结单（completed）：三端签名隔离构建验证待处理、续听、搜索、逐项复核、分段续传与 #998 纠正重试（按约定跳过实体 D3200）。",
+              "ref": 994
+            },
+            {
+              "kind": "issue",
+              "note": "2026-12-31 已结单（completed）：三端系统文件选择器完成含音频与纯文字整库备份跨平台导出与隔离库恢复核对。",
+              "ref": 995
+            },
+            {
+              "kind": "file",
+              "note": "录音待处理、整理稿复核、设备取回与整库备份使用说明及边界文档。",
+              "ref": "docs/recording-workflows.md"
+            }
+          ],
+          "id": "recording-workflows-and-library-backup",
+          "next": "当前改动已合入 main（位于 CHANGELOG.md 未发布区）；日常实体 D3200 取回、移动端已有凭据恢复保留及后续新版本发版继续按 #915、#966、#968 推进。",
+          "status": "done",
+          "summary": "PR #997（fc5716b9）在 macOS、iOS 与 Android 统一接入「今天」待处理录音队列与继续回听、按标题/项目/原文/纪要/事项分类检索与原句定位、原文顺序章节、整理稿独立编辑与重做逐项对照复核、Soundcore Work 按设备历史清单与独立自动取回控制、DeepSeek HTTP 分段中断手动续传及手动/定期整库备份与校验预览恢复（详见 docs/recording-workflows.md）。PR #998（5c38c5fa）修复 Rust 按原句所属文件与音轨判定原音可用性（缺原音禁播并展示原因，仅 Opus 时按需解码预览）及纪要缺少段落来源时复用一次纠正重试并保护手稿与已发布版本。全量 ./scripts/check --with-jni、iOS 模拟器 115 项与 Android 296 项门禁均已通过；作用域隔离实机验收单 #994 与 #995 已于 2026-12-31 使用 Koe QA 2.10.0 (26) 与合成素材在 Mac18,5（macOS 27.3.1）、iPhone 18 Pro Max（iOS 27.3.1）与 Pixel 11 Pro（Android 17）验收结单（按约定跳过日常实体 D3200 操作与移动端已有凭据保留核对）。本批改动目前位于 main 未发布区（CHANGELOG.md 未发布），尚未切新版本 Tag。",
+          "title": "三端录音待处理、整理稿复核、设备取回与整库备份（#997–#998，隔离库实机补验 #994/#995）"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "pull",
+              "note": "squash 7493faf6：离线 ASR 5 分钟空闲 TTL 与切引擎自动卸载/透明重载，含 KOE_NO_OFFLINE_ASR_IDLE_UNLOAD=1 回滚开关。",
+              "ref": 996
+            },
+            {
+              "kind": "file",
+              "note": "离线语音驻留空闲卸载、带外唤醒与动态回滚开关实现及 16 项回归测试。",
+              "ref": "crates/koe-client-providers/src/offline_speech/worker.rs"
+            }
+          ],
+          "id": "offline-asr-idle-unload",
+          "next": "在日常或下一正式版本实机 GUI 录音中加载真实 253–850 MB 离线模型权重，核验闲置 5 分钟及切引擎后的内存回收与再次转写透明重载。",
+          "status": "unverified",
+          "summary": "PR #996（7493faf6）已合入 main，为离线 Metal/CPU ASR 模型新增默认 5 分钟空闲 TTL 与切引擎（Cloud / AppleSpeech）自动卸载，保持模型 downloaded 状态与闲置零唤醒并在下次转写透明重载，同时修复取消 Prepare 丢恢复元数据与多次切引擎占音频槽位问题，提供动态零重编回滚开关 KOE_NO_OFFLINE_ASR_IDLE_UNLOAD=1。offline_speech::worker::tests（16 项，含 64 MiB 模拟会话卸载重载与回滚等价）、koe_runtime::speech::tests 与 ./scripts/check 均已全绿；尚未在实机 GUI 录音中加载真实 253–850 MB GGUF/Metal 权重验证驻留回收与重载体验（unverified）。",
+          "title": "离线 ASR 模型空闲卸载与切引擎驻留回收（#996，KOE-1）"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "pull",
+              "note": "squash 1c33b5f8：会议摘要逐句核实回听、复核承诺与改口并按观点摘引。",
+              "ref": 978
             },
             {
               "kind": "pull",
-              "ref": 983,
-              "note": "squash e7ba0f1e：纯引擎 WAV 波形包络与静音区间提取，16 槽有界缓存向后兼容投射 waveformPeaks。"
+              "note": "squash bda298c6：iOS 全局标重点、说话人一键合并、带引文摘录、DJI 导入卡片与列表/设置齐平。",
+              "ref": 982
             },
             {
               "kind": "pull",
-              "ref": 984,
-              "note": "squash eb2d1fed：macOS 桌面导航与录音/回放快捷键，问 AI 任选记录与一键复制。"
+              "note": "squash e7ba0f1e：纯引擎 WAV 波形包络与静音区间提取，16 槽有界缓存向后兼容投射 waveformPeaks。",
+              "ref": 983
             },
             {
               "kind": "pull",
-              "ref": 985,
-              "note": "squash 293f4a92：Android 标重点与通知动作（响应式窄宽屏）、说话人一键合并、带引文摘录与 SAF/同步设置齐平。"
+              "note": "squash eb2d1fed：macOS 桌面导航与录音/回放快捷键，问 AI 任选记录与一键复制。",
+              "ref": 984
             },
             {
               "kind": "pull",
-              "ref": 986,
-              "note": "squash 626ad6ac：macOS/iOS 波形进度条（@GestureState）、四档倍速、±15s 与锁屏倍速同步。"
+              "note": "squash 293f4a92：Android 标重点与通知动作（响应式窄宽屏）、说话人一键合并、带引文摘录与 SAF/同步设置齐平。",
+              "ref": 985
             },
             {
               "kind": "pull",
-              "ref": 987,
-              "note": "squash 2a19e2b9：Android 波形进度条、AudioTrack 倍速、±15s 与 MediaSession + Notification.MediaStyle 锁屏控制。"
+              "note": "squash 626ad6ac：macOS/iOS 波形进度条（@GestureState）、四档倍速、±15s 与锁屏倍速同步。",
+              "ref": 986
             },
             {
               "kind": "pull",
-              "ref": 988,
-              "note": "squash 1822df3f：术语纠错与热词自进化闭环（纯引擎规划 + commit_record 原子写入 + 三端卡片）。"
+              "note": "squash 2a19e2b9：Android 波形进度条、AudioTrack 倍速、±15s 与 MediaSession + Notification.MediaStyle 锁屏控制。",
+              "ref": 987
             },
             {
               "kind": "pull",
-              "ref": 989,
-              "note": "squash 34c31948：播放倍速收口至 Rust 快照权威并抑制稀疏时间轴错位波形投射。"
+              "note": "squash 1822df3f：术语纠错与热词自进化闭环（纯引擎规划 + commit_record 原子写入 + 三端卡片）。",
+              "ref": 988
             },
             {
               "kind": "pull",
-              "ref": 990,
-              "note": "squash 70a1206c：跨记录待办查重/改期提示、跨模式多日演进打包器与六套件离线评测门禁 quality_eval --strict 6/6。"
+              "note": "squash 34c31948：播放倍速收口至 Rust 快照权威并抑制稀疏时间轴错位波形投射。",
+              "ref": 989
             },
             {
               "kind": "pull",
-              "ref": 991,
-              "note": "squash 92c68efc：将 glossary_feedback 与 item_dedup 归入 product/review/ 保持 deslop-please 增量归零（100→100）。"
+              "note": "squash 70a1206c：跨记录待办查重/改期提示、跨模式多日演进打包器与六套件离线评测门禁 quality_eval --strict 6/6。",
+              "ref": 990
             },
             {
               "kind": "pull",
-              "ref": 992,
-              "note": "squash 0f266cfe：三端版本锁步至 2.10.0（构建 26）与发行文档同步。"
+              "note": "squash 92c68efc：将 glossary_feedback 与 item_dedup 归入 product/review/ 保持 deslop-please 增量归零（100→100）。",
+              "ref": 991
+            },
+            {
+              "kind": "pull",
+              "note": "squash 0f266cfe：三端版本锁步至 2.10.0（构建 26）与发行文档同步。",
+              "ref": 992
             },
             {
               "kind": "release",
-              "ref": "v2.10.0",
-              "note": "GitHub Release v2.10.0 已上传 Apple 公证 Koe-2.10.0-macos-arm64.zip（Notary e43f45a3-3835-4597-b9f9-0d73f4601126）与签名 Koe-2.10.0-android-arm64.apk（Run 52591307184）。"
+              "note": "GitHub Release v2.10.0 已上传 Apple 公证 Koe-2.10.0-macos-arm64.zip（Notary e43f45a3-3835-4597-b9f9-0d73f4601126）与签名 Koe-2.10.0-android-arm64.apk（Run 52591307184）；iOS TestFlight Build 26（Delivery UUID d0c1ff22-78d7-4a7b-984e-7ffe5cded7c6）已自 Helios 上传。",
+              "ref": "v2.10.0"
             }
           ],
-          "next": "解锁 Helios 后运行 ./scripts/release-ios-testflight.sh 上传 iOS TestFlight Build 26，并按 #966、#968、#915 完成真机录音、倍速听感与实体硬件验收。"
+          "id": "tri-platform-playback-ux-intelligence-v2100",
+          "next": "v2.10.0（构建 26）三端正式分发均已完成；真实录音、倍速听感、锁屏媒体控制与实体硬件连接继续按 #966、#968、#915 推进真机验收。",
+          "status": "done",
+          "summary": "完成全端音频回听体验、日常交互齐平、术语自进化闭环、跨记录查重与多日演进引擎升级并发布 v2.10.0（构建 26，#992）：纯 Rust WAV/PCM16 波形提取与 16 槽有界缓存投射（#983，KOE_NO_WAVEFORM_PEAKS=1 可回退），将播放倍速（1.0x/1.25x/1.5x/2.0x）与稀疏时间轴防错位波形抑制收口至 Rust 快照权威（#989）；Apple（#986）与 Android（#987）升级可点可拖波形进度条、±15s 跳转、跨重启倍速恢复、iOS NowPlaying 倍速同步与 Android AudioTrack 倍速 + Notification.MediaStyle 锁屏通知；三端补齐标重点、说话人一键合并、带引文摘录、macOS 快捷键与问 AI 任选记录（#982/#984/#985）；打通术语纠错与热词自进化闭环（#988/#991）、跨记录待办查重/改期轻提示（KOE_NO_ITEM_DEDUP_HINTS=1 可回退）、跨模式多日演进打包器与六套件离线评测 quality_eval --strict 6/6（#990）、koe-accept.py v2 兼容修复（#981）及会议摘要逐句核实回听与录音豆引导对齐（#978/#979/#980）。GitHub Release v2.10.0 已上传 Apple 公证 Koe-2.10.0-macos-arm64.zip（Notary e43f45a3-3835-4597-b9f9-0d73f4601126，SHA-256 38b8f985...）与签名 Koe-2.10.0-android-arm64.apk（Run 52591307184），Karios 与 Helios 双机已安装运行公证版 2.10.0（26）；iOS TestFlight Build 26（com.semanticcraft.koe.ios 2.10.0 (26)，Koe-2.10.0-26-ios.ipa，SHA-256 1657ebc7...）已于 2026-12-30 自 Helios 上传至 App Store Connect（Delivery UUID d0c1ff22-78d7-4a7b-984e-7ffe5cded7c6）。",
+          "title": "三端波形回听与倍速权威、高频体验齐平、术语热词闭环、跨记录查重与 v2.10.0 发版（#978–#992）"
         },
         {
           "evidence": [
@@ -5628,8 +5725,8 @@
           "evidence": [
             {
               "kind": "release",
-              "ref": "v2.10.0",
-              "note": "v2.10.0（构建 26）已发布签名 Android APK（Koe-2.10.0-android-arm64.apk，Run 52591307184）；iOS TestFlight Build 26（App Store Connect App ID 6837671016）待 Helios 钥匙串解锁后执行 scripts/release-ios-testflight.sh 上传。物理真机录音、倍速回听与锁屏媒体控制按 #966、#968、#915 跟踪。"
+              "note": "v2.10.0（构建 26）已发布签名 Android APK（Koe-2.10.0-android-arm64.apk，Run 52591307184）并自 Helios 上传 iOS TestFlight Build 26（App Store Connect App ID 6837671016，Delivery UUID d0c1ff22-78d7-4a7b-984e-7ffe5cded7c6）。物理真机录音、倍速回听与锁屏媒体控制按 #966、#968、#915 跟踪。",
+              "ref": "v2.10.0"
             },
             {
               "kind": "release",
@@ -5678,9 +5775,9 @@
             }
           ],
           "id": "mobile-physical-device-acceptance",
-          "next": "基于最新 v2.10.0 正式包：在物理 Android 15/16 与 API 29–30 设备安装 Koe-2.10.0-android-arm64.apk（验证波形拖动、AudioTrack 倍速与 MediaStyle 锁屏通知），在 Helios 解锁后运行 ./scripts/release-ios-testflight.sh 上传 iOS TestFlight Build 26 并在物理 iPhone/iPad 验收，分别按 #966、#968 与 #915（配合 python3 scripts/koe-accept.py）推进硬件与体验验收。",
+          "next": "基于最新 v2.10.0（构建 26）正式包：在物理 Android 15/16 与 API 29–30 设备安装 Koe-2.10.0-android-arm64.apk，在物理 iPhone/iPad 经 TestFlight 安装 Build 26，继续按 #966、#968 与 #915（配合 python3 scripts/koe-accept.py）推进日常真实录音与实体硬件验收。",
           "status": "unverified",
-          "summary": "双端功能齐平代码、单测与模拟/仿真器 9 旅程 E2E 均已通过，最新公开版 v2.9.1（构建 25）已完成 Android RSA-4096 v2 签名 APK 发布（Koe-2.9.1-android-arm64.apk，含官方自适应与 Material You 单色图标）与 iOS TestFlight Build 25 分发（App Store Connect App ID 6837671016），物理移动设备硬件与真实录音体验保持独立验收（unverified）。iOS 侧（原 #775，归口 #915/#966/#968）待在物理 iPhone/iPad 验证 TestFlight Build 25 安装与 Keychain 升级保留、真实 soundcore Work（D3200）BLE 发现/实时录停/离线取回、杀进程后 CoreBluetooth willRestoreState 后台唤醒、锁屏与控制中心/AirPods 媒控按键、物理麦克风与 Apple 本机语音识别、iCloud Drive 文件同步以及真实外网模型调用；Android 侧（原 #777，归口 #915/#966/#968）待在物理 Android 15/16（16 KB 页大小，含 Pixel 11 Pro）与 API 29–30 设备验证 Koe-2.9.1-android-arm64.apk 安装与 GitHub 自更新、Android Keystore AES-256-GCM 凭据保留、实体 D3200 BLE 与前台通知栏暂停续录、物理麦克风/蓝牙路由与 AudioFocus 打断、真实 DocumentsUI 跨目录读写以及真实外网模型调用。",
+          "summary": "双端功能齐平代码、单测与模拟/仿真器 9 旅程 E2E 均已通过，最新公开版 v2.10.0（构建 26）已完成 Android RSA-4096 v2 签名 APK 发布（Koe-2.10.0-android-arm64.apk，含官方自适应与 Material You 单色图标）与 iOS TestFlight Build 26 上传（App Store Connect App ID 6837671016，Delivery UUID d0c1ff22-78d7-4a7b-984e-7ffe5cded7c6）；后续隔离库实机补验 #994/#995 已于 2026-12-31 结单，物理移动设备日常录音与实体硬件连接保持独立验收（unverified）。iOS 侧（原 #775，归口 #915/#966/#968）待在物理 iPhone/iPad 持续验证 TestFlight 升级与 Keychain 保留、真实 soundcore Work（D3200）BLE 发现/实时录停/离线取回、杀进程后 CoreBluetooth willRestoreState 后台唤醒、锁屏与控制中心/AirPods 媒控按键、物理麦克风与 Apple 本机语音识别、iCloud Drive 文件同步以及真实外网模型调用；Android 侧（原 #777，归口 #915/#966/#968）待在物理 Android 15/16（16 KB 页大小，含 Pixel 11 Pro）与 API 29–30 设备验证 Koe-2.10.0-android-arm64.apk 安装与 GitHub 自更新、Android Keystore AES-256-GCM 凭据保留、实体 D3200 BLE 与前台通知栏暂停续录、物理麦克风/蓝牙路由与 AudioFocus 打断、真实 DocumentsUI 跨目录读写以及真实外网模型调用。",
           "title": "移动端物理真机硬件验收与签装发行（iOS #775 / Android #777）"
         }
       ],
@@ -5911,7 +6008,9 @@
       915,
       964,
       966,
-      968
+      968,
+      994,
+      995
     ],
     "pulls": [
       589,
@@ -6173,7 +6272,11 @@
       989,
       990,
       991,
-      992
+      992,
+      993,
+      996,
+      997,
+      998
     ],
     "reviewed_pulls": [
       904,
