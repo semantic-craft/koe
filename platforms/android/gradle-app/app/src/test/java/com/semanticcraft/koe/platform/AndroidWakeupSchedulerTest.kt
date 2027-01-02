@@ -14,6 +14,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -26,6 +28,7 @@ class AndroidWakeupSchedulerTest {
     ) : HostBridgeClient {
         val nextDelayMs = AtomicLong(AndroidWakeupScheduler.WAIT_INDEFINITELY)
         val pollCount = AtomicInteger(0)
+        val delayQueries = AtomicInteger(0)
         val setWakeupCallCount = AtomicInteger(0)
         val wakeupCallback = AtomicReference<(() -> Unit)?>(null)
         val onPollHook = AtomicReference<((Long) -> Unit)?>(null)
@@ -90,7 +93,66 @@ class AndroidWakeupSchedulerTest {
             wakeupCallback.set(onWakeup)
             return true
         }
-        override fun sessionNextTimerDelayMs(handle: Long, nowEpochSec: Long): Long = nextDelayMs.get()
+        override fun sessionNextTimerDelayMs(handle: Long, nowEpochSec: Long): Long {
+            delayQueries.incrementAndGet()
+            return nextDelayMs.get()
+        }
+    }
+
+    @Test
+    fun wakeupQueriesRustOnlyWhenSchedulingNextWaitAndSkipsInactiveTicks() {
+        val bridge = WakeupRecordingBridgeClient()
+        val store = HostSessionStore("/tmp/koe-wakeup-queries", bridge)
+        val coordinator = AndroidHostCoordinator(
+            clockElapsedMs = { 100L },
+            callbackExecutor = Executor(Runnable::run),
+            wakeupDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            coordinator.bind(store)
+            coordinator.setForegroundActive(true)
+            val beforePoll = bridge.pollCount.get()
+            val beforeDelay = bridge.delayQueries.get()
+            bridge.fireRustWakeup()
+            assertEquals(beforePoll + 1, bridge.pollCount.get())
+            assertEquals(beforeDelay + 1, bridge.delayQueries.get())
+            coordinator.setForegroundActive(false)
+            bridge.fireRustWakeup()
+            assertEquals(beforePoll + 1, bridge.pollCount.get())
+            assertEquals(beforeDelay + 1, bridge.delayQueries.get())
+        } finally {
+            coordinator.shutdown()
+            store.shutdown()
+        }
+    }
+
+    @Test
+    fun tickEligibilityFailureSkipsOneWakeupButCancellationEndsTheLoop() {
+        var checks = 0
+        var ticks = 0
+        val scheduler = AndroidWakeupScheduler(
+            dispatcher = Dispatchers.Unconfined,
+            stateProvider = { WakeupScheduleState(true, false, false, -1L) },
+            canRunTickProvider = {
+                when (++checks) {
+                    1 -> error("cannot read eligibility")
+                    3 -> throw CancellationException()
+                    else -> true
+                }
+            },
+            onTick = { ticks++ },
+        )
+        scheduler.use {
+            it.start()
+            it.signalWakeup()
+            assertEquals(0, ticks)
+            it.signalWakeup()
+            assertEquals(1, ticks)
+            it.signalWakeup()
+            it.signalWakeup()
+            assertEquals(3, checks)
+            assertEquals(1, ticks)
+        }
     }
 
     @Test

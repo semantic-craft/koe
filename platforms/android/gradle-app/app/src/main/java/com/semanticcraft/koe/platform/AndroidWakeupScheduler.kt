@@ -31,7 +31,9 @@ class AndroidWakeupScheduler(
     private val stateProvider: () -> WakeupScheduleState,
     private val onTick: () -> Unit,
     private val onEnteringIdle: () -> Unit = {},
+    canRunTickProvider: (() -> Boolean)? = null,
 ) : AutoCloseable {
+    private val canRunTickProvider = canRunTickProvider ?: { readStateSafe().canRunTick }
     private val safeActiveIntervalMs = activeIntervalMs.coerceAtLeast(1L)
     private val lifecycleLock = Any()
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -88,8 +90,7 @@ class AndroidWakeupScheduler(
                 }
             }
             if (!scope.isActive || closed.get()) return
-            val afterWait = readStateSafe()
-            if (!afterWait.canRunTick) continue
+            if (!readCanRunTickSafe()) continue
             runTickSafe()
         }
     }
@@ -107,6 +108,16 @@ class AndroidWakeupScheduler(
                 streamingActive = false,
                 rustDelayMs = WAIT_INDEFINITELY,
             )
+        }
+
+    private fun readCanRunTickSafe(): Boolean =
+        try {
+            canRunTickProvider()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            KoeLogger.e("KoeHost", "wakeup_state", "tick eligibility query failed", error.javaClass.simpleName, error)
+            false
         }
 
     private fun runTickSafe() {

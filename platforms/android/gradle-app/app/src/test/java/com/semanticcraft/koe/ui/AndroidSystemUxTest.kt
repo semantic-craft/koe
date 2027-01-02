@@ -1,11 +1,21 @@
 package com.semanticcraft.koe.ui
 
+import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import com.semanticcraft.koe.core.*
+import com.semanticcraft.koe.ui.components.StableList
+import com.semanticcraft.koe.ui.leaves.WaveformSeek
 import com.semanticcraft.koe.ui.leaves.AndroidPlayerBar
+import com.semanticcraft.koe.ui.leaves.WorkspaceCaptureActions
 import com.semanticcraft.koe.ui.screens.*
 import com.semanticcraft.koe.ui.theme.KoeTheme
 import kotlinx.serialization.json.jsonPrimitive
@@ -130,6 +140,120 @@ class AndroidSystemUxTest {
         assertEquals(listOf("10500", "31500"), commands("seek").map { it["positionMs"]!!.jsonPrimitive.content })
         waveform.performSemanticsAction(SemanticsActions.SetProgress) { it(19_000f) }
         assertEquals("19000", commands("seek").last()["positionMs"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun waveformKeepsPreviewAndUsesLatestFinishCallbackAcrossPlaybackTicks() {
+        var position by mutableStateOf(0L)
+        var preview: Long? = null
+        val seeks = mutableListOf<Pair<Long, Long?>>()
+        val peaks = StableList(listOf(10, 50, 70))
+        ui.setContent {
+            val tick = position
+            KoeTheme {
+                WaveformSeek(
+                    peaks = peaks, position = tick, duration = 42_000L,
+                    onPreview = { preview = it },
+                    onFinish = { seeks.add(tick to preview) },
+                    modifier = Modifier.fillMaxWidth().testTag("wave"),
+                )
+            }
+        }
+        val wave = ui.onNodeWithTag("wave")
+        wave.performTouchInput {
+            down(center)
+            moveTo(Offset(width * 0.75f, centerY))
+        }
+        repeat(4) {
+            ui.mainClock.advanceTimeBy(250)
+            ui.runOnIdle { position += 250L }
+            ui.runOnIdle {
+                assertEquals(31_500L, preview)
+                assertTrue(seeks.isEmpty())
+            }
+        }
+        wave.performTouchInput { up() }
+        ui.runOnIdle {
+            assertEquals(listOf(1000L to 31_500L), seeks)
+            assertNull(preview)
+        }
+    }
+
+    @Test fun waveformDragSurvivesQuarterSecondTicksAndSeeksOnceOnRelease() {
+        val base = fixture
+        val playback = base.playback.copy(isPlaying = true,
+            asset = base.playback.asset!!.copy(waveformPeaks = List(80) { it + 1 }))
+        val store = store(base.copy(playback = playback))
+        ui.setContent { KoeTheme { AndroidPlayerBar(store) } }
+        val wave = ui.onNodeWithTag("player-seek")
+        wave.performTouchInput {
+            down(center)
+            moveTo(Offset(width * 0.75f, centerY))
+        }
+        for (tick in 1..4) {
+            ui.mainClock.advanceTimeBy(250)
+            ui.runOnIdle { store.slices.updatePlayback(playback.copy(positionMs = playback.positionMs + tick * 250L)) }
+            ui.onNodeWithTag("player-position-label").assertTextEquals("00:31 / 00:42")
+            assertTrue(commands("seek").isEmpty())
+        }
+        wave.performTouchInput { up() }
+        assertEquals(listOf("31500"), commands("seek").map { it["positionMs"]!!.jsonPrimitive.content })
+    }
+
+    @Test fun switchingRecordWithIdenticalWaveformCancelsPendingSeek() {
+        val base = fixture
+        val playback = base.playback.copy(asset = base.playback.asset!!.copy(waveformPeaks = listOf(1, 2, 3)))
+        val store = store(base.copy(playback = playback))
+        ui.setContent { KoeTheme { AndroidPlayerBar(store) } }
+        val wave = ui.onNodeWithTag("player-seek")
+        wave.performTouchInput { down(center) }
+        ui.onNodeWithTag("player-position-label").assertTextEquals("00:21 / 00:42")
+        ui.runOnIdle {
+            store.slices.reconcile(base.copy(detail = base.detail!!.copy(id = "next"),
+                playback = playback.copy(recordId = "next", positionMs = 0)), null)
+        }
+        ui.onNodeWithTag("player-position-label").assertTextEquals("00:00 / 00:42")
+        wave.performTouchInput { up() }
+        assertTrue(commands("seek").isEmpty())
+    }
+
+    @Test fun workspaceActionsIgnoreLevelAndDurationButRespondToPause() {
+        val capture = ActiveCaptureSnapshot(CaptureMode.MEETING, "recording", "mic", actions = listOf(CaptureAction.PAUSE))
+        val store = store(fixture.copy(activeCapture = capture))
+        ui.setContent { KoeTheme { WorkspaceCaptureActions(store, CaptureMode.MEETING) } }
+        ui.onNodeWithTag("workspace-capture-pause").assertExists()
+        val recomposer = ui.runOnIdle { Recomposer.runningRecomposers.value.single() }
+        val before = recomposer.changeCount
+        for (tick in 1..5) {
+            ui.runOnIdle { store.slices.updateMicrophoneProgress(capture.copy(durationMs = tick * 350L, level = tick * 0.1), null) }
+            ui.waitForIdle()
+        }
+        assertEquals(before, recomposer.changeCount)
+        ui.runOnIdle {
+            store.slices.updateMicrophoneProgress(capture.copy(phase = "paused", actions = listOf(CaptureAction.RESUME)), null)
+        }
+        ui.onNodeWithTag("workspace-capture-resume").assertExists()
+        assertTrue(recomposer.changeCount > before)
+    }
+
+    @Test fun loadedDetailDoesNotLookUpFallbackWhenOtherRecordsChange() {
+        val base = fixture
+        val store = store(base)
+        val id = requireNotNull(base.detail).id
+        ui.setContent { KoeTheme { RecordDetailScreen(store, id) } }
+        var reads = 0
+        val records = object : AbstractList<RecordSnapshot>() {
+            override val size = 1
+            override fun get(index: Int): RecordSnapshot {
+                reads++
+                return RecordSnapshot("other", "后台记录")
+            }
+        }
+        ui.runOnIdle {
+            store.slices.reconcile(base.copy(records = records), null)
+            reads = 0
+        }
+        ui.waitForIdle()
+        assertEquals(0, reads)
     }
 
     @Test fun draggingPreviewsBeforeDispatchingOneSeekOnRelease() {

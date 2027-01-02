@@ -16,6 +16,7 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -49,6 +50,7 @@ public final class KoeJniHostTest {
     testPendingExceptionPreserved();
     testPersistentWakeupThreadAttachment();
     testRealRuntimeSessionEndToEnd();
+    testReusableReceipts();
     testPlainSessionCreateAndDestroy();
     testWakeupCallbackAndNextTimerDelay();
     testNegativeLongInputsRejected();
@@ -891,6 +893,94 @@ public final class KoeJniHostTest {
         KoeNativeBridge.nativeSessionDestroy(handle);
       }
       deleteRecursively(tempDir);
+    }
+  }
+
+  private static void testReusableReceipts() throws IOException {
+    // Compare identical transitions in fresh sessions, including both generation slots.
+    long[][] legacy = captureAndPlay(false);
+    long[][] reused = captureAndPlay(true);
+    assertTrue(Arrays.deepEquals(legacy, reused), "Into receipts must match every legacy slot");
+  }
+
+  private static long[][] captureAndPlay(boolean into) throws IOException {
+    Path dir = Files.createTempDirectory("koe-jni-receipts-");
+    long handle = KoeNativeBridge.nativeSessionCreate(utf8(dir.toString()));
+    try {
+      assertTrue(handle > 0, "open receipt session");
+      long now = 1_800_020_000L;
+      String mic = extractJsonObject(dispatch(handle,
+          "{\"type\":\"start_microphone\",\"inputId\":\"mic\",\"clockNs\":1000000000}", now), "microphone");
+      String recId = extractJsonString(mic, "\"recordId\"\\s*:\\s*\"([^\"]+)\"");
+      String sesId = extractJsonString(mic, "\"sessionId\"\\s*:\\s*\"([^\"]+)\"");
+      dispatch(handle, "{\"type\":\"microphone_started\",\"recordId\":\"" + recId
+          + "\",\"sessionId\":\"" + sesId + "\",\"lane\":\"microphone\",\"sampleRate\":16000}", now);
+      byte[] record = utf8(recId);
+      byte[] session = utf8(sesId);
+      byte[] lane = utf8("microphone");
+      short[] pcm = new short[1600];
+      Arrays.fill(pcm, (short) 1200);
+      long[] chunk;
+      if (into) {
+        long before = KoeNativeBridge.nativeSessionGeneration(handle);
+        for (long[] invalid : new long[][] {null, new long[7]}) {
+          assertTrue(!KoeNativeBridge.nativeSessionIngestPcmInto(handle, record, session, lane,
+              0, 0, 1_000_000_000L, true, pcm, pcm.length, now, now, invalid), "invalid PCM output");
+          assertEquals(before, KoeNativeBridge.nativeSessionGeneration(handle), "PCM advanced without output");
+        }
+        chunk = new long[8];
+        Arrays.fill(chunk, -1);
+        assertTrue(KoeNativeBridge.nativeSessionIngestPcmInto(handle, record, session, lane,
+            0, 0, 1_000_000_000L, true, pcm, pcm.length, now, now, chunk), "write PCM receipt");
+      } else {
+        chunk = KoeNativeBridge.nativeSessionIngestPcm(handle, record, session, lane,
+            0, 0, 1_000_000_000L, true, pcm, pcm.length, now, now);
+      }
+      assertEquals(0L, chunk[6], "first PCM chunk must still be accepted");
+      assertEquals(1L, chunk[2], "only one sequence consumed");
+      long[] accepted = chunk.clone();
+      if (into) {
+        chunk[7] = 0;
+        assertTrue(KoeNativeBridge.nativeSessionIngestPcmInto(handle, record, session, lane,
+            1, 0, 0, false, pcm, pcm.length + 1, now, now, chunk), "write rejection");
+        assertTrue(Arrays.equals(chunk, new long[] {0, 0, 0, 0, 0, 0, 2, 1}), "clear every PCM slot");
+      }
+
+      dispatch(handle, "{\"type\":\"stop_microphone\"}", now + 1);
+      dispatch(handle, "{\"type\":\"microphone_stopped\",\"recordId\":\"" + recId
+          + "\",\"sessionId\":\"" + sesId + "\",\"lane\":\"microphone\",\"sequence\":1,\"epoch\":0}", now + 1);
+      now += 2;
+      String playing = dispatch(handle, "{\"type\":\"playback\",\"isPlaying\":true}", now);
+      long request = Long.parseLong(extractJsonString(
+          extractJsonObject(playing, "playback"), "\"requestId\"\\s*:\\s*([0-9]+)"));
+      long[] progress;
+      if (into) {
+        long before = KoeNativeBridge.nativeSessionGeneration(handle);
+        for (long[] invalid : new long[][] {null, new long[6]}) {
+          assertTrue(!KoeNativeBridge.nativeSessionReportPlaybackProgressInto(
+              handle, record, request, 45, true, now, now, invalid), "invalid playback output");
+          assertEquals(before, KoeNativeBridge.nativeSessionGeneration(handle), "playback advanced without output");
+        }
+        progress = new long[7];
+        Arrays.fill(progress, -1);
+        assertTrue(KoeNativeBridge.nativeSessionReportPlaybackProgressInto(
+            handle, record, request, 45, true, now, now, progress), "write playback receipt");
+      } else {
+        progress = KoeNativeBridge.nativeSessionReportPlaybackProgress(
+            handle, record, request, 45, true, now, now);
+      }
+      assertEquals(1L, progress[5], "playback must apply");
+      long[] applied = progress.clone();
+      if (into) {
+        progress[6] = 1;
+        assertTrue(KoeNativeBridge.nativeSessionReportPlaybackProgressInto(
+            handle, utf8(recId + "\0"), request, 50, true, now, now, progress), "write invalid ID receipt");
+        assertTrue(Arrays.equals(progress, new long[7]), "clear every playback slot");
+      }
+      return new long[][] {accepted, applied};
+    } finally {
+      if (handle != 0) KoeNativeBridge.nativeSessionDestroy(handle);
+      deleteRecursively(dir);
     }
   }
 

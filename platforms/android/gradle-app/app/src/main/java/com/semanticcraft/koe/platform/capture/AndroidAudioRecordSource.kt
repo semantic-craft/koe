@@ -219,7 +219,7 @@ class AndroidAudioRecordSource(
                 val capturedStartNs = maxOf(candidateStartNs, minNextStartNs)
                 minNextStartNs = capturedStartNs + chunkDurationNs
                 totalFramesRead += readCount.toLong()
-                onChunk(CapturedPcm(buffer.copyOf(readCount), capturedStartNs))
+                onChunk(CapturedPcm(buffer, capturedStartNs, readCount))
 
                 val aheadMs = (minNextStartNs - SystemClock.elapsedRealtimeNanos()) / 1_000_000L
                 if (aheadMs > PACE_TOLERANCE_MS && !stopFlag.get()) {

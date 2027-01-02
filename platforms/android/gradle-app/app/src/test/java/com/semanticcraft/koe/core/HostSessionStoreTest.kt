@@ -1,5 +1,6 @@
 package com.semanticcraft.koe.core
 
+import com.semanticcraft.koe.KoeApplication
 import com.semanticcraft.koe.ui.KoeComposeUiTest.FakeUiBridgeClient
 import java.io.File
 import java.nio.ByteBuffer
@@ -21,6 +22,56 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HostSessionStoreTest {
+    @Test fun durationPreservesAsciiPaddingAndUnboundedMinutes() {
+        for (ms in listOf(Long.MIN_VALUE, -1L, 0L, 9_999L, 60_000L, 5_999_999L, 6_000_000L, Long.MAX_VALUE)) {
+            val seconds = ms.coerceAtLeast(0L) / 1000
+            assertEquals(String.format(java.util.Locale.US, "%02d:%02d", seconds / 60, seconds % 60), TimeLabel.duration(ms))
+        }
+    }
+
+    @Test fun meetingProgressScansEachLiveTranscriptOnceAndRefreshesOnReplacement() {
+        var reads = 0
+        fun meeting(generation: Long, endMs: Long): HostSnapshot {
+            val lines = object : AbstractList<SegmentSnapshot>() {
+                override val size = 3
+                override fun get(index: Int): SegmentSnapshot {
+                    reads++
+                    return SegmentSnapshot("S$index", "原文", endMs = if (index == 1) endMs else 10L)
+                }
+            }
+            return HostSnapshot(
+                generation = generation,
+                microphone = MicrophoneSnapshot("r", "s", "mic", "input", lanes = mapOf("mic" to CaptureLaneSnapshot())),
+                activeCapture = ActiveCaptureSnapshot(CaptureMode.MEETING, "recording", "mic"),
+                workspaces = ModeWorkspacesSnapshot(liveMinutes = LiveMinutesWorkspaceSnapshot(
+                    isActive = true, activeRecordId = "r", selectedRecordId = "r",
+                    coverage = MeetingCoverageSnapshot(), segments = lines,
+                )),
+            )
+        }
+        var snapshot = meeting(1L, 320L)
+        val bridge = object : HostBridgeClient by FakeUiBridgeClient() {
+            override fun sessionIngestPcm(
+                handle: Long, recordId: String, sessionId: String, lane: String, sequence: Long, epoch: Long,
+                capturedStartNs: Long?, samples: ShortArray, sampleCount: Int, lastProjectedNowSec: Long, nowEpochSec: Long,
+            ) = PcmIngestReceipt(sequence + 1, sequence, sequence + 1, 1000 + sequence * 64, nowEpochSec,
+                0.5, PcmIngestStatus.ACCEPTED, false)
+        }
+        val store = HostSessionStore("/tmp/koe-meeting", bridge = bridge, snapshotDecoder = { snapshot })
+        fun tick() = store.ingestMicrophonePcm("r", "s", "mic", store.currentGeneration, 0L, null, shortArrayOf(1))
+        reads = 0
+        repeat(4) { tick() }
+        assertEquals(320L, store.liveMinutesCoverage.value?.transcribedDurationMs)
+        assertEquals(3, reads)
+        assertEquals(1256L, store.currentMicrophone()?.lanes?.get("mic")?.durationMs)
+        snapshot = meeting(6L, 790L)
+        store.refreshSnapshot()
+        reads = 0
+        repeat(3) { tick() }
+        assertEquals(790L, store.liveMinutesCoverage.value?.transcribedDurationMs)
+        assertEquals(3, reads)
+    }
+
     private fun FakeHostBridgeClient(
         snapshotJson: String? = null,
         outboundBleBytes: ByteArray = ByteArray(0),
@@ -31,6 +82,91 @@ class HostSessionStoreTest {
     private fun loadRichAndroidSnapshot(): String {
         val stream = checkNotNull(javaClass.classLoader?.getResourceAsStream("android-rich-snapshot.json"))
         return stream.use { String(it.readBytes(), StandardCharsets.UTF_8) }
+    }
+
+    @Test
+    fun launchDecodesOnlyTheMetadataResponse() {
+        val json = loadRichAndroidSnapshot()
+        var snapshots = 0
+        var decodes = 0
+        val bridge = FakeUiBridgeClient(snapshotJsonOverride = {
+            snapshots++
+            json
+        })
+        bridge.dispatchHandler = { _, _ -> json }
+        val store = HostSessionStore(
+            "/tmp/koe-launch", bridge, autoOpen = false,
+            snapshotDecoder = {
+                decodes++
+                HostJson.json.decodeFromString(HostSnapshot.serializer(), it)
+            },
+        )
+        val mutations = mutableListOf<Long>()
+        store.onStateMutated = { mutations.add(store.currentGeneration) }
+
+        KoeApplication.openLaunchSession(store)
+
+        assertEquals("sync_app_metadata", bridge.dispatchedCommands.single()["type"]?.jsonPrimitive?.content)
+        assertEquals(0, snapshots)
+        assertEquals(1, decodes)
+        assertEquals(listOf(42L), mutations)
+        assertEquals("sync_app_metadata", store.recentTraceEntries().single().name)
+    }
+
+    @Test
+    fun initialEventRefreshesOnceWhenResponseIsMissingMalformedOrStale() {
+        val json = loadRichAndroidSnapshot()
+        val stale = json.replace("\"generation\": 42,", "\"generation\": 40,")
+        for (response in listOf(null, "{", stale)) {
+            val refreshTimes = mutableListOf<Long>()
+            val fake = FakeUiBridgeClient()
+            fake.dispatchHandler = { _, now ->
+                assertEquals(123L, now)
+                response
+            }
+            val bridge = object : HostBridgeClient by fake {
+                override fun sessionSnapshotJson(handle: Long, nowEpochSec: Long): String {
+                    refreshTimes.add(nowEpochSec)
+                    return json
+                }
+            }
+            val store = HostSessionStore("/tmp/koe-launch", bridge, autoOpen = false)
+            assertTrue(store.openSession(refreshInitialSnapshot = false))
+            if (response == stale) {
+                assertTrue(store.applySnapshotJson(json.replace("\"generation\": 42,", "\"generation\": 41,")))
+            }
+            val mutations = mutableListOf<Long>()
+            store.onStateMutated = { mutations.add(store.currentGeneration) }
+            store.sendInitialEventOrRefreshSync(HostAdapterEvent.SyncAppMetadata("1", "2"), 123L)
+
+            assertEquals(1, fake.dispatchedCommands.size)
+            assertEquals(listOf(123L), refreshTimes)
+            assertEquals(42L, store.currentGeneration)
+            assertEquals(listOf(42L), mutations)
+        }
+    }
+
+    @Test
+    fun failedLaunchPreservesOpenErrorAndSkipsMetadata() {
+        for (abiMismatch in listOf(true, false)) {
+            val fake = FakeUiBridgeClient(snapshotJsonOverride = { error("unexpected snapshot") })
+            val bridge = object : HostBridgeClient by fake {
+                override fun apiVersion() = if (abiMismatch) -1 else HostSessionStore.EXPECTED_ABI_VERSION
+                override fun sessionCreate(directory: String) = 0L
+            }
+            val store = HostSessionStore("/tmp/koe-launch", bridge, autoOpen = false)
+            var mutations = 0
+            store.onStateMutated = { mutations++ }
+            KoeApplication.openLaunchSession(store)
+
+            assertEquals(0L, store.handle)
+            assertTrue(fake.dispatchedCommands.isEmpty())
+            assertEquals(0, mutations)
+            assertEquals(
+                if (abiMismatch) "应用与数据引擎版本不一致，请重新构建应用。" else "无法打开工作区，请检查文件夹的访问权限。",
+                store.nativeError,
+            )
+        }
     }
 
     @Test

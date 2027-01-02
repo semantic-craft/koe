@@ -154,6 +154,20 @@ class AndroidCaptureCoordinatorTest {
     }
 
     @Test
+    fun shortReadAfterSlotWrapSendsOnlyValidSamplesToBridge() {
+        val h = createHarness(synchronousGrant = true)
+        h.store.startCapture(CaptureMode.QUICK_NOTE, stayOnPage = true)
+        val scratch = ShortArray(1024)
+        repeat(65) { index ->
+            val count = if (index < 64) scratch.size else 17
+            h.source.onChunkCallback!!.invoke(CapturedPcm(scratch, 1_000_000_000L + index * 64_000_000L, count))
+            h.hostCoordinator.tickOnce()
+        }
+        assertEquals(65, h.bridge.ingestedChunks.size)
+        assertEquals(17, h.bridge.ingestedChunks.last().sampleCount)
+    }
+
+    @Test
     fun fullLifecycleStartingRecordingPauseResumeStopAndForegroundTransitions() {
         val h = createHarness()
 

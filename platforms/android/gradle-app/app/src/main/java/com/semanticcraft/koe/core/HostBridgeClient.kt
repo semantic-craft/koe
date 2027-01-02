@@ -95,6 +95,27 @@ internal fun unpackPlaybackReceipt(values: LongArray?, nowEpochSec: Long): Playb
 }
 
 class JniHostBridgeClient : HostBridgeClient {
+    private class CachedUtf8(val key: String, val bytes: ByteArray)
+
+    private class Utf8Slot {
+        @Volatile private var cached: CachedUtf8? = null
+
+        fun encode(key: String): ByteArray {
+            if (key.length > 256) return key.toByteArray(StandardCharsets.UTF_8)
+            val current = cached
+            if (current != null && current.key == key) return current.bytes
+            val bytes = key.toByteArray(StandardCharsets.UTF_8)
+            cached = CachedUtf8(key, bytes)
+            return bytes
+        }
+    }
+
+    private val recordIds = Utf8Slot()
+    private val sessionIds = Utf8Slot()
+    private val lanes = Utf8Slot()
+    private val pcmReceipts = ThreadLocal.withInitial { LongArray(8) }
+    private val playbackReceipts = ThreadLocal.withInitial { LongArray(7) }
+
     override fun apiVersion(): Int {
         ensureLibrariesLoaded()
         return KoeNativeBridge.nativeApiVersion()
@@ -168,11 +189,12 @@ class JniHostBridgeClient : HostBridgeClient {
         nowEpochSec: Long,
     ): PcmIngestReceipt {
         ensureLibrariesLoaded()
-        val raw = KoeNativeBridge.nativeSessionIngestPcm(
+        val raw = pcmReceipts.get()
+        val written = KoeNativeBridge.nativeSessionIngestPcmInto(
             handle,
-            recordId.toByteArray(StandardCharsets.UTF_8),
-            sessionId.toByteArray(StandardCharsets.UTF_8),
-            lane.toByteArray(StandardCharsets.UTF_8),
+            recordIds.encode(recordId),
+            sessionIds.encode(sessionId),
+            lanes.encode(lane),
             sequence,
             epoch,
             capturedStartNs ?: 0L,
@@ -181,8 +203,9 @@ class JniHostBridgeClient : HostBridgeClient {
             sampleCount,
             lastProjectedNowSec,
             nowEpochSec,
+            raw,
         )
-        return unpackPcmReceipt(raw, nowEpochSec)
+        return unpackPcmReceipt(if (written) raw else null, nowEpochSec)
     }
 
     override fun sessionReportPlaybackProgress(
@@ -195,16 +218,18 @@ class JniHostBridgeClient : HostBridgeClient {
         nowEpochSec: Long,
     ): PlaybackProgressReceipt {
         ensureLibrariesLoaded()
-        val raw = KoeNativeBridge.nativeSessionReportPlaybackProgress(
+        val raw = playbackReceipts.get()
+        val written = KoeNativeBridge.nativeSessionReportPlaybackProgressInto(
             handle,
-            recordId.toByteArray(StandardCharsets.UTF_8),
+            recordIds.encode(recordId),
             requestId,
             positionMs,
             isPlaying,
             lastProjectedNowSec,
             nowEpochSec,
+            raw,
         )
-        return unpackPlaybackReceipt(raw, nowEpochSec)
+        return unpackPlaybackReceipt(if (written) raw else null, nowEpochSec)
     }
 
     override fun sessionDrainBleTx(handle: Long): ByteArray? {

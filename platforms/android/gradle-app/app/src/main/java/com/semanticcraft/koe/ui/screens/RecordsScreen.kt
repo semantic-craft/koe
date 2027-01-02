@@ -69,10 +69,14 @@ import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 private const val SEARCH_DEBOUNCE_MS = 180L
 private const val MAX_SEARCH_QUERY_CHARS = 256
+
+private data class RecordsNavigation(val savingRecordId: String?, val trashCount: Int)
 
 private val stringListSaver = listSaver<List<String>, String>(
     save = { it },
@@ -91,8 +95,14 @@ fun RecordsScreen(
     val records = recordsSlice.records
     val activeWindow = recordsSlice.recordWindow
     val activeSearch = recordsSlice.recordSearch
-    val navigation by store.navigation.collectAsStateWithLifecycle()
-    val trashRecords by store.trashRecords.collectAsStateWithLifecycle()
+    val navigationStates = remember(store) {
+        store.navigation.map { RecordsNavigation(it.savingRecordId, it.trashCount) }.distinctUntilChanged()
+    }
+    val navigation by navigationStates.collectAsStateWithLifecycle(
+        initialValue = remember(store) {
+            store.navigation.value.let { RecordsNavigation(it.savingRecordId, it.trashCount) }
+        },
+    )
     val colors = KoeTheme.colors
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -205,7 +215,9 @@ fun RecordsScreen(
         if (nextIds != selectedIds) selectedIds = nextIds
     }
 
-    val exportableRecords = if (isSearchActive) filteredHits.map { it.record } else filteredRecords
+    val exportableRecords = remember(isSearchActive, filteredHits, filteredRecords) {
+        if (isSearchActive) filteredHits.map { it.record } else filteredRecords
+    }
     val countLabel = when {
         searchPending -> "正在搜索全历史…"
         isSearchActive -> {
@@ -486,6 +498,7 @@ fun RecordsScreen(
     }
 
     if (showTrashSheet) {
+        val trashRecords by store.trashRecords.collectAsStateWithLifecycle()
         TrashSheet(
             trashRecords = StableList(trashRecords),
             onRestore = { id -> store.send(HostCommand.RestoreRecord(id)) },

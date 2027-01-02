@@ -28,6 +28,31 @@ class KoeLoggerTest {
     }
 
     @Test
+    fun singleLineAndMixedLineEndingsPreserveExactSpacesAndRedaction() {
+        val raw = "a\r\nb\nc\rd\t\t\r\r\ne Bearer abc.def sk-test token=hidden"
+        val single = "a b c d    e Bearer abc.def sk-test token=hidden"
+        val expected = "a b c d    e Bearer [REDACTED] [REDACTED] token=[REDACTED]"
+        assertEquals(expected, KoeLogger.redact(raw))
+        assertEquals(expected, KoeLogger.redact(single))
+    }
+
+    @Test
+    fun pendingErrorEmitsTheAlreadySanitizedDetailWithoutReadingThrowableAgain() {
+        var reads = 0
+        val failure = object : Exception() {
+            override val message: String get() = "failure " + (++reads) + " token=hidden"
+        }
+        val pending = KoeLogger.PendingError("test", "emit", "bad\r\ninput", "password=hidden", failure)
+        val readsBeforeEmit = reads
+        pending.emit()
+        val entry = KoeLogger.recentEntries().single()
+        assertEquals(readsBeforeEmit, reads)
+        assertEquals(pending.detail, entry.message)
+        assertFalse(entry.message.contains("hidden"))
+        assertEquals("password=[REDACTED]", entry.errorCode)
+    }
+
+    @Test
     fun redactScrubsSecretsAndCapsLength() {
         val raw = "auth=Bearer tok_abc.99 key=sk-secret123456 apiKey=xyz " +
             "\"deepseekApiKey\":\"ds_secret_88\" token: tok_val secret=\"s3cr3t\" password='hunter2'"

@@ -89,6 +89,7 @@ class AndroidHostCoordinator(
             activeIntervalMs = tickIntervalMs,
             dispatcher = wakeupDispatcher,
             stateProvider = ::currentWakeupState,
+            canRunTickProvider = ::canRunWakeupTick,
             onTick = ::tickOnce,
             onEnteringIdle = ::resetTickClock,
         )
@@ -249,6 +250,27 @@ class AndroidHostCoordinator(
         synchronized(lock) { lastTickMs = null }
     }
 
+    private fun canRunWakeupTick(): Boolean {
+        val store = synchronized(lock) {
+            val current = boundStore ?: return false
+            if (isShutdown) return false
+            if (foregroundActive || keepAwake) return true
+            current
+        }
+        return store.isStreaming()
+    }
+
+    private fun HostSessionStore.isStreaming(): Boolean {
+        val mic = currentMicrophone()
+        val device = this.device.value
+        return (mic != null && mic.phase != "paused") ||
+            playback.value.isPlaying ||
+            device.recording ||
+            device.busy ||
+            device.stopping ||
+            (device.transferPhase != "idle" && device.transferPhase.isNotEmpty())
+    }
+
     private fun currentWakeupState(): WakeupScheduleState {
         val (store, fg, awake) = synchronized(lock) {
             if (isShutdown) {
@@ -265,14 +287,7 @@ class AndroidHostCoordinator(
                 rustDelayMs = AndroidWakeupScheduler.WAIT_INDEFINITELY,
             )
         }
-        val mic = store.currentMicrophone()
-        val device = store.device.value
-        val streaming = (mic != null && mic.phase != "paused") ||
-            store.playback.value.isPlaying ||
-            device.recording ||
-            device.busy ||
-            device.stopping ||
-            (device.transferPhase != "idle" && device.transferPhase.isNotEmpty())
+        val streaming = store.isStreaming()
         val rustDelay = if (streaming || fg || awake) {
             store.nextTimerDelayMs()
         } else {

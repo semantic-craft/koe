@@ -29,7 +29,10 @@ object TimeLabel {
         val safeMs = ms.coerceAtLeast(0L)
         val minutes = safeMs / 60_000L
         val seconds = (safeMs / 1_000L) % 60L
-        return String.format(Locale.US, "%02d:%02d", minutes, seconds)
+        val tens = '0' + (seconds / 10).toInt()
+        val ones = '0' + (seconds % 10).toInt()
+        if (minutes >= 100L) return "$minutes:$tens$ones"
+        return String(charArrayOf('0' + minutes.toInt() / 10, '0' + minutes.toInt() % 10, ':', tens, ones))
     }
 
     fun date(seconds: Long, zoneId: ZoneId = ZoneId.systemDefault()): String =
@@ -431,6 +434,11 @@ data class RecordDetailSnapshot(
     val completedCloudChunks: Int = 0,
     val retryEngineHint: String? = null,
 ) {
+    internal val segmentIndex by lazy { TranscriptSegmentIndex(segments) }
+
+    internal fun firstSegmentByGlobalId(id: String?): SegmentSnapshot? =
+        id?.let { segmentIndex.firstSegmentByGlobalId(it) }
+
     val modeLabel: String
         get() = (CaptureMode.fromRaw(mode ?: "quick_note") ?: CaptureMode.QUICK_NOTE).title
 }
@@ -608,6 +616,7 @@ data class HostSnapshot(
         durationMs: Long,
         level: Double,
         sampleCount: Int,
+        precomputedMaxSegmentEndMs: Long? = null,
     ): HostSnapshot {
         val nextMicrophone = microphone?.updatingProgress(
             lane = lane,
@@ -633,7 +642,7 @@ data class HostSnapshot(
             liveMinutes.activeRecordId == nextMicrophone?.recordId
         ) {
             val nextAudioDurationMs = maxOf(coverage.audioDurationMs, durationMs)
-            val maxEndMs = liveMinutes.segments.maxOfOrNull { it.endMs } ?: 0L
+            val maxEndMs = precomputedMaxSegmentEndMs ?: liveMinutes.segments.maxOfOrNull { it.endMs } ?: 0L
             val nextTranscribedMs: Long
             val nextTranscriptPercent: Int
             if (nextAudioDurationMs > 0L) {

@@ -35,6 +35,26 @@ class MeetingExcerptTest {
         )
     }
 
+    @Test fun repeatedExcerptsOnlyReadCitedLinesAndRejectDuplicateViewIds() {
+        var reads = 0
+        val lines = object : AbstractList<SegmentSnapshot>() {
+            override val size = detail.segments.size
+            override fun get(index: Int): SegmentSnapshot {
+                reads++
+                return detail.segments[index]
+            }
+        }
+        val record = detail.copy(segments = lines)
+        val expected = detail.excerpt("结论", listOf("B"))
+        assertEquals(expected, record.excerpt("结论", listOf("B")))
+        reads = 0
+        assertEquals(expected, record.excerpt("结论", listOf("B", "B")))
+        assertEquals(1, reads)
+        val ambiguous = record.copy(segments = lines + lines[1])
+        assertNull(ambiguous.excerpt("结论", listOf("B")))
+        assertEquals(detail.excerpt("结论", listOf("C")), ambiguous.excerpt("结论", listOf("C")))
+    }
+
     @Test fun staleEmptyAndUnresolvedClaimsCannotBeCopied() {
         assertNull(detail.copy(minutesStale = true).excerpt("结论", listOf("A")))
         assertNull(detail.excerpt("", listOf("A")))

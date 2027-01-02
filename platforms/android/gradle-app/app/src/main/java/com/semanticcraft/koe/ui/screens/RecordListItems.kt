@@ -18,6 +18,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,6 +37,7 @@ import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
 import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
+import java.time.ZoneId
 
 @Composable
 internal fun RecordRowCard(
@@ -79,7 +81,9 @@ internal fun RecordRowCard(
                 }
             }
 
-            recordPreview(record.summaryPreview, record.preview)?.let { preview ->
+            remember(record.summaryPreview, record.preview) {
+                recordPreview(record.summaryPreview, record.preview)
+            }?.let { preview ->
                 Text(
                     text = preview,
                     color = colors.textSecondary,
@@ -267,11 +271,15 @@ internal fun recordPreview(summary: String?, transcript: String?): String? {
     return "原话：$sentence"
 }
 
+@Composable
 private fun recordMetadataLine(record: RecordSnapshot): String {
-    val durationLabel = if (record.durationMs > 0L) {
-        TimeLabel.duration(record.durationMs)
-    } else {
-        "${record.segmentCount} 段"
+    val zone = ZoneId.systemDefault()
+    return remember(record, zone) {
+        val durationLabel = if (record.durationMs > 0L) {
+            TimeLabel.duration(record.durationMs)
+        } else {
+            "${record.segmentCount} 段"
+        }
+        "${TimeLabel.date(record.createdAtEpochSec, zone)} · $durationLabel · ${record.status}"
     }
-    return "${TimeLabel.date(record.createdAtEpochSec)} · $durationLabel · ${record.status}"
 }

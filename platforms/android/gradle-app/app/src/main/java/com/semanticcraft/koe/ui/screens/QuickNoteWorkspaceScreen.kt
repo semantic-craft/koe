@@ -80,9 +80,14 @@ internal fun QuickNoteWorkspaceScreen(
     }
     var selection by remember(filter) { mutableStateOf<Set<String>?>(null) }
     var assignIds by remember(filter) { mutableStateOf<List<String>?>(null) }
-    val cards = workspace.filteredCards(filter)
-    val inspected = workspace.resolvedSelectedCard(filter)
-    val selectedIds = cards.map { it.id }.filter { selection?.contains(it) == true }
+    val cards = remember(workspace.cards, filter) { workspace.filteredCards(filter) }
+    val inspected = remember(cards, workspace.selectedRecordId) {
+        workspace.selectedRecordId?.let { id -> cards.firstOrNull { it.id == id } } ?: cards.firstOrNull()
+    }
+    val selectedIds = remember(cards, selection) {
+        val ids = selection
+        if (ids.isNullOrEmpty()) emptyList() else cards.mapNotNull { it.id.takeIf(ids::contains) }
+    }
     LaunchedEffect(workspace.projects) {
         val project = filter as? QuickNoteFilterSelection.Project
         if (project != null && workspace.projects.none { it.name == project.name }) filter = QuickNoteFilterSelection.All

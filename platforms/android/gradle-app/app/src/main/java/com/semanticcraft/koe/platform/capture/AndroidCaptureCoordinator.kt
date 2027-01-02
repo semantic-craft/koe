@@ -184,6 +184,7 @@ class AndroidCaptureCoordinator(
                 epoch = target.identity.epoch,
                 capturedStartNs = block.pcm.capturedStartNs,
                 samples = block.pcm.samples,
+                sampleCount = block.pcm.sampleCount,
             )
             if (receipt.generation > highestGeneration) highestGeneration = receipt.generation
             onGeneration(receipt.generation)

@@ -13,6 +13,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,19 +51,20 @@ internal fun LiveMinutesWorkspaceScreen(
     val hasFinal = workspace.finalSections.isNotEmpty()
     var showFinal by rememberSaveable(recordId, hasFinal) { mutableStateOf(hasFinal) }
     val sections = if (showFinal) workspace.finalSections else workspace.liveSections
+    val keyedSections = remember(sections) { SummarySectionItem.keyed(sections) }
     val minutes: LazyListScope.() -> Unit = {
-        item {
+        item(contentType = "header") {
             WorkspaceHeader(store, CaptureMode.MEETING, title, workspace.sourceLabel, workspace.phaseBadgeLabel,
                 workspace.isActive, workspace.canStart, onOpenCaptureSource)
         }
         workspace.error?.takeIf { it.isNotBlank() }?.let { error ->
-            item {
+            item(contentType = "error") {
                 KoeCard(borderColor = colors.danger.copy(alpha = 0.4f)) {
                     Text(error, color = colors.danger, fontSize = KoeFontSizes.sm)
                 }
             }
         }
-        if (!workspace.configured) item {
+        if (!workspace.configured) item(contentType = "configuration") {
             KoeCard {
                 WorkspaceTitle("未配置模型")
                 Text(
@@ -73,26 +75,26 @@ internal fun LiveMinutesWorkspaceScreen(
                 KoePrimaryButton("配置模型", onOpenSettings)
             }
         }
-        item {
+        item(contentType = "coverage") {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 WorkspaceTitle("实时覆盖率")
                 KoeInfoTip("覆盖率", "转写覆盖率按已转写的录音时长计算，纪要覆盖率按已引用的原文段落计算。会后整理会生成终版纪要。")
             }
             AndroidLiveMinutesCoverageSlot(store)
         }
-        item {
+        item(contentType = "section-filter") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 KoeFilterChip("实时纪要草稿", !showFinal, { showFinal = false })
                 if (hasFinal) KoeFilterChip("终版纪要", showFinal, { showFinal = true })
             }
         }
-        if (workspace.minutesStale && workspace.canSummarize && recordId != null) item {
+        if (workspace.minutesStale && workspace.canSummarize && recordId != null) item(contentType = "refresh") {
             KoeCard {
                 Text("原文已有更新，纪要需要重新生成。", color = colors.textSecondary, fontSize = KoeFontSizes.sm)
                 KoePrimaryButton("重新生成", { store.send(HostCommand.Summarize(recordId)) })
             }
         }
-        items(SummarySectionItem.keyed(sections), key = { it.id }) { keyed ->
+        items(keyedSections, key = { it.id }, contentType = { "summary" }) { keyed ->
             val section = keyed.section
             KoeCard {
                 WorkspaceTitle(section.title)
@@ -100,32 +102,32 @@ internal fun LiveMinutesWorkspaceScreen(
                 WorkspaceSources(StableList(section.sources), onOpenSource, "minutes")
             }
         }
-        if (sections.isEmpty()) item {
+        if (sections.isEmpty()) item(contentType = "empty-summary") {
             KoeEmptyState(Icons.Outlined.GraphicEq, "暂无实时纪要", "开始会议后，可在这里查看议题与待办。")
         }
     }
     val transcript: LazyListScope.() -> Unit = {
-        item { WorkspaceTitle("实时原文") }
-        items(workspace.segments, key = { "segment-" + it.id }) { TranscriptSegment(it) }
-        items(workspace.drafts) { draft ->
+        item(contentType = "title") { WorkspaceTitle("实时原文") }
+        items(workspace.segments, key = { "segment-" + it.id }, contentType = { "segment" }) { TranscriptSegment(it) }
+        items(workspace.drafts, contentType = { "draft" }) { draft ->
             KoeCard {
                 KoeBadge("识别中", tint = colors.brand)
                 Text(draft, color = colors.textPrimary, fontSize = KoeFontSizes.sm)
             }
         }
-        if (workspace.segments.isEmpty() && workspace.drafts.isEmpty()) item {
+        if (workspace.segments.isEmpty() && workspace.drafts.isEmpty()) item(contentType = "empty-transcript") {
             Text("暂无会议原文", color = colors.textMuted, fontSize = KoeFontSizes.sm)
         }
     }
     val actions: LazyListScope.() -> Unit = {
-        if (workspace.actionItems.isNotEmpty()) item { WorkspaceTitle("行动项审核") }
-        items(workspace.actionItems, key = { "action-" + it.id }) { WorkspaceReviewRow(store, it, onOpenSource) }
+        if (workspace.actionItems.isNotEmpty()) item(contentType = "title") { WorkspaceTitle("行动项审核") }
+        items(workspace.actionItems, key = { "action-" + it.id }, contentType = { "action" }) { WorkspaceReviewRow(store, it, onOpenSource) }
         if (recordId != null) {
-            item { KoePrimaryButton("打开详情", { onSelectRecord(recordId) }, isPrimary = false) }
-            item { WorkspaceExport(store, recordId, null, "$title.md", "导出会议 Markdown", "meeting-export-button") }
+            item(contentType = "open-detail") { KoePrimaryButton("打开详情", { onSelectRecord(recordId) }, isPrimary = false) }
+            item(contentType = "export") { WorkspaceExport(store, recordId, null, "$title.md", "导出会议 Markdown", "meeting-export-button") }
         }
-        if (workspace.pastMeetings.isNotEmpty()) item { WorkspaceTitle("往期会议") }
-        items(workspace.pastMeetings, key = { "meeting-" + it.id }) { meeting ->
+        if (workspace.pastMeetings.isNotEmpty()) item(contentType = "title") { WorkspaceTitle("往期会议") }
+        items(workspace.pastMeetings, key = { "meeting-" + it.id }, contentType = { "meeting" }) { meeting ->
             KoeCard(Modifier.clickable(enabled = !workspace.isActive) {
                 store.send(HostCommand.SelectLiveMinutesRecord(meeting.id))
             }) {

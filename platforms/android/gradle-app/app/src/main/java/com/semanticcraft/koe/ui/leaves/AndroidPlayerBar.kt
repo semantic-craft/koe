@@ -1,6 +1,5 @@
 package com.semanticcraft.koe.ui.leaves
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -30,11 +29,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
@@ -73,7 +75,7 @@ fun AndroidPlayerBar(
 
     val colors = KoeTheme.colors
     val durationMs = (asset.durationNs / 1_000_000L).takeIf { it > 0L } ?: nav.detailDurationMs.coerceAtLeast(1L)
-    var dragPosition by remember(playback.recordId, playback.lane) { mutableStateOf<Long?>(null) }
+    var dragPosition by remember(playback.recordId, playback.lane, durationMs) { mutableStateOf<Long?>(null) }
     val position = dragPosition ?: playback.positionMs
     var laneMenuExpanded by remember { mutableStateOf(false) }
 
@@ -112,14 +114,16 @@ fun AndroidPlayerBar(
                         modifier = seekModifier,
                     )
                 } else {
-                    WaveformSeek(
-                        peaks = StableList(asset.waveformPeaks),
-                        position = position,
-                        duration = durationMs,
-                        onPreview = { dragPosition = it },
-                        onFinish = finishSeek,
-                        modifier = seekModifier,
-                    )
+                    key(playback.recordId, playback.lane) {
+                        WaveformSeek(
+                            peaks = StableList(asset.waveformPeaks),
+                            position = position,
+                            duration = durationMs,
+                            onPreview = { dragPosition = it },
+                            onFinish = finishSeek,
+                            modifier = seekModifier,
+                        )
+                    }
                 }
 
                 Text(
@@ -216,7 +220,7 @@ fun AndroidPlayerBar(
 }
 
 @Composable
-private fun WaveformSeek(
+internal fun WaveformSeek(
     peaks: StableList<Int>,
     position: Long,
     duration: Long,
@@ -227,56 +231,70 @@ private fun WaveformSeek(
     val colors = KoeTheme.colors
     val maximum = remember(peaks) { (peaks.items.maxOrNull() ?: 1).coerceAtLeast(1) }
     val progress = position.coerceIn(0L, duration).toFloat()
-    Canvas(
+    val currentPreview by rememberUpdatedState(onPreview)
+    val currentFinish by rememberUpdatedState(onFinish)
+    val currentProgress by rememberUpdatedState(progress)
+    val playedColor = colors.brand
+    val remainingColor = colors.surfaceContainerHigh
+    // Read progress only while drawing so ticks invalidate the paint, not the peak buckets.
+    val waveform = remember(peaks, duration, playedColor, remainingColor) {
+        Modifier.drawWithCache {
+            val count = minOf(peaks.items.size, (size.width / 4.dp.toPx()).toInt().coerceAtLeast(1))
+            val step = size.width / count
+            val stroke = minOf(3.dp.toPx(), step * 0.7f)
+            val heights = FloatArray(count) { i ->
+                val start = i * peaks.items.size / count
+                val end = (i + 1) * peaks.items.size / count
+                val peak = (start until end).maxOf { peaks.items[it] }
+                maxOf(1.dp.toPx(), size.height * 0.35f * peak / maximum)
+            }
+            onDrawBehind {
+                val played = currentProgress / duration * count
+                for (i in heights.indices) {
+                    val x = (i + 0.5f) * step
+                    drawLine(
+                        if (i < played) playedColor else remainingColor,
+                        Offset(x, center.y - heights[i]),
+                        Offset(x, center.y + heights[i]),
+                        stroke,
+                        StrokeCap.Round,
+                    )
+                }
+            }
+        }
+    }
+    Spacer(
         modifier = modifier.height(48.dp)
             .progressSemantics(progress, 0f..duration.toFloat())
             .semantics {
                 setProgress {
-                    onPreview(it.toLong().coerceIn(0L, duration))
-                    onFinish()
+                    currentPreview(it.toLong().coerceIn(0L, duration))
+                    currentFinish()
                     true
                 }
             }
-            .pointerInput(duration, peaks, onPreview, onFinish) {
+            .pointerInput(duration, peaks) {
                 awaitEachGesture {
                     var change = awaitFirstDown()
                     try {
                         while (!change.isConsumed) {
                             val fraction = (change.position.x / size.width).coerceIn(0f, 1f)
-                            onPreview((duration * fraction.toDouble()).toLong())
+                            currentPreview((duration * fraction.toDouble()).toLong())
                             change.consume()
                             if (!change.pressed) {
-                                onFinish()
+                                currentFinish()
                                 break
                             }
                             val id = change.id
                             change = awaitPointerEvent().changes.firstOrNull { it.id == id } ?: break
                         }
                     } finally {
-                        onPreview(null)
+                        currentPreview(null)
                     }
                 }
-            },
-    ) {
-        val count = minOf(peaks.items.size, (size.width / 4.dp.toPx()).toInt().coerceAtLeast(1))
-        val step = size.width / count
-        val stroke = minOf(3.dp.toPx(), step * 0.7f)
-        val played = progress / duration * count
-        for (i in 0 until count) {
-            val start = i * peaks.items.size / count
-            val end = (i + 1) * peaks.items.size / count
-            val peak = (start until end).maxOf { peaks.items[it] }
-            val half = maxOf(1.dp.toPx(), size.height * 0.35f * peak / maximum)
-            val x = (i + 0.5f) * step
-            drawLine(
-                if (i < played) colors.brand else colors.surfaceContainerHigh,
-                Offset(x, center.y - half),
-                Offset(x, center.y + half),
-                stroke,
-                StrokeCap.Round,
-            )
-        }
-    }
+            }
+            .then(waveform),
+    )
 }
 
 @Composable
@@ -291,7 +309,7 @@ fun AndroidMiniPlayerBar(
     val id = playback.recordId ?: return
     if (id == visibleRecordId) return
     val records by store.records.collectAsStateWithLifecycle()
-    val record = records.firstOrNull { it.id == id }
+    val record = remember(records, id) { records.firstOrNull { it.id == id } }
     val duration = record?.durationMs?.takeIf { it > 0 } ?: asset.durationNs / 1_000_000
     val colors = KoeTheme.colors
     Surface(

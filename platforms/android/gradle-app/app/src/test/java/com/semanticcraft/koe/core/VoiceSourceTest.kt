@@ -16,6 +16,31 @@ class VoiceSourceTest {
         "highlights":[$source],"unalignedMarksMs":[117000]}"""
     private val detail = json.decodeFromString<RecordDetailSnapshot>(detailJson)
 
+    @Test fun repeatedLookupsReuseEachSnapshotsIndexAndCopiesRejectAmbiguity() {
+        var reads = 0
+        val lines = object : AbstractList<SegmentSnapshot>() {
+            override val size = detail.segments.size
+            override fun get(index: Int): SegmentSnapshot {
+                reads++
+                return detail.segments[index]
+            }
+        }
+        val record = detail.copy(segments = lines)
+        val card = QuickNoteCardSnapshot("a", "改期", segments = lines, inputVersion = 17)
+        val citation = detail.highlights.single()
+        repeat(10) {
+            assertEquals("S2", record.voiceSource(citation)?.globalSegmentId)
+            assertEquals("b", card.voiceSource("S2")?.recordId)
+        }
+        // One construction pass per snapshot, then at most one indexed read per lookup.
+        org.junit.Assert.assertTrue("segment reads: $reads", reads <= lines.size * 2 + 20)
+        val duplicateId = lines + lines.last().copy(recordId = "c")
+        val duplicatePair = lines + lines.last().copy(id = "S3")
+        assertNull(record.copy(segments = duplicateId).voiceSource(citation))
+        assertNull(card.copy(segments = duplicatePair).voiceSource("S2"))
+        assertEquals("S2", record.voiceSource(citation)?.globalSegmentId)
+    }
+
     private fun assertWire(expected: String, command: HostCommand?) {
         assertEquals(json.parseToJsonElement(expected), json.parseToJsonElement(requireNotNull(command).toJsonString()))
     }

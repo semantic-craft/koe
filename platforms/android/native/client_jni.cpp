@@ -24,6 +24,8 @@ constexpr size_t kMaxBleChunkBytes = 1024 * 1024;
 constexpr size_t kMaxDjiUsbPacketBytes = 1024;
 constexpr jint kMaxPcmSamples = 8192;
 constexpr uint32_t kPcmStatusRejected = 2;
+constexpr jsize kPcmReceiptLength = 8;
+constexpr jsize kPlaybackReceiptLength = 7;
 
 static_assert(sizeof(jshort) == sizeof(int16_t),
               "JNI jshort must match int16_t");
@@ -111,36 +113,49 @@ WakeupContextRegistry &wakeup_contexts() {
   return registry;
 }
 
-bool read_utf8_cstr(JNIEnv *env, jbyteArray array, size_t max_bytes,
-                    std::string &out) {
-  out.clear();
-  if (env == nullptr || array == nullptr) {
-    return false;
-  }
-  const jsize raw_len = env->GetArrayLength(array);
-  if (env->ExceptionCheck()) {
-    env->ExceptionClear();
-    return false;
-  }
-  if (raw_len < 0 || static_cast<size_t>(raw_len) > max_bytes) {
-    return false;
-  }
-  out.resize(static_cast<size_t>(raw_len));
-  if (raw_len > 0) {
-    env->GetByteArrayRegion(array, 0, raw_len,
-                            reinterpret_cast<jbyte *>(out.data()));
+template <size_t InlineCap>
+class SmallUtf8CStr {
+ public:
+  bool read(JNIEnv *env, jbyteArray array, size_t max_bytes) {
+    if (env == nullptr || array == nullptr) {
+      return false;
+    }
+    const jsize raw_len = env->GetArrayLength(array);
     if (env->ExceptionCheck()) {
       env->ExceptionClear();
-      out.clear();
       return false;
     }
-    if (std::memchr(out.data(), '\0', out.size()) != nullptr) {
-      out.clear();
+    if (raw_len < 0 || static_cast<size_t>(raw_len) > max_bytes) {
       return false;
     }
+    const size_t len = static_cast<size_t>(raw_len);
+    char *data = inline_.data();
+    if (len > InlineCap) {
+      overflow_.resize(len);
+      data = overflow_.data();
+    } else {
+      overflow_.clear();
+      data[len] = '\0';
+    }
+    if (len > 0) {
+      env->GetByteArrayRegion(array, 0, raw_len,
+                              reinterpret_cast<jbyte *>(data));
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+      }
+    }
+    return std::memchr(data, '\0', len) == nullptr;
   }
-  return true;
-}
+
+  const char *c_str() const {
+    return overflow_.empty() ? inline_.data() : overflow_.c_str();
+  }
+
+ private:
+  std::array<char, InlineCap + 1> inline_;
+  std::string overflow_;
+};
 
 jbyteArray owned_cstr_to_byte_array(JNIEnv *env, char *rust_str) {
   if (rust_str == nullptr) {
@@ -197,12 +212,21 @@ jbyteArray owned_bytes_to_byte_array(JNIEnv *env, KoeOwnedBytes bytes) {
   return out;
 }
 
-jlongArray make_pcm_receipt_array(JNIEnv *env, const KoePcmReceipt &receipt) {
-  jlongArray out = env->NewLongArray(8);
-  if (out == nullptr || env->ExceptionCheck()) {
-    return nullptr;
+bool valid_receipt_output(JNIEnv *env, jlongArray out, jsize required) {
+  if (out == nullptr) {
+    return false;
   }
-  const jlong values[8] = {
+  const jsize length = env->GetArrayLength(out);
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return false;
+  }
+  return length >= required;
+}
+
+jboolean write_receipt(JNIEnv *env, jlongArray out,
+                       const KoePcmReceipt &receipt) {
+  const jlong values[kPcmReceiptLength] = {
       static_cast<jlong>(receipt.generation),
       static_cast<jlong>(receipt.prev_generation),
       static_cast<jlong>(receipt.next_sequence),
@@ -212,20 +236,17 @@ jlongArray make_pcm_receipt_array(JNIEnv *env, const KoePcmReceipt &receipt) {
       static_cast<jlong>(receipt.status),
       receipt.needs_full_snapshot ? 1 : 0,
   };
-  env->SetLongArrayRegion(out, 0, 8, values);
+  env->SetLongArrayRegion(out, 0, kPcmReceiptLength, values);
   if (env->ExceptionCheck()) {
-    return nullptr;
+    env->ExceptionClear();
+    return JNI_FALSE;
   }
-  return out;
+  return JNI_TRUE;
 }
 
-jlongArray make_playback_receipt_array(JNIEnv *env,
-                                       const KoePlaybackReceipt &receipt) {
-  jlongArray out = env->NewLongArray(7);
-  if (out == nullptr || env->ExceptionCheck()) {
-    return nullptr;
-  }
-  const jlong values[7] = {
+jboolean write_receipt(JNIEnv *env, jlongArray out,
+                       const KoePlaybackReceipt &receipt) {
+  const jlong values[kPlaybackReceiptLength] = {
       static_cast<jlong>(receipt.generation),
       static_cast<jlong>(receipt.prev_generation),
       static_cast<jlong>(receipt.position_ms),
@@ -234,11 +255,12 @@ jlongArray make_playback_receipt_array(JNIEnv *env,
       receipt.applied ? 1 : 0,
       receipt.needs_full_snapshot ? 1 : 0,
   };
-  env->SetLongArrayRegion(out, 0, 7, values);
+  env->SetLongArrayRegion(out, 0, kPlaybackReceiptLength, values);
   if (env->ExceptionCheck()) {
-    return nullptr;
+    env->ExceptionClear();
+    return JNI_FALSE;
   }
-  return out;
+  return JNI_TRUE;
 }
 
 jlong ingest_bounded_bytes_jni(
@@ -263,19 +285,109 @@ jlong ingest_bounded_bytes_jni(
           static_cast<uint64_t>(handle), nullptr, 0,
           static_cast<uint64_t>(nowEpochSec)));
     }
-    std::vector<uint8_t> buffer(static_cast<size_t>(raw_len));
-    env->GetByteArrayRegion(bytes, 0, raw_len,
-                            reinterpret_cast<jbyte *>(buffer.data()));
+    const size_t len = static_cast<size_t>(raw_len);
+    std::array<uint8_t, 2048> inline_buffer;
+    std::vector<uint8_t> overflow;
+    uint8_t *data = inline_buffer.data();
+    if (len > inline_buffer.size()) {
+      overflow.resize(len);
+      data = overflow.data();
+    }
+    env->GetByteArrayRegion(bytes, 0, raw_len, reinterpret_cast<jbyte *>(data));
     if (env->ExceptionCheck()) {
       env->ExceptionClear();
       return 0;
     }
     return static_cast<jlong>(ingest_fn(
-        static_cast<uint64_t>(handle), buffer.data(), buffer.size(),
+        static_cast<uint64_t>(handle), data, len,
         static_cast<uint64_t>(nowEpochSec)));
   } catch (...) {
     log_bridge_error(error_message);
     return 0;
+  }
+}
+
+KoePcmReceipt ingest_pcm_jni(
+    JNIEnv *env, jlong handle, jbyteArray recordId,
+    jbyteArray sessionId, jbyteArray lane, jlong sequence, jlong epoch,
+    jlong capturedStartNs, jboolean hasTiming, jshortArray samples,
+    jint sampleCount, jlong lastProjectedNowSec, jlong nowEpochSec) noexcept {
+  const KoePcmReceipt rejected{0, 0, 0, 0, 0, 0, kPcmStatusRejected, true, {0}};
+  if (handle <= 0 || sequence < 0 || epoch < 0 || capturedStartNs < 0 ||
+      lastProjectedNowSec < 0 || nowEpochSec < 0 || sampleCount < 0 ||
+      sampleCount > kMaxPcmSamples) {
+    return rejected;
+  }
+  try {
+    SmallUtf8CStr<256> rec_id;
+    SmallUtf8CStr<256> ses_id;
+    SmallUtf8CStr<256> lane_name;
+    if (!rec_id.read(env, recordId, kMaxIdentifierBytes) ||
+        !ses_id.read(env, sessionId, kMaxIdentifierBytes) ||
+        !lane_name.read(env, lane, kMaxIdentifierBytes)) {
+      return rejected;
+    }
+    if (sampleCount > 0) {
+      if (samples == nullptr) {
+        return rejected;
+      }
+      const jsize arr_len = env->GetArrayLength(samples);
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return rejected;
+      }
+      if (arr_len < sampleCount) {
+        return rejected;
+      }
+    }
+
+    std::array<int16_t, static_cast<size_t>(kMaxPcmSamples)> pcm_buffer;
+    const int16_t *pcm_ptr = nullptr;
+    if (sampleCount > 0) {
+      env->GetShortArrayRegion(samples, 0, sampleCount,
+                               reinterpret_cast<jshort *>(pcm_buffer.data()));
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return rejected;
+      }
+      pcm_ptr = pcm_buffer.data();
+    }
+
+    return koe_host_session_ingest_pcm(
+        static_cast<uint64_t>(handle), rec_id.c_str(), ses_id.c_str(),
+        lane_name.c_str(), static_cast<uint64_t>(sequence),
+        static_cast<uint64_t>(epoch), static_cast<uint64_t>(capturedStartNs),
+        hasTiming == JNI_TRUE, pcm_ptr, static_cast<size_t>(sampleCount),
+        static_cast<uint64_t>(lastProjectedNowSec),
+        static_cast<uint64_t>(nowEpochSec));
+  } catch (...) {
+    log_bridge_error("nativeSessionIngestPcm failed");
+    return rejected;
+  }
+}
+
+KoePlaybackReceipt report_playback_progress_jni(
+    JNIEnv *env, jlong handle, jbyteArray recordId, jlong requestId,
+    jlong positionMs, jboolean isPlaying, jlong lastProjectedNowSec,
+    jlong nowEpochSec) noexcept {
+  const KoePlaybackReceipt empty{};
+  if (handle <= 0 || requestId < 0 || positionMs < 0 ||
+      lastProjectedNowSec < 0 || nowEpochSec < 0) {
+    return empty;
+  }
+  try {
+    SmallUtf8CStr<256> rec_id;
+    if (!rec_id.read(env, recordId, kMaxIdentifierBytes)) {
+      return empty;
+    }
+    return koe_host_session_report_playback_progress(
+        static_cast<uint64_t>(handle), rec_id.c_str(),
+        static_cast<uint64_t>(requestId), static_cast<uint64_t>(positionMs),
+        isPlaying == JNI_TRUE, static_cast<uint64_t>(lastProjectedNowSec),
+        static_cast<uint64_t>(nowEpochSec));
+  } catch (...) {
+    log_bridge_error("nativeSessionReportPlaybackProgress failed");
+    return empty;
   }
 }
 
@@ -314,9 +426,9 @@ JNIEXPORT jlong JNICALL
 Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionCreate(
     JNIEnv *env, jclass, jbyteArray directoryUtf8) {
   try {
-    std::string directory;
-    if (!read_utf8_cstr(env, directoryUtf8, kMaxIdentifierBytes, directory) ||
-        directory.empty()) {
+    SmallUtf8CStr<256> directory;
+    if (!directory.read(env, directoryUtf8, kMaxIdentifierBytes) ||
+        directory.c_str()[0] == '\0') {
       return 0;
     }
     return static_cast<jlong>(koe_host_session_create(directory.c_str()));
@@ -331,9 +443,9 @@ Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionCreateWithCredent
     JNIEnv *env, jclass, jbyteArray directoryUtf8, jobject credentialBridge,
     jboolean isolated) {
   try {
-    std::string directory;
-    if (!read_utf8_cstr(env, directoryUtf8, kMaxIdentifierBytes, directory) ||
-        directory.empty()) {
+    SmallUtf8CStr<256> directory;
+    if (!directory.read(env, directoryUtf8, kMaxIdentifierBytes) ||
+        directory.c_str()[0] == '\0') {
       return 0;
     }
     void *context =
@@ -438,8 +550,8 @@ Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionDispatchJson(
     return nullptr;
   }
   try {
-    std::string command;
-    if (!read_utf8_cstr(env, commandUtf8, kMaxCommandJsonBytes, command)) {
+    SmallUtf8CStr<1024> command;
+    if (!command.read(env, commandUtf8, kMaxCommandJsonBytes)) {
       return nullptr;
     }
     char *json = koe_host_session_dispatch_json(
@@ -474,59 +586,30 @@ Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionIngestPcm(
     jbyteArray sessionId, jbyteArray lane, jlong sequence, jlong epoch,
     jlong capturedStartNs, jboolean hasTiming, jshortArray samples,
     jint sampleCount, jlong lastProjectedNowSec, jlong nowEpochSec) {
-  const KoePcmReceipt rejected{0, 0, 0, 0, 0, 0, kPcmStatusRejected, true, {0}};
-  if (handle <= 0 || sequence < 0 || epoch < 0 || capturedStartNs < 0 ||
-      lastProjectedNowSec < 0 || nowEpochSec < 0 || sampleCount < 0 ||
-      sampleCount > kMaxPcmSamples) {
-    return make_pcm_receipt_array(env, rejected);
+  jlongArray out = env->NewLongArray(kPcmReceiptLength);
+  if (out == nullptr || env->ExceptionCheck()) {
+    return nullptr;
   }
-  try {
-    std::string rec_id;
-    std::string ses_id;
-    std::string lane_name;
-    if (!read_utf8_cstr(env, recordId, kMaxIdentifierBytes, rec_id) ||
-        !read_utf8_cstr(env, sessionId, kMaxIdentifierBytes, ses_id) ||
-        !read_utf8_cstr(env, lane, kMaxIdentifierBytes, lane_name)) {
-      return make_pcm_receipt_array(env, rejected);
-    }
-    if (sampleCount > 0) {
-      if (samples == nullptr) {
-        return make_pcm_receipt_array(env, rejected);
-      }
-      const jsize arr_len = env->GetArrayLength(samples);
-      if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        return make_pcm_receipt_array(env, rejected);
-      }
-      if (arr_len < sampleCount) {
-        return make_pcm_receipt_array(env, rejected);
-      }
-    }
+  const auto receipt = ingest_pcm_jni(
+      env, handle, recordId, sessionId, lane, sequence, epoch, capturedStartNs,
+      hasTiming, samples, sampleCount, lastProjectedNowSec, nowEpochSec);
+  return write_receipt(env, out, receipt) ? out : nullptr;
+}
 
-    std::array<int16_t, static_cast<size_t>(kMaxPcmSamples)> pcm_buffer;
-    const int16_t *pcm_ptr = nullptr;
-    if (sampleCount > 0) {
-      env->GetShortArrayRegion(samples, 0, sampleCount,
-                               reinterpret_cast<jshort *>(pcm_buffer.data()));
-      if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        return make_pcm_receipt_array(env, rejected);
-      }
-      pcm_ptr = pcm_buffer.data();
-    }
-
-    const KoePcmReceipt receipt = koe_host_session_ingest_pcm(
-        static_cast<uint64_t>(handle), rec_id.c_str(), ses_id.c_str(),
-        lane_name.c_str(), static_cast<uint64_t>(sequence),
-        static_cast<uint64_t>(epoch), static_cast<uint64_t>(capturedStartNs),
-        hasTiming == JNI_TRUE, pcm_ptr, static_cast<size_t>(sampleCount),
-        static_cast<uint64_t>(lastProjectedNowSec),
-        static_cast<uint64_t>(nowEpochSec));
-    return make_pcm_receipt_array(env, receipt);
-  } catch (...) {
-    log_bridge_error("nativeSessionIngestPcm failed");
-    return make_pcm_receipt_array(env, rejected);
+JNIEXPORT jboolean JNICALL
+Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionIngestPcmInto(
+    JNIEnv *env, jclass, jlong handle, jbyteArray recordId,
+    jbyteArray sessionId, jbyteArray lane, jlong sequence, jlong epoch,
+    jlong capturedStartNs, jboolean hasTiming, jshortArray samples,
+    jint sampleCount, jlong lastProjectedNowSec, jlong nowEpochSec,
+    jlongArray outReceipt) {
+  if (!valid_receipt_output(env, outReceipt, kPcmReceiptLength)) {
+    return JNI_FALSE;
   }
+  const auto receipt = ingest_pcm_jni(
+      env, handle, recordId, sessionId, lane, sequence, epoch, capturedStartNs,
+      hasTiming, samples, sampleCount, lastProjectedNowSec, nowEpochSec);
+  return write_receipt(env, outReceipt, receipt);
 }
 
 JNIEXPORT jlongArray JNICALL
@@ -534,26 +617,28 @@ Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionReportPlaybackPro
     JNIEnv *env, jclass, jlong handle, jbyteArray recordId, jlong requestId,
     jlong positionMs, jboolean isPlaying, jlong lastProjectedNowSec,
     jlong nowEpochSec) {
-  const KoePlaybackReceipt empty{};
-  if (handle <= 0 || requestId < 0 || positionMs < 0 ||
-      lastProjectedNowSec < 0 || nowEpochSec < 0) {
-    return make_playback_receipt_array(env, empty);
+  jlongArray out = env->NewLongArray(kPlaybackReceiptLength);
+  if (out == nullptr || env->ExceptionCheck()) {
+    return nullptr;
   }
-  try {
-    std::string rec_id;
-    if (!read_utf8_cstr(env, recordId, kMaxIdentifierBytes, rec_id)) {
-      return make_playback_receipt_array(env, empty);
-    }
-    const KoePlaybackReceipt receipt = koe_host_session_report_playback_progress(
-        static_cast<uint64_t>(handle), rec_id.c_str(),
-        static_cast<uint64_t>(requestId), static_cast<uint64_t>(positionMs),
-        isPlaying == JNI_TRUE, static_cast<uint64_t>(lastProjectedNowSec),
-        static_cast<uint64_t>(nowEpochSec));
-    return make_playback_receipt_array(env, receipt);
-  } catch (...) {
-    log_bridge_error("nativeSessionReportPlaybackProgress failed");
-    return make_playback_receipt_array(env, empty);
+  const auto receipt = report_playback_progress_jni(
+      env, handle, recordId, requestId, positionMs, isPlaying,
+      lastProjectedNowSec, nowEpochSec);
+  return write_receipt(env, out, receipt) ? out : nullptr;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionReportPlaybackProgressInto(
+    JNIEnv *env, jclass, jlong handle, jbyteArray recordId, jlong requestId,
+    jlong positionMs, jboolean isPlaying, jlong lastProjectedNowSec,
+    jlong nowEpochSec, jlongArray outReceipt) {
+  if (!valid_receipt_output(env, outReceipt, kPlaybackReceiptLength)) {
+    return JNI_FALSE;
   }
+  const auto receipt = report_playback_progress_jni(
+      env, handle, recordId, requestId, positionMs, isPlaying,
+      lastProjectedNowSec, nowEpochSec);
+  return write_receipt(env, outReceipt, receipt);
 }
 
 JNIEXPORT jbyteArray JNICALL

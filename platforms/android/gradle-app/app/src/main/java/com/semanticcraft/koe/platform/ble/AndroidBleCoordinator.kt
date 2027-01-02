@@ -55,6 +55,7 @@ class AndroidBleCoordinator(
     private var permissionRequestInFlight: Boolean = false
     private var pendingScanMode: BleScanMode = BleScanMode.FOREGROUND
     private var lastObservedAutoConnect: Boolean? = null
+    private var clearedForDisabledAutoConnect = false
     private var lastForegroundActivity = BleForegroundActivity.IDLE
     private var scheduledPump: AutoCloseable? = null
     private var teardownDeadline: AutoCloseable? = null
@@ -72,6 +73,7 @@ class AndroidBleCoordinator(
         synchronized(lock) {
             boundStore = store
             lastObservedAutoConnect = null
+            clearedForDisabledAutoConnect = false
         }
         val device = store.device.value
         syncWithRuntimeDevice(device, store.captureStudio.value.studio.activeSource == "bean" &&
@@ -91,6 +93,7 @@ class AndroidBleCoordinator(
             val frames = decodeReadyStopFramesLocked(boundStore)
             boundStore = null
             lastObservedAutoConnect = null
+            clearedForDisabledAutoConnect = false
             permissionRequestInFlight = false
             reconnectAttempts = 0
             frames to payloadMtu
@@ -190,6 +193,8 @@ class AndroidBleCoordinator(
                 discoveredName = displayName
                 reportedReady = true
                 reconnectAttempts = 0
+                addressStore.write(address)
+                clearedForDisabledAutoConnect = false
                 Triple(store, connectionId, displayName) to cancelReconnectLocked()
             }
         }
@@ -198,7 +203,6 @@ class AndroidBleCoordinator(
             teardownLocalBleLink()
             return
         }
-        addressStore.write(address)
         readyContext.first.send(
             HostAdapterEvent.DeviceEvent("ready", readyContext.second, readyContext.third),
         ) {
@@ -283,6 +287,12 @@ class AndroidBleCoordinator(
         val state = synchronized(lock) {
             val wasAutoConnectDisabled = (lastObservedAutoConnect == false)
             lastObservedAutoConnect = device.autoConnect
+            if (device.autoConnect) {
+                clearedForDisabledAutoConnect = false
+            } else if (!clearedForDisabledAutoConnect) {
+                addressStore.clear()
+                clearedForDisabledAutoConnect = true
+            }
             val hasActiveLink = reportedReady || isScanRequested || activeAddress != null
             val stopFrames = if (!device.autoConnect && reportedReady) decodeStopFrames(device) else emptyList()
             val shouldAutoScan = !teardownPending && device.autoConnect && !device.connected &&
@@ -290,12 +300,8 @@ class AndroidBleCoordinator(
             SyncState(boundStore, teardownPending, wasAutoConnectDisabled, hasActiveLink, shouldAutoScan, stopFrames, payloadMtu)
         }
 
-        if (state.teardownInProgress) {
-            if (!device.autoConnect) addressStore.clear()
-            return
-        }
+        if (state.teardownInProgress) return
         if (!device.autoConnect) {
-            addressStore.clear()
             val cancelledReconnect = synchronized(lock) {
                 reconnectAttempts = 0
                 cancelReconnectLocked()
