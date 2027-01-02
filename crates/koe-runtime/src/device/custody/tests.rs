@@ -36,6 +36,39 @@ impl Drop for Sandbox {
     }
 }
 
+#[test]
+fn ios_cloud_consent_scopes_exclusions_without_adding_catalog_entries() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.device
+        .catalog_history
+        .observe(Some("recorder-a"), Some(vec![]));
+    rt.device
+        .reconcile_catalog_history(&dir.0, &rt.store, 100)
+        .unwrap();
+    let history = &mut rt.device.catalog_history;
+    let before = json!(history.dto(&rt.store, true, false));
+    history.mark_skip_auto_transcribe(&dir.0, [7, 8]).unwrap();
+    assert_eq!(json!(history.dto(&rt.store, true, false)), before);
+    history.observe(Some("recorder-b"), None);
+    assert!(!history.has_skip_auto_transcribe(7));
+    assert!(!history.clear_skip_auto_transcribe(&dir.0, 7));
+    history.mark_skip_auto_transcribe(&dir.0, [8]).unwrap();
+    history.observe(Some("recorder-a"), None);
+    assert!(history.clear_skip_auto_transcribe(&dir.0, 7));
+
+    let mut reopened = CatalogHistory::open(&dir.0);
+    reopened.observe(Some("recorder-a"), None);
+    assert!(!reopened.has_skip_auto_transcribe(7));
+    assert!(reopened.has_skip_auto_transcribe(8));
+    rt.device.reset_library_custody(&dir.0).unwrap();
+    let mut reset = CatalogHistory::open(&dir.0);
+    for serial in ["recorder-a", "recorder-b"] {
+        reset.observe(Some(serial), None);
+        assert!(!reset.has_skip_auto_transcribe(8));
+    }
+}
+
 fn recording(file_id: u32, raw_opus_frames: Vec<u8>, base_slice_offset: u32) -> FinalizedRecording {
     let ogg_opus_bytes = OggOpus::mux_raw_frames(&raw_opus_frames);
     FinalizedRecording {

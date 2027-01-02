@@ -794,7 +794,34 @@ fn ios_cloud_consent_excludes_previously_blocked_audio() {
 
 #[test]
 fn ios_cloud_consent_excludes_in_flight_bean_audio_until_explicit_retry() {
+    check_bean_consent(BeanPull::Continuous);
+}
+
+#[test]
+fn ios_cloud_consent_excludes_bean_resume_after_disconnect() {
+    check_bean_consent(BeanPull::Disconnect);
+}
+
+#[test]
+fn ios_cloud_consent_excludes_bean_resume_after_release_and_restart() {
+    check_bean_consent(BeanPull::ReleaseAndRestart);
+}
+
+#[test]
+fn ios_cloud_consent_excludes_bean_checkpoint_already_on_disk() {
+    check_bean_consent(BeanPull::CheckpointOnly);
+}
+
+enum BeanPull {
+    Continuous,
+    Disconnect,
+    ReleaseAndRestart,
+    CheckpointOnly,
+}
+
+fn check_bean_consent(pull: BeanPull) {
     use crate::tests::common;
+    use koe_engine::commands::DeviceCommands;
     use koe_engine::models::OfflineFileEntry;
 
     let dir = Sandbox::new("ios-cloud-in-flight");
@@ -811,14 +838,12 @@ fn ios_cloud_consent_excludes_in_flight_bean_audio_until_explicit_retry() {
     let key =
         common::connect_simulated_bean_raw(&mut rt, "bean", NOW, Some(&telemetry), false, false);
     let file_id = NOW as u32;
-    rt.ingest_ble_chunk(
-        &common::catalog_1b0e_rx(&[OfflineFileEntry {
-            file_id,
-            duration_ms: 800,
-            end_time: Some(file_id + 1),
-        }]),
-        NOW,
-    );
+    let catalog = common::catalog_1b0e_rx(&[OfflineFileEntry {
+        file_id,
+        duration_ms: 800,
+        end_time: Some(file_id + 1),
+    }]);
+    rt.ingest_ble_chunk(&catalog, NOW);
     let queue = json!({"type":"queue_bean_recording","fileId":file_id});
     let snap = dispatch(&mut rt, queue.clone());
     assert_eq!(snap["device"]["files"][0]["queuedForTranscribe"], true);
@@ -834,6 +859,11 @@ fn ios_cloud_consent_excludes_in_flight_bean_audio_until_explicit_retry() {
         rt.device.test_session().active_offline_file_id(),
         Some(file_id)
     );
+    if matches!(pull, BeanPull::CheckpointOnly) {
+        let snap = dispatch(&mut rt, json!({"type":"device_disconnect"}));
+        assert_eq!(snap["device"]["connected"], false);
+        assert_eq!(rt.device.test_session().active_offline_file_id(), None);
+    }
 
     let snap = dispatch(
         &mut rt,
@@ -843,6 +873,43 @@ fn ios_cloud_consent_excludes_in_flight_bean_audio_until_explicit_retry() {
     reply_deepseek(&mut rt, &listener, 0, Some("已确认"));
     drain_deepseek(&mut rt, "target");
     assert_eq!(rt.store.record_header("target").unwrap().segment_count(), 1);
+
+    let action = match pull {
+        BeanPull::Disconnect => Some("device_disconnect"),
+        BeanPull::ReleaseAndRestart => Some("device_release"),
+        BeanPull::Continuous | BeanPull::CheckpointOnly => None,
+    };
+    if let Some(action) = action {
+        let snap = dispatch(&mut rt, json!({"type":action}));
+        assert_eq!(snap["device"]["connected"], false);
+    }
+    if matches!(pull, BeanPull::ReleaseAndRestart | BeanPull::CheckpointOnly) {
+        drop(rt);
+        rt = KoeRuntime::open(&dir.0).unwrap();
+        rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    }
+    if !matches!(pull, BeanPull::Continuous) {
+        dispatch(
+            &mut rt,
+            json!({"type":"set_bean_auto_download","enabled":true}),
+        );
+        let key = common::connect_simulated_bean_raw(
+            &mut rt,
+            "again",
+            NOW,
+            Some(&telemetry),
+            false,
+            false,
+        );
+        rt.ingest_ble_chunk(&catalog, NOW);
+        assert!(rt.drain_outbound_ble_frames().contains(
+            &DeviceCommands::start_transport_audio_file(file_id, 20 * 166, 0)
+        ));
+        rt.ingest_ble_chunk(
+            &common::build_head_rx(&key, file_id, 40 * 166, &[7; 32], &[8; 16], &[9; 16]),
+            NOW,
+        );
+    }
 
     // Inspect the save before the scheduler can consume a mistaken queue entry.
     rt.device.ingest_ble_chunk(

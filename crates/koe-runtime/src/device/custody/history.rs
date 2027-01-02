@@ -23,6 +23,8 @@ struct Disk {
 struct Listing {
     last_checked: u64,
     entries: BTreeMap<u32, Entry>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    skip_auto_transcribe: BTreeSet<u32>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -122,6 +124,55 @@ impl CatalogHistory {
     // A link interruption clears "current", but a cached catalog keeps its confirmed owner.
     pub(in crate::device) fn confirmed_owner(&self) -> Option<&str> {
         (!self.staging_owner.starts_with("unknown-")).then_some(self.staging_owner.as_str())
+    }
+
+    pub(super) fn mark_skip_auto_transcribe(
+        &mut self,
+        root: &Path,
+        ids: impl IntoIterator<Item = u32>,
+    ) -> Result<(), String> {
+        let Some(key) = self.confirmed_owner() else {
+            return Ok(());
+        };
+        let listing = self.disk.devices.entry(key.to_owned()).or_default();
+        listing.skip_auto_transcribe.extend(ids);
+        if !self.unreadable {
+            self.disk.save(root)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_skip_auto_transcribe(&self, id: u32) -> bool {
+        self.confirmed_owner()
+            .and_then(|key| self.disk.devices.get(key))
+            .is_some_and(|listing| listing.skip_auto_transcribe.contains(&id))
+    }
+
+    pub(super) fn clear_skip_auto_transcribe(&mut self, root: &Path, id: u32) -> bool {
+        if self.confirmed_owner().is_none() {
+            return false;
+        }
+        let removed = self
+            .disk
+            .devices
+            .get_mut(&self.staging_owner)
+            .is_some_and(|listing| listing.skip_auto_transcribe.remove(&id));
+        if removed && !self.unreadable {
+            let _ = self.disk.save(root);
+        }
+        removed
+    }
+
+    pub(super) fn reset_skip_auto_transcribe(&mut self, root: &Path) -> Result<(), String> {
+        let mut changed = false;
+        for listing in self.disk.devices.values_mut() {
+            changed |= !listing.skip_auto_transcribe.is_empty();
+            listing.skip_auto_transcribe.clear();
+        }
+        if changed && !self.unreadable {
+            self.disk.save(root)?;
+        }
+        Ok(())
     }
 
     pub(in crate::device) fn auto_download(&self) -> bool {

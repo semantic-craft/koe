@@ -373,20 +373,50 @@ impl DeviceHub {
         }
     }
 
-    pub(crate) fn skip_auto_transcribe_on_save(&mut self, saved: &SavedBeanRecording) -> bool {
+    pub(crate) fn defer_in_flight_auto_transcribe(&mut self, root: &Path) -> Result<(), String> {
+        // An explicit disconnect can leave only the recorder's disk checkpoint.
+        let mut ids = self
+            .ensure_offline_staging(root)
+            .map_or_else(BTreeSet::new, |staging| staging.part_ids());
+        ids.extend(self.session.active_offline_file_id());
+        ids.extend(&self.manual_pull_queue);
+        ids.extend(self.queued_transcribe_files.keys());
+        ids.extend(self.finalized.iter().map(|recording| recording.entry.id));
+        if !ids.is_empty() {
+            self.catalog_history
+                .mark_skip_auto_transcribe(root, ids.iter().copied())?;
+        }
+        self.skip_auto_transcribe_on_save.extend(ids);
+        self.queued_transcribe_files.clear();
+        self.queued_transcribe_device_key = None;
+        Ok(())
+    }
+
+    pub(super) fn clear_skip_auto_transcribe(&mut self, root: &Path, id: u32) -> bool {
+        let persisted = self.catalog_history.clear_skip_auto_transcribe(root, id);
+        self.skip_auto_transcribe_on_save.remove(&id) || persisted
+    }
+
+    pub(crate) fn skip_auto_transcribe_on_save(
+        &mut self,
+        saved: &SavedBeanRecording,
+        root: &Path,
+    ) -> bool {
         // Every cut belongs to the same pull. Only its final cut consumes the exclusion.
         if saved.completed_file == Some(saved.file_id) {
-            self.skip_auto_transcribe_on_save.remove(&saved.file_id)
+            self.clear_skip_auto_transcribe(root, saved.file_id)
         } else {
             self.skip_auto_transcribe_on_save.contains(&saved.file_id)
+                || self.catalog_history.has_skip_auto_transcribe(saved.file_id)
         }
     }
 
-    pub(crate) fn reset_library_custody(&mut self) {
+    pub(crate) fn reset_library_custody(&mut self, root: &Path) -> Result<(), String> {
         self.invalidate_audio_inventory_cache();
         self.reset_pull_session();
         self.auto_pull_attempted.clear();
         self.session.retain_custody_receipts(|_| false);
+        self.catalog_history.reset_skip_auto_transcribe(root)
     }
 
     pub(crate) fn invalidate_audio_inventory(&self) {

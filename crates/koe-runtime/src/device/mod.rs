@@ -183,16 +183,6 @@ impl DeviceHub {
         self.outbound.extend(self.session.refresh_frames_at(now));
     }
 
-    pub(crate) fn defer_in_flight_auto_transcribe(&mut self) {
-        let skip = &mut self.skip_auto_transcribe_on_save;
-        skip.extend(self.session.active_offline_file_id());
-        skip.extend(&self.manual_pull_queue);
-        skip.extend(self.queued_transcribe_files.keys());
-        skip.extend(self.finalized.iter().map(|recording| recording.entry.id));
-        self.queued_transcribe_files.clear();
-        self.queued_transcribe_device_key = None;
-    }
-
     pub(crate) fn reset_pull_session(&mut self) {
         self.clear_pull_requests();
         self.skip_auto_transcribe_on_save.clear();
@@ -1019,7 +1009,7 @@ impl DeviceHub {
                 .voice_note_entry_id(record.id())
                 .unwrap_or(record.id())
                 .to_owned();
-            self.skip_auto_transcribe_on_save.remove(&file_id);
+            self.clear_skip_auto_transcribe(root, file_id);
             return Ok(Some(id));
         }
         if self.realtime_busy() {
@@ -1078,7 +1068,7 @@ impl DeviceHub {
             }
         }
         if let Some(owner) = owner {
-            self.skip_auto_transcribe_on_save.remove(&file_id);
+            self.clear_skip_auto_transcribe(root, file_id);
             self.queued_transcribe_device_key = Some(owner);
             self.queued_transcribe_files
                 .insert(file_id, duration_ms.div_ceil(1000));

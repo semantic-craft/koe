@@ -125,6 +125,10 @@ impl KoeRuntime {
         let cloud = engine == SpeechEngine::Cloud;
         let was_cloud_allowed =
             self.store.state().provider.meeting_audio_policy == MeetingAudioPolicy::CloudAllowed;
+        if cloud && !was_cloud_allowed {
+            // Persist exclusions before a restart can observe the new cloud policy.
+            self.device.defer_in_flight_auto_transcribe(&self.root)?;
+        }
         let apply = |w: &mut koe_engine::product::ProductWorkspace| {
             let mut config = w.provider_configuration().clone();
             config.speech_engine = engine.clone();
@@ -145,7 +149,6 @@ impl KoeRuntime {
         if cloud {
             // Consent covers the selected members below and future audio only.
             if !was_cloud_allowed {
-                self.device.defer_in_flight_auto_transcribe();
                 self.processing.auto_transcribe.clear();
                 self.processing.pending_retry_record_id = None;
             }
