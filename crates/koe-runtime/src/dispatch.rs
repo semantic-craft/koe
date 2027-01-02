@@ -670,7 +670,7 @@ impl KoeRuntime {
                     self.disconnect_device_session(now)?;
                     self.notice = Some("已释放录音豆蓝牙控制权".into());
                 } else {
-                    self.device.clear_pull_requests();
+                    self.device.reset_pull_session();
                 }
             }
             HostIntent::SetBeanAutoDownload { enabled } => {

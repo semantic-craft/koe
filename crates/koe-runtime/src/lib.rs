@@ -1977,6 +1977,9 @@ impl KoeRuntime {
             let had_live = self.capture_saved(&saved.id);
             self.reclaim_cold_opus_wavs_protecting(&saved.id);
             self.refresh_audio_storage_summary();
+            if self.device.skip_auto_transcribe_on_save(&saved) {
+                continue;
+            }
             let already_transcribed = self.store.record_header(&saved.id).is_some_and(|h| {
                 h.segment_count() > 0 && !h.has_recoverable_partial_transcription()
             });

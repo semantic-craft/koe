@@ -791,3 +791,87 @@ fn ios_cloud_consent_excludes_previously_blocked_audio() {
     assert!(!rt.processing.has_pending_transcription("earlier"));
     assert!(listener.accept().is_err());
 }
+
+#[test]
+fn ios_cloud_consent_excludes_in_flight_bean_audio_until_explicit_retry() {
+    use crate::tests::common;
+    use koe_engine::models::OfflineFileEntry;
+
+    let dir = Sandbox::new("ios-cloud-in-flight");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    let listener = deepseek_listener(&mut rt);
+    rt.set_meeting_audio_policy("local_only").unwrap();
+    seed_bean_record(&mut rt, &dir.0, "target", 2, true);
+    dispatch(
+        &mut rt,
+        json!({"type":"set_bean_auto_download","enabled":false}),
+    );
+    let telemetry = common::build_telemetry_rx_with(b"D3200COLLAR00001", 8, 0, 0);
+    let key =
+        common::connect_simulated_bean_raw(&mut rt, "bean", NOW, Some(&telemetry), false, false);
+    let file_id = NOW as u32;
+    rt.ingest_ble_chunk(
+        &common::catalog_1b0e_rx(&[OfflineFileEntry {
+            file_id,
+            duration_ms: 800,
+            end_time: Some(file_id + 1),
+        }]),
+        NOW,
+    );
+    let queue = json!({"type":"queue_bean_recording","fileId":file_id});
+    let snap = dispatch(&mut rt, queue.clone());
+    assert_eq!(snap["device"]["files"][0]["queuedForTranscribe"], true);
+    rt.ingest_ble_chunk(
+        &common::build_head_rx(&key, file_id, 40 * 166, &[7; 32], &[8; 16], &[9; 16]),
+        NOW,
+    );
+    rt.ingest_ble_chunk(
+        &common::build_encrypted_slices_rx(&[7; 32], &[8; 16], 0..20),
+        NOW,
+    );
+    assert_eq!(
+        rt.device.test_session().active_offline_file_id(),
+        Some(file_id)
+    );
+
+    let snap = dispatch(
+        &mut rt,
+        json!({"type":"resolve_speech_and_transcribe","engine":"cloud","allowCloudAudio":true,"recordId":"target"}),
+    );
+    assert!(snap["error"].is_null(), "{}", snap["error"]);
+    reply_deepseek(&mut rt, &listener, 0, Some("已确认"));
+    drain_deepseek(&mut rt, "target");
+    assert_eq!(rt.store.record_header("target").unwrap().segment_count(), 1);
+
+    // Inspect the save before the scheduler can consume a mistaken queue entry.
+    rt.device.ingest_ble_chunk(
+        &common::build_encrypted_slices_rx(&[7; 32], &[8; 16], 20..40),
+        NOW,
+    );
+    rt.device.ingest_ble_chunk(
+        &common::build_rx_frame(0x1a, 0x0a, &file_id.to_le_bytes()),
+        NOW,
+    );
+    rt.save_device_recordings(NOW).unwrap();
+    let snap = rt.snapshot(NOW);
+    let id = snap["device"]["files"][0]["entryRecordId"]
+        .as_str()
+        .unwrap();
+    assert!(!fs::read(recording_assets::opus_path(&dir.0, id).unwrap())
+        .unwrap()
+        .is_empty());
+    assert!(!rt.processing.is_auto_transcribe_queued(id));
+    rt.drive_analysis_queue();
+    assert!(!rt.processing.has_pending_transcription(id));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let snap = dispatch(&mut rt, queue);
+    assert!(snap["error"].is_null(), "{}", snap["error"]);
+    reply_deepseek(&mut rt, &listener, 0, Some("主动转写"));
+    drain_deepseek(&mut rt, id);
+    assert_eq!(rt.store.record_header(id).unwrap().segment_count(), 1);
+}

@@ -99,6 +99,7 @@ pub(super) struct CatalogRecord<'a> {
 }
 
 pub(crate) struct SavedBeanRecording {
+    file_id: u32,
     pub(crate) id: String,
     pub(crate) was_trashed: bool,
     pub(crate) should_auto_transcribe: bool,
@@ -372,9 +373,18 @@ impl DeviceHub {
         }
     }
 
+    pub(crate) fn skip_auto_transcribe_on_save(&mut self, saved: &SavedBeanRecording) -> bool {
+        // Every cut belongs to the same pull. Only its final cut consumes the exclusion.
+        if saved.completed_file == Some(saved.file_id) {
+            self.skip_auto_transcribe_on_save.remove(&saved.file_id)
+        } else {
+            self.skip_auto_transcribe_on_save.contains(&saved.file_id)
+        }
+    }
+
     pub(crate) fn reset_library_custody(&mut self) {
         self.invalidate_audio_inventory_cache();
-        self.clear_pull_requests();
+        self.reset_pull_session();
         self.auto_pull_attempted.clear();
         self.session.retain_custody_receipts(|_| false);
     }
@@ -1715,6 +1725,7 @@ impl DeviceHub {
                 let mut saved_items = VecDeque::with_capacity(prepared.len());
                 for seg in prepared {
                     saved_items.push_back(SavedBeanRecording {
+                        file_id: entry.id,
                         id: seg.id,
                         was_trashed: seg.was_trashed,
                         reset_live_speech: false,
@@ -1951,6 +1962,7 @@ impl DeviceHub {
                 ctx.targets.pop_front();
             }
             Ok(Some(SavedBeanRecording {
+                file_id: entry.id,
                 id,
                 was_trashed,
                 reset_live_speech,

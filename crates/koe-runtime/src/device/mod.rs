@@ -88,6 +88,7 @@ pub(crate) struct DeviceHub {
     auto_pull_attempted: std::collections::BTreeSet<u32>,
     queued_transcribe_device_key: Option<String>,
     queued_transcribe_files: BTreeMap<u32, u32>,
+    skip_auto_transcribe_on_save: std::collections::BTreeSet<u32>,
     manual_pull_queue: VecDeque<u32>,
     manual_pull_durations: HashMap<u32, u32>,
     manual_pull_known_trashed: HashMap<u32, usize>,
@@ -182,6 +183,21 @@ impl DeviceHub {
         self.outbound.extend(self.session.refresh_frames_at(now));
     }
 
+    pub(crate) fn defer_in_flight_auto_transcribe(&mut self) {
+        let skip = &mut self.skip_auto_transcribe_on_save;
+        skip.extend(self.session.active_offline_file_id());
+        skip.extend(&self.manual_pull_queue);
+        skip.extend(self.queued_transcribe_files.keys());
+        skip.extend(self.finalized.iter().map(|recording| recording.entry.id));
+        self.queued_transcribe_files.clear();
+        self.queued_transcribe_device_key = None;
+    }
+
+    pub(crate) fn reset_pull_session(&mut self) {
+        self.clear_pull_requests();
+        self.skip_auto_transcribe_on_save.clear();
+    }
+
     pub(crate) fn clear_pull_requests(&mut self) {
         self.preempting = false;
         self.queued_transcribe_device_key = None;
@@ -196,7 +212,7 @@ impl DeviceHub {
 
     fn disconnect(&mut self) {
         self.catalog_history.reset_link();
-        self.clear_pull_requests();
+        self.reset_pull_session();
         self.explicitly_disconnected = true;
         self.explicit_disconnect_count = self.explicit_disconnect_count.saturating_add(1);
         self.connection = None;
@@ -399,7 +415,7 @@ impl DeviceHub {
                 {
                     self.session
                         .detach_previous_recorder(outcome.catalog_updated);
-                    self.clear_pull_requests();
+                    self.reset_pull_session();
                     self.resume_after_disconnect = false;
                     self.auto_pull_attempted.clear();
                 }
@@ -691,6 +707,7 @@ impl DeviceHub {
             auto_pull_attempted: Default::default(),
             queued_transcribe_device_key: None,
             queued_transcribe_files: BTreeMap::new(),
+            skip_auto_transcribe_on_save: Default::default(),
             manual_pull_queue: VecDeque::new(),
             manual_pull_durations: HashMap::new(),
             manual_pull_known_trashed: HashMap::new(),
@@ -998,12 +1015,12 @@ impl DeviceHub {
             let record = entry
                 .and_then(|e| e.latest_record)
                 .ok_or("录音已删除或无法打开")?;
-            return Ok(Some(
-                store
-                    .voice_note_entry_id(record.id())
-                    .unwrap_or(record.id())
-                    .to_owned(),
-            ));
+            let id = store
+                .voice_note_entry_id(record.id())
+                .unwrap_or(record.id())
+                .to_owned();
+            self.skip_auto_transcribe_on_save.remove(&file_id);
+            return Ok(Some(id));
         }
         if self.realtime_busy() {
             return Err("请等待当前录制结束".into());
@@ -1061,6 +1078,7 @@ impl DeviceHub {
             }
         }
         if let Some(owner) = owner {
+            self.skip_auto_transcribe_on_save.remove(&file_id);
             self.queued_transcribe_device_key = Some(owner);
             self.queued_transcribe_files
                 .insert(file_id, duration_ms.div_ceil(1000));

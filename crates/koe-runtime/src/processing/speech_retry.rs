@@ -145,6 +145,7 @@ impl KoeRuntime {
         if cloud {
             // Consent covers the selected members below and future audio only.
             if !was_cloud_allowed {
+                self.device.defer_in_flight_auto_transcribe();
                 self.processing.auto_transcribe.clear();
                 self.processing.pending_retry_record_id = None;
             }

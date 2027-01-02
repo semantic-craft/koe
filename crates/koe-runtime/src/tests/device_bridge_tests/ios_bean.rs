@@ -189,23 +189,13 @@ fn ios_preemption_rejection_disconnect_and_device_identity() {
     }
 }
 
-#[test]
-fn ios_multiple_cuts_enqueued_before_consumption_preserve_reader() {
+fn stage_multiple_cuts(rt: &mut KoeRuntime) {
     use koe_engine::session::{FinalizedRecording, RecordingEntry};
-    let (_dir, mut rt) = ios();
     rt.set_all_day_vad_config(koe_engine::VadSegmenterConfig {
         soft_min_ms: 90_020,
         hard_max_ms: 90_020,
         ..Default::default()
     });
-    let s = send(
-        &mut rt,
-        json!({"type":"create_note","title":"reading","text":"stay here"}),
-    );
-    let reader = s["selectedRecordId"].as_str().unwrap();
-    connect_simulated_bean(&mut rt, "bean", NOW);
-    rt.ingest_ble_chunk(&build_catalog_1b0e_rx(&[(F, 181_000, F + 181)]), NOW);
-    queue(&mut rt, F, false);
     let mut frame = [0; OPUS_FRAME_BYTES];
     frame[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
     let mut audio = frame.repeat(178_000 / 20);
@@ -225,6 +215,56 @@ fn ios_multiple_cuts_enqueued_before_consumption_preserve_reader() {
         is_complete: true,
         base_slice_offset: 0,
     });
+}
+
+#[test]
+fn ios_cloud_consent_excludes_every_finalized_bean_cut() {
+    let (_dir, mut rt) = ios();
+    stage_multiple_cuts(&mut rt);
+    rt.resolve_speech("cloud", None, true, false).unwrap();
+    rt.save_device_recordings(NOW + 86400).unwrap();
+    let note = rt
+        .store
+        .voice_note_for_batch(&format!("bean-offline-{F}"))
+        .unwrap();
+    assert_eq!(note.members.len(), 2);
+    for member in &note.members {
+        assert!(!rt.processing.is_auto_transcribe_queued(&member.record_id));
+    }
+}
+
+#[test]
+fn ios_cloud_consent_allows_explicit_requeue_during_download() {
+    let (_dir, mut rt) = ios();
+    let key = connect_simulated_bean(&mut rt, "bean", NOW);
+    page(&mut rt, &[F, F - 1]);
+    queue(&mut rt, F, false);
+    queue(&mut rt, F - 1, false);
+    rt.resolve_speech("cloud", None, true, false).unwrap();
+    assert!(!rt.device.queued_for_transcribe(F));
+    assert!(!rt.device.queued_for_transcribe(F - 1));
+    queue(&mut rt, F, false);
+    audio(&mut rt, &key, 0, 40);
+    let snap = rt.snapshot(NOW);
+    let id = snap["device"]["files"][0]["entryRecordId"]
+        .as_str()
+        .unwrap();
+    assert!(rt.processing.is_auto_transcribe_queued(id));
+    assert!(!rt.device.queued_for_transcribe(F - 1));
+}
+
+#[test]
+fn ios_multiple_cuts_enqueued_before_consumption_preserve_reader() {
+    let (_dir, mut rt) = ios();
+    let s = send(
+        &mut rt,
+        json!({"type":"create_note","title":"reading","text":"stay here"}),
+    );
+    let reader = s["selectedRecordId"].as_str().unwrap();
+    connect_simulated_bean(&mut rt, "bean", NOW);
+    rt.ingest_ble_chunk(&build_catalog_1b0e_rx(&[(F, 181_000, F + 181)]), NOW);
+    queue(&mut rt, F, false);
+    stage_multiple_cuts(&mut rt);
     rt.save_device_recordings(NOW + 86400).unwrap();
     let note = rt
         .store
