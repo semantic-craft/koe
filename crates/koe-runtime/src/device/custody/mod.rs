@@ -374,18 +374,18 @@ impl DeviceHub {
     }
 
     pub(crate) fn defer_in_flight_auto_transcribe(&mut self, root: &Path) -> Result<(), String> {
-        // An explicit disconnect can leave only the recorder's disk checkpoint.
-        let mut ids = self
-            .ensure_offline_staging(root)
-            .map_or_else(BTreeSet::new, |staging| staging.part_ids());
+        // Consent can precede the first reconnect after a restart.
+        let mut by_owner = DiskBeanPullStaging::all_owner_part_ids(root);
+        let mut ids = BTreeSet::new();
         ids.extend(self.session.active_offline_file_id());
         ids.extend(&self.manual_pull_queue);
         ids.extend(self.queued_transcribe_files.keys());
         ids.extend(self.finalized.iter().map(|recording| recording.entry.id));
-        if !ids.is_empty() {
-            self.catalog_history
-                .mark_skip_auto_transcribe(root, ids.iter().copied())?;
+        if let Some(owner) = self.catalog_history.confirmed_owner() {
+            by_owner.entry(owner.to_owned()).or_default().extend(&ids);
         }
+        self.catalog_history
+            .mark_skip_auto_transcribe_for_owners(root, by_owner)?;
         self.skip_auto_transcribe_on_save.extend(ids);
         self.queued_transcribe_files.clear();
         self.queued_transcribe_device_key = None;

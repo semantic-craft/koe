@@ -812,11 +812,17 @@ fn ios_cloud_consent_excludes_bean_checkpoint_already_on_disk() {
     check_bean_consent(BeanPull::CheckpointOnly);
 }
 
+#[test]
+fn ios_cloud_consent_excludes_bean_checkpoint_after_restart_before_reconnect() {
+    check_bean_consent(BeanPull::RestartBeforeConsent);
+}
+
 enum BeanPull {
     Continuous,
     Disconnect,
     ReleaseAndRestart,
     CheckpointOnly,
+    RestartBeforeConsent,
 }
 
 fn check_bean_consent(pull: BeanPull) {
@@ -859,10 +865,18 @@ fn check_bean_consent(pull: BeanPull) {
         rt.device.test_session().active_offline_file_id(),
         Some(file_id)
     );
-    if matches!(pull, BeanPull::CheckpointOnly) {
+    if matches!(
+        pull,
+        BeanPull::CheckpointOnly | BeanPull::RestartBeforeConsent
+    ) {
         let snap = dispatch(&mut rt, json!({"type":"device_disconnect"}));
         assert_eq!(snap["device"]["connected"], false);
         assert_eq!(rt.device.test_session().active_offline_file_id(), None);
+    }
+    if matches!(pull, BeanPull::RestartBeforeConsent) {
+        drop(rt);
+        rt = KoeRuntime::open(&dir.0).unwrap();
+        rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
     }
 
     let snap = dispatch(
@@ -877,7 +891,7 @@ fn check_bean_consent(pull: BeanPull) {
     let action = match pull {
         BeanPull::Disconnect => Some("device_disconnect"),
         BeanPull::ReleaseAndRestart => Some("device_release"),
-        BeanPull::Continuous | BeanPull::CheckpointOnly => None,
+        BeanPull::Continuous | BeanPull::CheckpointOnly | BeanPull::RestartBeforeConsent => None,
     };
     if let Some(action) = action {
         let snap = dispatch(&mut rt, json!({"type":action}));

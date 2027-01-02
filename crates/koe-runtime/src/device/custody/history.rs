@@ -126,6 +126,7 @@ impl CatalogHistory {
         (!self.staging_owner.starts_with("unknown-")).then_some(self.staging_owner.as_str())
     }
 
+    #[cfg(test)]
     pub(super) fn mark_skip_auto_transcribe(
         &mut self,
         root: &Path,
@@ -134,9 +135,25 @@ impl CatalogHistory {
         let Some(key) = self.confirmed_owner() else {
             return Ok(());
         };
-        let listing = self.disk.devices.entry(key.to_owned()).or_default();
-        listing.skip_auto_transcribe.extend(ids);
-        if !self.unreadable {
+        let by_owner = BTreeMap::from([(key.to_owned(), ids.into_iter().collect())]);
+        self.mark_skip_auto_transcribe_for_owners(root, by_owner)
+    }
+
+    pub(super) fn mark_skip_auto_transcribe_for_owners(
+        &mut self,
+        root: &Path,
+        by_owner: BTreeMap<String, BTreeSet<u32>>,
+    ) -> Result<(), String> {
+        let mut changed = false;
+        for (owner, ids) in by_owner {
+            if ids.is_empty() {
+                continue;
+            }
+            let listing = self.disk.devices.entry(owner).or_default();
+            listing.skip_auto_transcribe.extend(ids);
+            changed = true;
+        }
+        if changed && !self.unreadable {
             self.disk.save(root)?;
         }
         Ok(())

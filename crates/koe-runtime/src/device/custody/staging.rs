@@ -12,7 +12,7 @@ use koe_engine::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -85,23 +85,49 @@ impl DiskBeanPullStaging {
         self.root.join(STAGING_DIR_NAME)
     }
 
-    pub(super) fn part_ids(&self) -> BTreeSet<u32> {
-        let dir = self.staging_dir();
+    fn for_each_part(root: &Path, mut visit: impl FnMut(&str, u32)) {
+        let dir = root.join(STAGING_DIR_NAME);
         if reject_symlink_path(&dir).is_err() {
-            return BTreeSet::new();
+            return;
         }
-        fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.ok()?.file_name();
-                let (owner, id) = name.to_str()?.strip_suffix(".part")?.split_once('.')?;
-                if owner != self.owner {
-                    return None;
-                }
-                id.parse().ok()
-            })
-            .collect()
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some((owner, id)) = name
+                .to_str()
+                .and_then(|s| s.strip_suffix(".part")?.split_once('.'))
+            else {
+                continue;
+            };
+            if owner.is_empty() || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            if let Ok(id) = id.parse() {
+                visit(owner, id);
+            }
+        }
+    }
+
+    pub(super) fn part_ids(&self) -> BTreeSet<u32> {
+        let mut ids = BTreeSet::new();
+        Self::for_each_part(&self.root, |owner, id| {
+            if owner == self.owner {
+                ids.insert(id);
+            }
+        });
+        ids
+    }
+
+    pub(super) fn all_owner_part_ids(root: &Path) -> BTreeMap<String, BTreeSet<u32>> {
+        let mut by_owner = BTreeMap::<String, BTreeSet<u32>>::new();
+        Self::for_each_part(root, |owner, id| {
+            if !owner.starts_with("unknown-") {
+                by_owner.entry(owner.to_owned()).or_default().insert(id);
+            }
+        });
+        by_owner
     }
 
     pub(super) fn part_path(&self, file_id: u32) -> PathBuf {
