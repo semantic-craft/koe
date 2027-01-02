@@ -23,7 +23,9 @@ final class IOSDjiImportAndLaneTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: root.lastPathComponent) }
         let importer = DjiStagedVolumeImporter(store: store, stagingRoot: root.appendingPathComponent("stage"), defaults: defaults)
         let today = IOSTodayView(store: store, onOpenDevice: {}, onOpenWorkspace: { _ in }).environment(importer)
-        let initial = try today.inspect().find(IOSDjiImportCard.self)
+        XCTAssertThrowsError(try today.inspect().find(IOSDjiImportCard.self))
+        let phone = IOSPhoneCaptureSheet(store: store, onOpenWorkspace: { _ in }).environment(importer)
+        let initial = try phone.inspect().find(IOSDjiImportCard.self)
         let toggle = "dji-case-card-toggle"
         let sheet = IOSDeviceSheetView(store: store).environment(importer)
         let secondary = try sheet.inspect().find(IOSDjiImportCard.self)
@@ -41,7 +43,7 @@ final class IOSDjiImportAndLaneTests: XCTestCase {
         try FileManager.default.createDirectory(at: volume, withIntermediateDirectories: true)
         try Data([1]).write(to: volume.appendingPathComponent("DJI_20261217_100000.wav"))
         try await importer.remember(volume)
-        let remembered = try today.inspect().find(IOSDjiImportCard.self)
+        let remembered = try phone.inspect().find(IOSDjiImportCard.self)
         XCTAssertNoThrow(try remembered.find(viewWithAccessibilityIdentifier: "dji-import-refresh"))
         XCTAssertNoThrow(try remembered.find(text: "再选第 2 支"))
         try card.inspect().find(viewWithAccessibilityIdentifier: toggle).button().tap()

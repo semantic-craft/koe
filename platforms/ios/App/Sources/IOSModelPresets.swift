@@ -9,12 +9,15 @@ struct IOSModelPresets: View {
         Button("Qwen 语音 + DeepSeek 文本") { applyPreset("hybrid") }
         Button("豆包 2.0 语音 + DeepSeek 文本") { applyPreset("doubao-hybrid") }
         Button("DeepSeek 官方全套") { applyPreset("deepseek-full") }
-        Button("恢复官方默认") { applyPreset("hybrid") }
+        Button("恢复官方默认") {
+            guard store.sendReturningError(.setMeetingAudioPolicy(policy: "local_only")) == nil,
+                  store.sendReturningError(.configureSpeech(engine: "apple_speech")) == nil else { return }
+            applyPreset("hybrid")
+        }
             .accessibilityIdentifier("settings-restore-official-defaults")
     }
 
     private func applyPreset(_ preset: String) {
-        if store.settings.speech.engine != "cloud", store.sendReturningError(.configureSpeech(engine: "cloud")) != nil { return }
         draft.applyPreset(preset, catalog: store.settings.provider.effectiveCatalog)
     }
 }

@@ -187,7 +187,9 @@ final class IOSDetailWorkflowTests: XCTestCase {
         draft.customChatEndpoint = "https://example.invalid/chat"
         let presets = IOSModelPresets(store: store, draft: Binding(get: { draft }, set: { draft = $0 }))
         try presets.inspect().find(viewWithAccessibilityIdentifier: "settings-restore-official-defaults").button().tap()
-        XCTAssertEqual(draft.matchedPreset(speechEngine: store.settings.speech.engine,
+        XCTAssertEqual(store.settings.speech.engine, "apple_speech")
+        XCTAssertEqual(store.settings.provider.meetingAudioPolicy, "local_only")
+        XCTAssertEqual(draft.matchedPreset(speechEngine: "cloud",
                                            catalog: store.settings.provider.effectiveCatalog), "hybrid")
         XCTAssertEqual(draft.customAsrEndpoint, "")
         XCTAssertEqual(draft.customChatEndpoint, "")
@@ -339,6 +341,17 @@ final class IOSDetailWorkflowTests: XCTestCase {
             scroll.setContentOffset(.zero, animated: false)
             XCTAssertEqual(scroll.contentOffset.y, 0, accuracy: 1)
         }
+    }
+
+    func testTimestampExplicitlyPlaysAfterSilentJump() throws {
+        let source = try timedHighlight()
+        let detail = try XCTUnwrap(store.recordDetail.detail)
+        let segment = try XCTUnwrap(detail.segment(for: source))
+        store.send(detail.openSourceCommand(for: source))
+        XCTAssertFalse(store.playback.isPlaying)
+        let timestamp = IOSSegmentPlaybackButton(store: store, recordID: detail.id, segment: segment, detail: detail)
+        try timestamp.inspect().find(ViewType.Button.self).tap()
+        XCTAssertTrue(store.playback.isPlaying)
     }
 
     func testTimedSourceCanSeekWithoutRetainedAudioAndUntimedTextCannot() throws {

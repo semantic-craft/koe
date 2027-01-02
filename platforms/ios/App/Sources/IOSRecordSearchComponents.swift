@@ -13,12 +13,12 @@ struct IOSRecordSearchHitRow: View {
                     if let category = hit.categoryLabel {
                         IOSBadge(category, tint: IOSColors.textSecondary)
                     }
-                    Text(record.title)
+                    Text(record.displayTitle ?? record.title)
                         .font(IOSFonts.headline)
                         .foregroundStyle(IOSColors.textPrimary)
                         .lineLimit(1)
                     Spacer()
-                    IOSBadge(record.modeLabel, tint: IOSColors.textSecondary)
+                    if record.beanOfflineNote != true { IOSBadge(record.modeLabel, tint: IOSColors.textSecondary) }
                 }
 
                 if let snippet = hit.visibleSnippet {
@@ -134,46 +134,38 @@ struct IOSRecordCardRow: View {
     let record: RecordSnapshot
 
     var body: some View {
-        IOSCard {
+        HStack(spacing: 12) {
+            Image(systemName: "waveform")
+                .font(.title).foregroundStyle(IOSColors.brand)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .center, spacing: 8) {
-                    Text(record.title)
-                        .font(IOSFonts.headline)
-                        .foregroundStyle(IOSColors.textPrimary)
-                        .lineLimit(1)
-                    Spacer()
-                    IOSBadge(record.modeLabel, tint: IOSColors.textSecondary)
+                Text(record.displayTitle ?? record.title)
+                    .font(IOSFonts.subheadlineSemibold)
+                    .foregroundStyle(IOSColors.textPrimary)
+                    .lineLimit(2)
+                let time = IOSRecordingLabel.time(record.createdAtEpochSec)
+                let length = record.durationMs > 0 ? IOSRecordingLabel.duration(record.durationMs) : "\(record.segmentCount) 段"
+                Text("\(time) · \(length)")
+                    .font(IOSFonts.footnote).foregroundStyle(IOSColors.textSecondary).monospacedDigit()
+                HStack(spacing: 6) {
+                    if record.beanOfflineNote != true { Text(record.modeLabel) }
+                    if let project = record.project, !project.isEmpty { Text(project) }
                 }
-
-                if let project = record.project?.trimmingCharacters(in: .whitespacesAndNewlines), !project.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        IOSBadge(project, tint: IOSColors.brand)
-                    }
-                    .scrollBounceBehavior(.basedOnSize)
-                }
-
-                if let preview = record.listPreview {
-                    Text(preview)
-                        .font(IOSFonts.footnote)
-                        .foregroundStyle(IOSColors.textSecondary)
-                        .lineLimit(2)
-                }
-
-                HStack(spacing: 8) {
-                    Text(TimeLabel.date(record.createdAtEpochSec))
-                    Text("·")
-                    Text(record.durationMs > 0 ? TimeLabel.duration(record.durationMs) : "\(record.segmentCount) 段")
-                        .monospacedDigit()
-                    Text("·")
-                    Text(record.status)
-                    Spacer()
-                    if record.archived {
-                        IOSBadge("已归档", tint: IOSColors.textMuted)
-                    }
-                }
-                .font(IOSFonts.caption)
-                .foregroundStyle(IOSColors.textMuted)
+                .font(IOSFonts.caption).foregroundStyle(IOSColors.textMuted)
             }
+            Spacer(minLength: 2)
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(record.status)
+                    .font(IOSFonts.footnoteMedium)
+                    .foregroundStyle(record.recordStage == "ready" ? IOSColors.success : IOSColors.textSecondary)
+                if record.archived { IOSBadge("已归档", tint: IOSColors.textMuted) }
+            }
+            Image(systemName: "chevron.right").font(IOSFonts.caption).foregroundStyle(IOSColors.textMuted)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minHeight: 84)
+        .background(IOSColors.surface1)
+        .overlay(alignment: .bottom) { IOSColors.border.frame(height: 0.5).padding(.horizontal, 14) }
     }
 }

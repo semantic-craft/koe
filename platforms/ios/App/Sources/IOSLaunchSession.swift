@@ -78,14 +78,6 @@ final class IOSLaunchSession {
         #else
         let useRadio = allowsCoreBluetooth
         #endif
-        let audioSession = IOSAudioSession()
-        coordinator = IOSHostCoordinator(store: store, actions: bridgeActions, source: source,
-                                         audioSession: audioSession, allowsCoreBluetooth: useRadio,
-                                         bluetoothBridge: bluetoothBridge, restoreIdentifiers: restoreIdentifiers,
-                                         allowsLocalSpeech: config.snapshotFixturePath == nil,
-                                         inboxBookmarkDefaults: inboxBookmarkDefaults)
-        inputMonitor = IOSAudioInputMonitor(store: store, audioSession: audioSession)
-
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.10.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "26"
         store.send(
@@ -99,6 +91,14 @@ final class IOSLaunchSession {
                 nativeSpeechLabel: "Apple 本机"
             )
         )
+
+        let audioSession = IOSAudioSession()
+        coordinator = IOSHostCoordinator(store: store, actions: bridgeActions, source: source,
+                                         audioSession: audioSession, allowsCoreBluetooth: useRadio,
+                                         bluetoothBridge: bluetoothBridge, restoreIdentifiers: restoreIdentifiers,
+                                         allowsLocalSpeech: config.snapshotFixturePath == nil,
+                                         inboxBookmarkDefaults: inboxBookmarkDefaults)
+        inputMonitor = IOSAudioInputMonitor(store: store, audioSession: audioSession)
 
         inputMonitor.start()
         #if DEBUG

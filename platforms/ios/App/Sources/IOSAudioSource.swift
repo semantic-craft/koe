@@ -321,13 +321,13 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
             engineToken = nil
         }
         guard let object = target.notificationObject else { return }
+        let identity = ObjectIdentifier(target)
         engineToken = center.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: object,
             queue: nil
-        ) { [weak self, weak target] _ in
-            guard let target else { return }
-            self?.handleConfigurationChange(for: target)
+        ) { [weak self] _ in
+            self?.handleConfigurationChange(for: identity)
         }
     }
 
@@ -490,7 +490,9 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
         }
     }
 
-    private func handleConfigurationChange(for observedEngine: any IOSCaptureEngine) {
+    private func handleConfigurationChange(for identity: ObjectIdentifier) {
+        let current = lifecycleLock.withLock { engine }
+        guard let observedEngine = current, ObjectIdentifier(observedEngine) == identity else { return }
         let running = observedEngine.isRunning
         var failure: (@Sendable (String) -> Void, String)?
         var resources: DetachedResources?

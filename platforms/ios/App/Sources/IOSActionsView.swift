@@ -1,7 +1,8 @@
 import KoeAppleCore
 import SwiftUI
 
-private enum IOSActionsSegment: String, CaseIterable, Identifiable {
+enum IOSActionsSegment: String, CaseIterable, Identifiable {
+    case all = "全部录音"
     case tasks = "待办"
     case memories = "记忆"
 
@@ -12,7 +13,7 @@ struct IOSActionsView: View {
     let store: HostSessionStore
     let onOpenSource: (SourceSnapshot) -> Void
 
-    @State private var selectedSegment: IOSActionsSegment = .tasks
+    let selectedSegment: IOSActionsSegment
 
     @State private var taskFilter: IOSTaskFilter = .pending
     @State private var memoryFilter: IOSMemoryFilter = .proposed
@@ -23,14 +24,6 @@ struct IOSActionsView: View {
 
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                Picker("行动分类", selection: $selectedSegment) {
-                    ForEach(IOSActionsSegment.allCases) { segment in
-                        Text(segment.rawValue).tag(segment).accessibilityIdentifier("review-section-\(segment.rawValue)")
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         if selectedSegment == .tasks {
@@ -59,6 +52,7 @@ struct IOSActionsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     switch selectedSegment {
+                    case .all: EmptyView()
                     case .tasks:
                         if activeTasks.isEmpty {
                             IOSEmptyState(
@@ -91,8 +85,6 @@ struct IOSActionsView: View {
             }
             .background(IOSColors.bgPanel)
         }
-        .navigationTitle("行动")
-        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

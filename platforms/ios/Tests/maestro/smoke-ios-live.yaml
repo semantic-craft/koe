@@ -1,31 +1,36 @@
 appId: com.semanticcraft.koe.ios
 ---
 - extendedWaitUntil:
-    visible: {id: "today-bean-device"}
+    visible: {id: "bean-connect"}
     timeout: 15000
 - assertNotVisible: {id: "quick-note-input"}
 - assertNotVisible: ".*MicrophoneBuiltIn.*"
 - takeScreenshot: today_devices
-- tapOn: {id: "today-bean-device"}
+- tapOn: {id: "device-status-pill"}
 - assertVisible: {id: "bean-recording-guide"}
 - takeScreenshot: bean_guide
 - tapOn: {id: "device-sheet-close"}
+- scrollUntilVisible:
+    element: {id: "phone-capture"}
+    direction: DOWN
+- tapOn: {id: "phone-capture"}
 - tapOn: {id: "dji-case-card-toggle"}
 - assertVisible: {id: "dji-recording-guide"}
 - assertVisible: {id: "dji-import-select"}
 - takeScreenshot: dji_guide
 - tapOn: {id: "dji-case-card-toggle"}
 - assertVisible: {id: "mode-switch-notes"}
+- tapOn: {id: "phone-close"}
 - tapOn: "记录"
 - assertVisible: {id: "records-search-input"}
-- tapOn: "行动"
-- extendedWaitUntil:
-    visible: "待办"
-    timeout: 5000
-- tapOn: "问 AI"
-- extendedWaitUntil:
-    visible: "全部记录"
-    timeout: 5000
+- tapOn: "待办 .*"
+- assertVisible: "暂无待办事项"
+- tapOn: "记忆 .*"
+- assertVisible: "暂无记忆条目"
+- tapOn: "全部录音"
+- tapOn: {id: "records-ask"}
+- assertVisible: "全部记录"
+- tapOn: "录音"
 - tapOn:
     id: "settings-button"
 - extendedWaitUntil:
@@ -38,12 +43,13 @@ appId: com.semanticcraft.koe.ios
     direction: DOWN
 - tapOn:
     id: "settings-speech-engine"
-- tapOn: "云端识别"
-- assertVisible: ".*云端识别.*"
+    point: "92%,50%"
+- tapOn: "允许上传并开启云端识别"
+- assertVisible: {id: "settings-speech-engine", checked: true}
 - tapOn:
     id: "settings-speech-engine"
-- tapOn: "Apple 本机"
-- assertVisible: ".*Apple 本机.*"
+    point: "92%,50%"
+- assertVisible: {id: "settings-speech-engine", checked: false}
 - scrollUntilVisible:
     element:
       id: "settings-llm-model"

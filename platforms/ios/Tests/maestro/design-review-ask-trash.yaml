@@ -1,13 +1,14 @@
 appId: com.semanticcraft.koe.ios
 ---
-- tapOn: "行动"
+- tapOn: "记录"
+- tapOn: "待办 .*"
 - assertVisible: "待确认"
 - assertNotVisible: "标记已完成"
 - tapOn: {id: "review-accept-item-1"}
 - tapOn: {id: "review-dismiss-item-3"}
 - tapOn: "已忽略"
 - tapOn: {id: "review-reset-item-3"}
-- tapOn: "记忆"
+- tapOn: "记忆 .*"
 - tapOn: {id: "review-accept-item-2"}
 - tapOn: {id: "review-dismiss-item-4"}
 - tapOn: "已忽略"
@@ -15,6 +16,7 @@ appId: com.semanticcraft.koe.ios
 - tapOn: "待确认"
 - assertVisible: {id: "review-accept-item-4"}
 - takeScreenshot: actions
+- tapOn: "全部录音"
 - runFlow: design-ask.yaml
 - tapOn: "记录"
 - tapOn: "记录"
@@ -25,9 +27,8 @@ appId: com.semanticcraft.koe.ios
 - tapOn: "M9Archive"
 - tapOn: {id: "detail-archive"}
 - tapOn: "记录"
-- swipe:
-    from: {id: "records-filter-inbox"}
-    direction: LEFT
+- tapOn: {id: "records-menu"}
+- tapOn: {id: "records-filter-menu"}
 - tapOn: {id: "records-filter-archived"}
 - extendedWaitUntil:
     visible: "M9Archive"
@@ -42,9 +43,8 @@ appId: com.semanticcraft.koe.ios
 - swipe:
     from: {id: "records-row-.*"}
     direction: RIGHT
-- swipe:
-    from: {id: "records-filter-allDay"}
-    direction: RIGHT
+- tapOn: {id: "records-menu"}
+- tapOn: {id: "records-filter-menu"}
 - tapOn: {id: "records-filter-all"}
 - scrollUntilVisible:
     element: "M9Disposable"
