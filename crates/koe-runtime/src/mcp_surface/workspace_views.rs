@@ -27,7 +27,7 @@ pub(in crate::mcp_surface) fn redact_dji_value(mut dji: Value) -> Value {
 
 impl KoeRuntime {
     pub(in crate::mcp_surface) fn mcp_dji_redacted_json(&self) -> Value {
-        let raw = serde_json::to_value(self.device.snapshot_dtos(&self.root, &self.store, None, 0).1)
+        let raw = serde_json::to_value(self.device.snapshot_dtos(self, None, 0).1)
             .unwrap_or(Value::Null);
         redact_dji_value(raw)
     }

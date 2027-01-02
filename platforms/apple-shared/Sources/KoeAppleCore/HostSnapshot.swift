@@ -100,6 +100,9 @@ extension SegmentSnapshot {
 }
 
 public struct RecordSnapshot: Codable, Equatable, Identifiable, Sendable {
+    public let displayTitle: String?
+    public let beanOfflineNote: Bool?
+    public let recordStage: String?
     public let id: String
     public let title: String
     public let createdAtEpochSec: UInt64
@@ -118,6 +121,7 @@ public struct RecordSnapshot: Codable, Equatable, Identifiable, Sendable {
     public var project: String?
 
     private enum CodingKeys: String, CodingKey {
+        case displayTitle, beanOfflineNote, recordStage
         case id, title, createdAtEpochSec, durationMs, source, status, segmentCount, preview, summaryPreview
         case archived, canTrash, isTranscribing, runId, ordinal, mode, project
     }
@@ -137,8 +141,14 @@ public struct RecordSnapshot: Codable, Equatable, Identifiable, Sendable {
         runId: String? = nil,
         ordinal: UInt64? = nil,
         mode: String? = nil,
-        project: String? = nil
+        project: String? = nil,
+        displayTitle: String? = nil,
+        beanOfflineNote: Bool? = nil,
+        recordStage: String? = nil
     ) {
+        self.displayTitle = displayTitle
+        self.beanOfflineNote = beanOfflineNote
+        self.recordStage = recordStage
         self.id = id
         self.title = title
         self.createdAtEpochSec = createdAtEpochSec
@@ -160,6 +170,9 @@ public struct RecordSnapshot: Codable, Equatable, Identifiable, Sendable {
 extension RecordSnapshot {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        displayTitle = try c.decodeIfPresent(String.self, forKey: .displayTitle)
+        beanOfflineNote = try c.decodeIfPresent(Bool.self, forKey: .beanOfflineNote)
+        recordStage = try c.decodeIfPresent(String.self, forKey: .recordStage)
         id = try c.decode(String.self, forKey: .id)
         title = try c.decode(String.self, forKey: .title)
         createdAtEpochSec = try c.decode(UInt64.self, forKey: .createdAtEpochSec)
@@ -259,6 +272,10 @@ public struct SummarySectionItem: Identifiable, Equatable, Sendable {
 }
 
 public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
+    public let displayTitle: String?
+    public let beanOfflineNote: Bool?
+    public let recordStage: String?
+    public let needsTextSummaryConsent: Bool
     public let id: String
     public let title: String
     public let createdAtEpochSec: UInt64
@@ -296,6 +313,7 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let captureLanes: [CaptureLaneDetailSnapshot]
 
     private enum CodingKeys: String, CodingKey {
+        case displayTitle, beanOfflineNote, recordStage, needsTextSummaryConsent
         case id, title, createdAtEpochSec, durationMs, source, status, archived, mode, project, runId, ordinal
         case segments, structuredMinutes, writing, summary, highlights, audioPath, canRetranscribe, isProcessing, canTrash
         case minutesStale, canEditTranscript, speakers, captureLanes, inputVersion, unalignedMarksMs, completedCloudChunks, retryEngineHint
@@ -311,7 +329,15 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
                 minutesStale: Bool = false, canEditTranscript: Bool = false,
                 speakers: [SpeakerSummarySnapshot] = [],
                 captureLanes: [CaptureLaneDetailSnapshot] = [], inputVersion: UInt64? = nil,
-                unalignedMarksMs: [UInt64] = []) {
+                unalignedMarksMs: [UInt64] = [],
+                displayTitle: String? = nil,
+                beanOfflineNote: Bool? = nil,
+                recordStage: String? = nil,
+                needsTextSummaryConsent: Bool = false) {
+        self.displayTitle = displayTitle
+        self.beanOfflineNote = beanOfflineNote
+        self.recordStage = recordStage
+        self.needsTextSummaryConsent = needsTextSummaryConsent
         self.id = id; self.title = title; self.createdAtEpochSec = createdAtEpochSec; self.durationMs = durationMs
         self.source = source; self.status = status; self.archived = archived; self.mode = mode; self.project = project
         self.runId = runId; self.ordinal = ordinal
@@ -329,6 +355,10 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
 extension RecordDetailSnapshot {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        displayTitle = try c.decodeIfPresent(String.self, forKey: .displayTitle)
+        beanOfflineNote = try c.decodeIfPresent(Bool.self, forKey: .beanOfflineNote)
+        recordStage = try c.decodeIfPresent(String.self, forKey: .recordStage)
+        needsTextSummaryConsent = try c.decodeIfPresent(Bool.self, forKey: .needsTextSummaryConsent) ?? false
         id = try c.decode(String.self, forKey: .id)
         title = try c.decode(String.self, forKey: .title)
         createdAtEpochSec = try c.decode(UInt64.self, forKey: .createdAtEpochSec)

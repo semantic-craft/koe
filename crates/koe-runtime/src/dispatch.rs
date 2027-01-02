@@ -136,7 +136,10 @@ impl KoeRuntime {
                 .capture
                 .microphone_failed(&record_id, &session_id, &lane, message, epoch),
             AdapterEvent::LocalAsrReadiness { state, message } => {
-                self.local_asr_readiness(state, message)?
+                self.local_asr_readiness(state, message)?;
+                if state == crate::command::Readiness::Ready && self.is_ios() {
+                    self.drive_analysis_queue();
+                }
             }
             AdapterEvent::LocalAsrResult {
                 operation_id,
@@ -539,6 +542,23 @@ impl KoeRuntime {
                 )?;
             }
             HostIntent::StopAllDay => self.capture.stop_all_day(&mut self.device, &self.env)?,
+            HostIntent::RequestLocalSpeechPrepare { record_id } => {
+                self.resolve_speech("apple_speech", record_id.as_deref(), false, true)?;
+            }
+            HostIntent::ResolveSpeechAndTranscribe {
+                engine,
+                record_id,
+                allow_cloud_audio,
+            } => {
+                self.resolve_speech(&engine, record_id.as_deref(), allow_cloud_audio, false)?;
+            }
+            HostIntent::SetTextSummaryConsent {
+                consent,
+                record_id,
+                remember,
+            } => {
+                self.set_text_summary_consent(&consent, record_id.as_deref(), remember)?;
+            }
             HostIntent::Transcribe { record_id } => self.start_transcription(&record_id)?,
             HostIntent::SetMeetingAudioPolicy { policy } => {
                 self.set_meeting_audio_policy(&policy)?
@@ -649,6 +669,8 @@ impl KoeRuntime {
                     self.reset_bean_preference_if_needed();
                     self.disconnect_device_session(now)?;
                     self.notice = Some("已释放录音豆蓝牙控制权".into());
+                } else {
+                    self.device.reset_pull_session();
                 }
             }
             HostIntent::SetBeanAutoDownload { enabled } => {
@@ -676,40 +698,12 @@ impl KoeRuntime {
                     }
                 }
             }
-            HostIntent::DeviceDownload { file_id } => {
-                let quitting = self.is_quitting();
-                let eff_now = self.effective_now_sec(now);
-                let store = &mut self.store;
-                let processing = &mut self.processing;
-                let retention = &mut self.retention;
-                let root = &self.root;
-                self.device.download_ble_file(file_id, quitting, root, store, eff_now, |store, fid| {
-                    if store.state().is_bean_file_purged(fid) {
-                        store
-                            .transact_meta_and_items(|w| {
-                                w.clear_purged_bean_file_id(fid);
-                                Ok(())
-                            })
-                            .map_err(|e| {
-                                if matches!(
-                                    e,
-                                    koe_client_services::product_store::StoreError::CommitUncertain(_)
-                                        | koe_client_services::product_store::StoreError::Unavailable
-                                ) {
-                                    processing.mark_reopen_required();
-                                }
-                                e.to_string()
-                            })?;
-                    }
-                    retention.update_guard(
-                        root,
-                        RetentionGuardUpdate::ManualBeanRestore {
-                            file_id: fid,
-                            now_sec: eff_now,
-                        },
-                    )?;
-                    Ok(())
-                })?;
+            HostIntent::DeviceDownload { file_id } => self.request_bean_file(file_id, None, now)?,
+            HostIntent::QueueBeanRecording {
+                file_id,
+                prioritize,
+            } => {
+                self.request_bean_file(file_id, Some(prioritize), now)?;
             }
             HostIntent::DeviceDownloadAll => {
                 if !self.device.view().ble_connected {
@@ -764,6 +758,64 @@ impl KoeRuntime {
             HostIntent::AckInboxOutboxExport { file_name, error } => {
                 self.ack_inbox_outbox_export(&file_name, error, now)?;
             }
+        }
+        Ok(())
+    }
+
+    fn request_bean_file(
+        &mut self,
+        file_id: u32,
+        prioritize: Option<bool>,
+        now: u64,
+    ) -> Result<(), String> {
+        let quitting = self.is_quitting();
+        let eff_now = self.effective_now_sec(now);
+        let store = &mut self.store;
+        let processing = &mut self.processing;
+        let retention = &mut self.retention;
+        let root = &self.root;
+        let synced = self.device.download_ble_file_with_options(
+            file_id,
+            prioritize,
+            quitting,
+            root,
+            store,
+            eff_now,
+            |store, fid| {
+                if store.state().is_bean_file_purged(fid) {
+                    store
+                        .transact_meta_and_items(|w| {
+                            w.clear_purged_bean_file_id(fid);
+                            Ok(())
+                        })
+                        .map_err(|e| {
+                            if matches!(
+                                e,
+                                koe_client_services::product_store::StoreError::CommitUncertain(_)
+                                    | koe_client_services::product_store::StoreError::Unavailable
+                            ) {
+                                processing.mark_reopen_required();
+                            }
+                            e.to_string()
+                        })?;
+                }
+                retention.update_guard(
+                    root,
+                    RetentionGuardUpdate::ManualBeanRestore {
+                        file_id: fid,
+                        now_sec: eff_now,
+                    },
+                )?;
+                Ok(())
+            },
+        )?;
+        if let Some(id) = synced {
+            self.enqueue_speech_members(self.pending_members(&id));
+            self.device.finish_transcribe_file(file_id);
+            if prioritize == Some(true) && self.selection.location.record.is_none() {
+                self.open_record(&id, None)?;
+            }
+            self.drive_analysis_queue();
         }
         Ok(())
     }

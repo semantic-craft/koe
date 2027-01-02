@@ -119,7 +119,7 @@ final class IOSHostCoordinator {
             nowPlaying.sync(snapshot)
             self.bluetoothBridge.syncWithRuntimeDevice(snapshot.device)
             self.bluetoothBridge.flushOutboundFrames()
-            self.localTranscription.apply()
+            self.localTranscription.apply(prepareRequestSeq: snapshot.speech.prepareRequestSeq)
             self.flushPendingInboxOutboxIfNeeded(snapshot.inboxSync)
             self.djiVolumeImporter.onSnapshotChanged(snapshot)
             guard !self.isTicking else { return }

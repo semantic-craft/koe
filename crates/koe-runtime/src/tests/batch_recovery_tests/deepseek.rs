@@ -701,3 +701,258 @@ fn transferred_desktop_model_can_retry_with_native_speech_on_ios() {
         }
     }
 }
+
+#[test]
+fn ios_cloud_uncertain_batch_needs_explicit_retry() {
+    let dir = Sandbox::new("ios-explicit-cloud");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    let listener = deepseek_listener(&mut rt);
+    let id = transfer_interrupted_file(&mut rt, SpeechEngine::Cloud, false, InterruptedAudio::Bean);
+    rt.processing.test_auto_transcribe_insert(id.to_owned());
+    rt.drive_analysis_queue();
+    assert!(!rt.processing.has_pending_transcription(id));
+    assert!(listener.accept().is_err());
+    let s = dispatch(
+        &mut rt,
+        json!({"type":"resolve_speech_and_transcribe","engine":"cloud","allowCloudAudio":true,"recordId":id}),
+    );
+    assert!(s["error"].is_null(), "{}", s["error"]);
+    assert!(rt.processing.has_pending_transcription(id));
+    reply_deepseek(&mut rt, &listener, 0, Some("确认转写"));
+    drain_deepseek(&mut rt, id);
+    assert_eq!(rt.store.record_header(id).unwrap().segment_count(), 1);
+}
+
+#[test]
+fn ios_interrupted_binding_blocker_rebind_and_resume() {
+    for engine in [
+        SpeechEngine::Cloud,
+        SpeechEngine::Downloaded("sensevoice-small".into()),
+    ] {
+        let dir = Sandbox::new("ios-legacy-bound");
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+        let id = transfer_interrupted_file(&mut rt, engine, false, InterruptedAudio::Bean);
+        dispatch(&mut rt, json!({"type":"select_record","recordId":id}));
+        let s = dispatch(
+            &mut rt,
+            json!({"type":"local_asr_readiness","state":"ready","message":"ok"}),
+        );
+        assert_eq!(s["speech"]["blocker"], "cloud_selected_local_only");
+        let s = dispatch(
+            &mut rt,
+            json!({"type":"resolve_speech_and_transcribe","engine":"apple_speech","recordId":id}),
+        );
+        assert!(s["error"].is_null(), "{}", s["error"]);
+        assert_eq!(s["speech"]["engine"], "apple_speech");
+        assert!(s["speech"]["blocker"].is_null());
+        assert_eq!(s["detail"]["recordStage"], "transcribing");
+        assert_eq!(
+            rt.record(id).unwrap().speech_engine,
+            Some(SpeechEngine::AppleSpeech)
+        );
+    }
+}
+
+#[test]
+fn ios_cloud_consent_excludes_previously_blocked_audio() {
+    let dir = Sandbox::new("ios-cloud-consent");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    let listener = deepseek_listener(&mut rt);
+    dispatch(
+        &mut rt,
+        json!({"type":"set_meeting_audio_policy","policy":"local_only"}),
+    );
+    dispatch(
+        &mut rt,
+        json!({"type":"configure_speech","engine":"apple_speech"}),
+    );
+    for (id, file) in [("earlier", 1), ("target", 2)] {
+        seed_bean_record(&mut rt, &dir.0, id, file, true);
+        rt.enqueue_speech_members(vec![id.into()]);
+    }
+    rt.drive_analysis_queue();
+    assert!(rt.processing.is_auto_transcribe_queued("earlier"));
+    assert!(listener.accept().is_err());
+    let snap = dispatch(
+        &mut rt,
+        json!({"type":"resolve_speech_and_transcribe","engine":"cloud","allowCloudAudio":true,"recordId":"target"}),
+    );
+    assert!(snap["error"].is_null(), "{}", snap["error"]);
+    assert!(!rt.processing.has_pending_transcription("earlier"));
+    assert!(!rt.processing.is_auto_transcribe_queued("earlier"));
+    assert!(rt.processing.has_pending_transcription("target"));
+    reply_deepseek(&mut rt, &listener, 0, Some("已确认"));
+    drain_deepseek(&mut rt, "target");
+    rt.drive_analysis_queue();
+    assert_eq!(rt.store.record_header("target").unwrap().segment_count(), 1);
+    assert!(!rt.processing.has_pending_transcription("earlier"));
+    assert!(listener.accept().is_err());
+}
+
+#[test]
+fn ios_cloud_consent_excludes_in_flight_bean_audio_until_explicit_retry() {
+    check_bean_consent(BeanPull::Continuous);
+}
+
+#[test]
+fn ios_cloud_consent_excludes_bean_resume_after_disconnect() {
+    check_bean_consent(BeanPull::Disconnect);
+}
+
+#[test]
+fn ios_cloud_consent_excludes_bean_resume_after_release_and_restart() {
+    check_bean_consent(BeanPull::ReleaseAndRestart);
+}
+
+#[test]
+fn ios_cloud_consent_excludes_bean_checkpoint_already_on_disk() {
+    check_bean_consent(BeanPull::CheckpointOnly);
+}
+
+#[test]
+fn ios_cloud_consent_excludes_bean_checkpoint_after_restart_before_reconnect() {
+    check_bean_consent(BeanPull::RestartBeforeConsent);
+}
+
+enum BeanPull {
+    Continuous,
+    Disconnect,
+    ReleaseAndRestart,
+    CheckpointOnly,
+    RestartBeforeConsent,
+}
+
+fn check_bean_consent(pull: BeanPull) {
+    use crate::tests::common;
+    use koe_engine::commands::DeviceCommands;
+    use koe_engine::models::OfflineFileEntry;
+
+    let dir = Sandbox::new("ios-cloud-in-flight");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    let listener = deepseek_listener(&mut rt);
+    rt.set_meeting_audio_policy("local_only").unwrap();
+    seed_bean_record(&mut rt, &dir.0, "target", 2, true);
+    dispatch(
+        &mut rt,
+        json!({"type":"set_bean_auto_download","enabled":false}),
+    );
+    let telemetry = common::build_telemetry_rx_with(b"D3200COLLAR00001", 8, 0, 0);
+    let key =
+        common::connect_simulated_bean_raw(&mut rt, "bean", NOW, Some(&telemetry), false, false);
+    let file_id = NOW as u32;
+    let catalog = common::catalog_1b0e_rx(&[OfflineFileEntry {
+        file_id,
+        duration_ms: 800,
+        end_time: Some(file_id + 1),
+    }]);
+    rt.ingest_ble_chunk(&catalog, NOW);
+    let queue = json!({"type":"queue_bean_recording","fileId":file_id});
+    let snap = dispatch(&mut rt, queue.clone());
+    assert_eq!(snap["device"]["files"][0]["queuedForTranscribe"], true);
+    rt.ingest_ble_chunk(
+        &common::build_head_rx(&key, file_id, 40 * 166, &[7; 32], &[8; 16], &[9; 16]),
+        NOW,
+    );
+    rt.ingest_ble_chunk(
+        &common::build_encrypted_slices_rx(&[7; 32], &[8; 16], 0..20),
+        NOW,
+    );
+    assert_eq!(
+        rt.device.test_session().active_offline_file_id(),
+        Some(file_id)
+    );
+    if matches!(
+        pull,
+        BeanPull::CheckpointOnly | BeanPull::RestartBeforeConsent
+    ) {
+        let snap = dispatch(&mut rt, json!({"type":"device_disconnect"}));
+        assert_eq!(snap["device"]["connected"], false);
+        assert_eq!(rt.device.test_session().active_offline_file_id(), None);
+    }
+    if matches!(pull, BeanPull::RestartBeforeConsent) {
+        drop(rt);
+        rt = KoeRuntime::open(&dir.0).unwrap();
+        rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    }
+
+    let snap = dispatch(
+        &mut rt,
+        json!({"type":"resolve_speech_and_transcribe","engine":"cloud","allowCloudAudio":true,"recordId":"target"}),
+    );
+    assert!(snap["error"].is_null(), "{}", snap["error"]);
+    reply_deepseek(&mut rt, &listener, 0, Some("已确认"));
+    drain_deepseek(&mut rt, "target");
+    assert_eq!(rt.store.record_header("target").unwrap().segment_count(), 1);
+
+    let action = match pull {
+        BeanPull::Disconnect => Some("device_disconnect"),
+        BeanPull::ReleaseAndRestart => Some("device_release"),
+        BeanPull::Continuous | BeanPull::CheckpointOnly | BeanPull::RestartBeforeConsent => None,
+    };
+    if let Some(action) = action {
+        let snap = dispatch(&mut rt, json!({"type":action}));
+        assert_eq!(snap["device"]["connected"], false);
+    }
+    if matches!(pull, BeanPull::ReleaseAndRestart | BeanPull::CheckpointOnly) {
+        drop(rt);
+        rt = KoeRuntime::open(&dir.0).unwrap();
+        rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    }
+    if !matches!(pull, BeanPull::Continuous) {
+        dispatch(
+            &mut rt,
+            json!({"type":"set_bean_auto_download","enabled":true}),
+        );
+        let key = common::connect_simulated_bean_raw(
+            &mut rt,
+            "again",
+            NOW,
+            Some(&telemetry),
+            false,
+            false,
+        );
+        rt.ingest_ble_chunk(&catalog, NOW);
+        assert!(rt.drain_outbound_ble_frames().contains(
+            &DeviceCommands::start_transport_audio_file(file_id, 20 * 166, 0)
+        ));
+        rt.ingest_ble_chunk(
+            &common::build_head_rx(&key, file_id, 40 * 166, &[7; 32], &[8; 16], &[9; 16]),
+            NOW,
+        );
+    }
+
+    // Inspect the save before the scheduler can consume a mistaken queue entry.
+    rt.device.ingest_ble_chunk(
+        &common::build_encrypted_slices_rx(&[7; 32], &[8; 16], 20..40),
+        NOW,
+    );
+    rt.device.ingest_ble_chunk(
+        &common::build_rx_frame(0x1a, 0x0a, &file_id.to_le_bytes()),
+        NOW,
+    );
+    rt.save_device_recordings(NOW).unwrap();
+    let snap = rt.snapshot(NOW);
+    let id = snap["device"]["files"][0]["entryRecordId"]
+        .as_str()
+        .unwrap();
+    assert!(!fs::read(recording_assets::opus_path(&dir.0, id).unwrap())
+        .unwrap()
+        .is_empty());
+    assert!(!rt.processing.is_auto_transcribe_queued(id));
+    rt.drive_analysis_queue();
+    assert!(!rt.processing.has_pending_transcription(id));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let snap = dispatch(&mut rt, queue);
+    assert!(snap["error"].is_null(), "{}", snap["error"]);
+    reply_deepseek(&mut rt, &listener, 0, Some("主动转写"));
+    drain_deepseek(&mut rt, id);
+    assert_eq!(rt.store.record_header(id).unwrap().segment_count(), 1);
+}

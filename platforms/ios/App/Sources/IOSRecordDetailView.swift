@@ -59,6 +59,7 @@ struct IOSRecordDetailView: View {
     var onOpenRelatedSource: (SourceSnapshot) -> Void = { _ in }
     var onAsk: () -> Void = {}
     var onNextPending: (HostCommand) -> Void = { _ in }
+    var onSettings: (IOSSettingsFocusSection) -> Void = { _ in }
     #if DEBUG
     var inspectOnAppear: ((Self) -> Void)?
     #endif
@@ -169,7 +170,7 @@ struct IOSRecordDetailView: View {
                         } else if let record = fallbackRecord {
                             IOSCard {
                                 VStack(alignment: .leading, spacing: 8) {
-                                    Text(record.title)
+                                    Text(record.displayTitle ?? record.title)
                                         .font(.system(size: AppFontSizes.lg, weight: .semibold))
                                         .foregroundStyle(IOSColors.textPrimary)
                                     Text(record.listPreview ?? record.status)
@@ -223,7 +224,7 @@ struct IOSRecordDetailView: View {
             }
             .tint(IOSColors.brand)
         }
-        .navigationTitle(detail?.title ?? fallbackRecord?.title ?? "记录详情")
+        .navigationTitle(detail?.displayTitle ?? detail?.title ?? fallbackRecord?.displayTitle ?? fallbackRecord?.title ?? "记录详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -234,6 +235,9 @@ struct IOSRecordDetailView: View {
         }
         .onChange(of: selectedTab) { _, tab in
             if tab != .transcript { origin = nil }
+        }
+        .onChange(of: detail?.needsTextSummaryConsent, initial: true) { _, needsConsent in
+            if needsConsent == true { selectedTab = .transcript }
         }
         .onChange(of: [recordId, focus]) {
             if focus != nil { selectedTab = .transcript }
@@ -283,7 +287,7 @@ struct IOSRecordDetailView: View {
         IOSCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    IOSBadge(detail.modeLabel, tint: IOSColors.accent)
+                    if detail.beanOfflineNote != true { IOSBadge(detail.modeLabel, tint: IOSColors.accent) }
                     IOSBadge(detail.status, tint: IOSColors.textSecondary)
                     Spacer()
                     Text(TimeLabel.duration(detail.durationMs))
@@ -295,6 +299,7 @@ struct IOSRecordDetailView: View {
                     .font(IOSFonts.caption)
                     .foregroundStyle(IOSColors.textMuted)
                     .monospacedDigit()
+                IOSProcessingGuidance(store: store, detail: detail, openSettings: onSettings)
                 VStack(spacing: 6) {
                     if let pending = store.recordDetail.pendingRecording, pending.reason != detail.status {
                         Text(pending.reason)
@@ -311,7 +316,10 @@ struct IOSRecordDetailView: View {
                             .accessibilityIdentifier("record-cloud-retry-hint")
                     }
                     HStack(spacing: 8) {
-                        if let preview = RecordingReviewPreview(detail) {
+                        if detail.needsTextSummaryConsent || IOSProcessingGuidance.hasSpeechCard(detail, speech: store.settings.speech)
+                            || IOSProcessingGuidance.needsTextSetup(detail, provider: store.settings.provider) {
+                            EmptyView()
+                        } else if let preview = RecordingReviewPreview(detail) {
                             IOSPrimaryButton("查看新稿", fillsWidth: true, minimumHeight: 44) { review = preview }
                                 .accessibilityIdentifier("record-detail-review-writing")
                         } else if let action = store.recordDetail.pendingRecording?.processingAction {
@@ -581,7 +589,7 @@ struct IOSRecordDetailView: View {
     @ViewBuilder
     private func transcriptSection(_ detail: RecordDetailSnapshot, focusSegmentId: String?) -> some View {
         if detail.segments.isEmpty {
-            if detail.status == "无语音" {
+            if detail.recordStage == "no_speech" {
                 IOSEmptyState(
                     icon: "waveform.slash",
                     title: "未检测到语音",

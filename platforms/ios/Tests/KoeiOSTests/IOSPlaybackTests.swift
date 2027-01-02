@@ -177,7 +177,7 @@ final class IOSPlaybackTests: XCTestCase {
 
     func testSeekPauseResumeAndFinishWhileForegroundTimerIsStopped() async throws {
         let sessionActive = OSAllocatedUnfairLock(initialState: false)
-        let session = IOSAudioSession { active in sessionActive.withLock { $0 = active } }
+        let session = IOSAudioSession(setActive: { active in sessionActive.withLock { $0 = active } })
         try await fixture(audioSession: session) { store, host, _ in
             try await play(store, host: host)
             XCTAssertTrue(sessionActive.withLock { $0 })
@@ -261,7 +261,7 @@ final class IOSPlaybackTests: XCTestCase {
 
     func testInterruptionPausesWithoutForegroundPolling() async throws {
         let sessionActive = OSAllocatedUnfairLock(initialState: false)
-        let session = IOSAudioSession { active in sessionActive.withLock { $0 = active } }
+        let session = IOSAudioSession(setActive: { active in sessionActive.withLock { $0 = active } })
         try await fixture(audioSession: session) { store, host, _ in
             try await play(store, host: host)
             XCTAssertTrue(sessionActive.withLock { $0 })
@@ -304,7 +304,7 @@ final class IOSPlaybackTests: XCTestCase {
 
     func testFinishingPlaybackWhileRecordingKeepsCaptureReceivingPCM() async throws {
         let sessionActive = OSAllocatedUnfairLock(initialState: false)
-        let session = IOSAudioSession { active in sessionActive.withLock { $0 = active } }
+        let session = IOSAudioSession(setActive: { active in sessionActive.withLock { $0 = active } })
         try await fixture(audioSession: session) { store, host, source in
             let id = try XCTUnwrap(store.snapshot.playback.recordId)
             store.send(.startCaptureMode(mode: .quickNote, stayOnPage: true))

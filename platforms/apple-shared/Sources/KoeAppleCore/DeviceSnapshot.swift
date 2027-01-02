@@ -1,6 +1,12 @@
 import Foundation
 
 public struct DeviceFileSnapshot: Codable, Equatable, Identifiable, Sendable {
+    public let displayTitle: String?
+    public let createdAtEpochSec: UInt64?
+    public let queuedForTranscribe: Bool
+    public let entryRecordId: String?
+    public let recordStage: String?
+    public let recordTitle: String?
     public let id: UInt32
     public let title: String
     public let durationMs: UInt64
@@ -11,6 +17,7 @@ public struct DeviceFileSnapshot: Codable, Equatable, Identifiable, Sendable {
     public var fileId: UInt32 { id }
 
     private enum CodingKeys: String, CodingKey {
+        case displayTitle, createdAtEpochSec, queuedForTranscribe, entryRecordId, recordStage, recordTitle
         case id, title, durationMs, synced, downloading, queued, recordId
     }
 
@@ -21,8 +28,20 @@ public struct DeviceFileSnapshot: Codable, Equatable, Identifiable, Sendable {
         synced: Bool = false,
         downloading: Bool = false,
         queued: Bool = false,
-        recordId: String? = nil
+        recordId: String? = nil,
+        displayTitle: String? = nil,
+        createdAtEpochSec: UInt64? = nil,
+        queuedForTranscribe: Bool = false,
+        entryRecordId: String? = nil,
+        recordStage: String? = nil,
+        recordTitle: String? = nil
     ) {
+        self.displayTitle = displayTitle
+        self.createdAtEpochSec = createdAtEpochSec
+        self.queuedForTranscribe = queuedForTranscribe
+        self.entryRecordId = entryRecordId
+        self.recordStage = recordStage
+        self.recordTitle = recordTitle
         self.id = id
         self.title = title
         self.durationMs = durationMs
@@ -34,6 +53,12 @@ public struct DeviceFileSnapshot: Codable, Equatable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        displayTitle = try c.decodeIfPresent(String.self, forKey: .displayTitle)
+        createdAtEpochSec = try c.decodeIfPresent(UInt64.self, forKey: .createdAtEpochSec)
+        queuedForTranscribe = try c.decodeIfPresent(Bool.self, forKey: .queuedForTranscribe) ?? false
+        entryRecordId = try c.decodeIfPresent(String.self, forKey: .entryRecordId)
+        recordStage = try c.decodeIfPresent(String.self, forKey: .recordStage)
+        recordTitle = try c.decodeIfPresent(String.self, forKey: .recordTitle)
         id = try c.decode(UInt32.self, forKey: .id)
         title = try c.decode(String.self, forKey: .title)
         durationMs = try c.decode(UInt64.self, forKey: .durationMs)
@@ -75,6 +100,7 @@ public struct DeviceGuideSnapshot: Codable, Equatable, Sendable {
 }
 
 public struct DeviceSnapshot: Codable, Equatable, Sendable {
+    public let catalogLoading: Bool
     public let phase: String
     public let state: String
     public let statusDetail: String
@@ -107,6 +133,7 @@ public struct DeviceSnapshot: Codable, Equatable, Sendable {
     public let teardownStopFramesHex: [String]
 
     private enum CodingKeys: String, CodingKey {
+        case catalogLoading
         case phase, state, statusDetail, connected, busy, recording, stopping, deviceName
         case batteryPercent, charging, boxBatteryPercent, boxCharging
         case serialNumber, firmwareVersion, storageLabel, storageUsedRatio, files, progress, guide
@@ -144,8 +171,10 @@ public struct DeviceSnapshot: Codable, Equatable, Sendable {
         autoDownload: Bool = true,
         catalogHistory: DeviceCatalogHistory? = nil,
         explicitDisconnectCount: UInt64 = 0,
-        teardownStopFramesHex: [String]
+        teardownStopFramesHex: [String],
+        catalogLoading: Bool = false
     ) {
+        self.catalogLoading = catalogLoading
         self.phase = phase
         self.state = state
         self.statusDetail = statusDetail
@@ -232,6 +261,7 @@ public struct DeviceSnapshot: Codable, Equatable, Sendable {
 extension DeviceSnapshot {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        catalogLoading = try c.decodeIfPresent(Bool.self, forKey: .catalogLoading) ?? false
         let connected = try c.decode(Bool.self, forKey: .connected)
         phase = try c.decodeIfPresent(String.self, forKey: .phase) ?? (connected ? "connected" : "disconnected")
         state = try c.decode(String.self, forKey: .state)

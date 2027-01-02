@@ -226,7 +226,7 @@ impl KoeRuntime {
     }
 
     fn resolve_clean_volume_target(&self, volume_id: &str) -> Result<LiveTargetSnapshot, String> {
-        let dji = serde_json::to_value(self.device.snapshot_dtos(&self.root, &self.store, None, 0).1)
+        let dji = serde_json::to_value(self.device.snapshot_dtos(self, None, 0).1)
             .unwrap_or(Value::Null);
         let volume = dji
             .get("volumes")

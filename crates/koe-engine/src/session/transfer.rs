@@ -112,6 +112,7 @@ impl TransportSession {
         if !received_catalog {
             self.catalog.clear();
             self.raw_catalog.clear();
+            self.reset_staged_catalog();
             self.has_complete_catalog = false;
         }
         self.custody_receipts.clear();

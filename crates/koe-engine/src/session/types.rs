@@ -314,6 +314,8 @@ pub struct SessionIngestOutcome {
     pub recording_stopped: bool,
     /// Whether `1A/01`/`1A/0D`/`1B/0E` catalog was updated during this step.
     pub catalog_updated: bool,
+    /// A partial page changed the displayable listing, without publishing a catalog.
+    pub visible_catalog_progressed: bool,
     /// Wire IDs from a fully parsed, terminal catalog page sequence only.
     /// Timeouts and single-file changes also set catalog_updated, but never set this.
     pub completed_catalog: Option<Vec<u32>>,

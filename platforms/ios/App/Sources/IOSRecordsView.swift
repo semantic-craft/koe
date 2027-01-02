@@ -4,6 +4,9 @@ import UniformTypeIdentifiers
 
 struct IOSRecordsView: View {
     let store: HostSessionStore
+    let onAsk: () -> Void
+    @State private var segment: IOSActionsSegment = .all
+    @FocusState private var focused: Bool
     let onSelectRecord: (String) -> Void
     let onOpenSource: ((String, String) -> Void)?
     @Environment(IOSFileActions.self) private var files
@@ -21,9 +24,11 @@ struct IOSRecordsView: View {
     init(
         store: HostSessionStore,
         onSelectRecord: @escaping (String) -> Void,
-        onOpenSource: ((String, String) -> Void)? = nil
+        onOpenSource: ((String, String) -> Void)? = nil,
+        onAsk: @escaping () -> Void = {}
     ) {
         self.store = store
+        self.onAsk = onAsk
         self.onSelectRecord = onSelectRecord
         self.onOpenSource = onOpenSource
         var initialQuery = IOSRecordListQuery()
@@ -55,15 +60,15 @@ struct IOSRecordsView: View {
     }
 
     var body: some View {
-        let trashCount = store.navigation.trashCount
-
         VStack(spacing: 0) {
+            header
             VStack(spacing: 6) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .font(IOSFonts.footnote)
                         .foregroundStyle(IOSColors.textMuted)
-                    TextField("搜索全部历史记录", text: $query.text)
+                    TextField("搜索录音，或直接向 AI 提问…", text: $query.text)
+                        .focused($focused)
                         .font(IOSFonts.subheadline)
                         .foregroundStyle(IOSColors.textPrimary)
                         .submitLabel(.search)
@@ -91,7 +96,7 @@ struct IOSRecordsView: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .frame(minHeight: 40)
+                .frame(minHeight: 50)
                 .background(IOSColors.surface1, in: RoundedRectangle(cornerRadius: IOSRadii.control))
                 .overlay(
                     RoundedRectangle(cornerRadius: IOSRadii.control)
@@ -99,46 +104,38 @@ struct IOSRecordsView: View {
                 )
                 .padding(.horizontal, 16)
 
-                HStack(spacing: 8) {
-                    Picker("排序", selection: $query.order) {
-                        ForEach(RecordSortOrder.allCases) { Text($0.title).tag($0) }
-                    }
-                    .font(IOSFonts.footnoteMedium)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 34)
-                    .background(IOSColors.surface1, in: Capsule())
-                    .overlay(Capsule().stroke(IOSColors.border, lineWidth: 1))
-                    .frame(minHeight: 44)
-
-                    Picker("项目", selection: $query.project) {
-                        Text("全部项目").tag(RecordProjectFilter.all)
-                        Text("未归类").tag(RecordProjectFilter.unassigned)
-                        ForEach(projects, id: \.self) { Text($0).tag(RecordProjectFilter.project($0)) }
-                    }
-                    .font(IOSFonts.footnoteMedium)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 34)
-                    .background(IOSColors.surface1, in: Capsule())
-                    .overlay(Capsule().stroke(IOSColors.border, lineWidth: 1))
-                    .frame(minHeight: 44)
-
-                    Spacer()
-                }
-                .pickerStyle(.menu)
-                .tint(IOSColors.textPrimary)
-                .padding(.horizontal, 16)
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(RecordFilterCategory.allCases) { category in
-                            IOSFilterChip(category.title, selected: query.category == category, horizontalPadding: 10) {
-                                query.category = category
-                            }
-                            .accessibilityIdentifier("records-filter-\(category.rawValue)")
+                if !selecting {
+                    Button {
+                        focused = false
+                        if isSearching { store.askDraft = trimmedSearchQuery }
+                        query.text = ""
+                        store.send(.setAskScope(scope: "all", recordId: nil))
+                        onAsk()
+                    } label: {
+                        HStack {
+                            Image(systemName: "sparkles").foregroundStyle(IOSColors.brand)
+                            Text(isSearching ? "问 AI · " + trimmedSearchQuery : "向 AI 提问")
+                                .lineLimit(1).font(IOSFonts.subheadlineSemibold)
+                            Spacer()
+                            Image(systemName: "arrow.right").foregroundStyle(IOSColors.textSecondary)
                         }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 24)
+                    .accessibilityIdentifier("records-ask")
+                    if !isSearching {
+                        Picker("记录分类", selection: $segment) {
+                            Text("全部录音").tag(IOSActionsSegment.all)
+                            Text("待办 (\(store.tasks.filter(IOSTaskFilter.pending.matches).count))").tag(IOSActionsSegment.tasks)
+                            Text("记忆 (\(store.memories.filter { $0.state == "proposed" }.count))").tag(IOSActionsSegment.memories)
+                        }
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
                     }
                 }
-                .contentMargins(.horizontal, 16, for: .scrollContent)
             }
             .padding(.top, 10)
             .padding(.bottom, 6)
@@ -157,6 +154,10 @@ struct IOSRecordsView: View {
                         }
                     }
                 )
+            } else if segment != .all {
+                IOSActionsView(store: store, onOpenSource: { source in
+                    onOpenSource?(source.recordId, source.segmentId)
+                }, selectedSegment: segment)
             } else if filteredRecords.isEmpty {
                 ScrollView {
                     VStack(spacing: 12) {
@@ -167,7 +168,7 @@ struct IOSRecordsView: View {
                             IOSEmptyState(
                                 icon: "tray",
                                 title: "暂无匹配记录",
-                                detail: "切换筛选条件，或在「今天」录音、取回设备里的录音。"
+                                detail: "切换筛选条件，或去「录音」取回录音豆上的录音。"
                             )
                         }
                         if store.recordWindow.hasMore {
@@ -183,41 +184,25 @@ struct IOSRecordsView: View {
                 .background(IOSColors.bgPanel)
             } else {
                 List(selection: selecting ? $selectedIDs : nil) {
-                    ForEach(filteredRecords) { record in
-                        Group {
-                            if selecting {
-                                IOSRecordCardRow(record: record)
-                                    .contentShape(Rectangle())
-                                    .tag(record.id)
-                            } else {
-                                Button {
-                                    onSelectRecord(record.id)
-                                } label: {
-                                    IOSRecordCardRow(record: record)
-                                        .contentShape(Rectangle())
+                    if store.device.showsOfflineTransfer {
+                        IOSOfflineTransferProgress(device: store.device)
+                    }
+                    ForEach(groups) { group in
+                        Section {
+                            ForEach(group.records) { record in
+                                row(record)
+                            }
+                        } header: {
+                            if let day = group.day {
+                                HStack {
+                                    Text(day).font(IOSFonts.headline)
+                                    Spacer()
+                                    Text("\(group.records.count) 条录音").font(IOSFonts.footnote)
                                 }
-                                .buttonStyle(.plain)
-                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    if record.canTrash && store.navigation.savingRecordId != record.id {
-                                        Button(role: .destructive) {
-                                            store.send(.trashRecord(recordId: record.id))
-                                        } label: {
-                                            Label("移入回收站", systemImage: "trash")
-                                        }
-                                    } else if record.archived {
-                                        Button {
-                                            store.send(.setRecordArchived(recordId: record.id, archived: false))
-                                        } label: {
-                                            Label("取消归档", systemImage: "archivebox")
-                                        }
-                                    }
-                                }
+                                .textCase(nil)
+                                .foregroundStyle(IOSColors.textPrimary)
                             }
                         }
-                        .accessibilityIdentifier("records-row-\(record.id)")
-                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
                     }
                     if store.recordWindow.hasMore {
                         IOSRecordWindowFooter(window: store.recordWindow) {
@@ -231,7 +216,7 @@ struct IOSRecordsView: View {
                     }
                 }
                 .environment(\.editMode, .constant(selecting ? .active : .inactive))
-                .listStyle(.plain)
+                .listStyle(.insetGrouped)
                 .scrollContentBackground(.hidden)
                 .background(IOSColors.bgPanel)
             }
@@ -261,38 +246,10 @@ struct IOSRecordsView: View {
             }
         }
         .onChange(of: selectedIDs) { _, ids in refreshSelectedRecords(filtered: filteredRecords, ids: ids) }
-        .navigationTitle(selecting ? "已选 \(selectedRecordIDs.count)" : "记录")
+        .background(IOSColors.bgPanel)
+        .scrollDismissesKeyboard(.interactively)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarLeading) {
-                if selecting {
-                    Button("取消") {
-                        selectedIDs.removeAll()
-                        selecting = false
-                    }
-                    .accessibilityIdentifier("records-cancel-selection")
-                } else {
-                    Button("导入", systemImage: "square.and.arrow.down") {
-                        importing = true
-                    }
-                    .labelStyle(.iconOnly)
-                    .tint(IOSColors.textPrimary)
-                    .accessibilityIdentifier("records-import-button")
-                    Menu {
-                        Button("选择记录", systemImage: "checkmark.circle") { selecting = true }
-                            .disabled(store.records.isEmpty || isSearching)
-                            .accessibilityIdentifier("records-select-button")
-                        Button(trashCount > 0 ? "回收站 (\(trashCount))" : "回收站", systemImage: "trash") {
-                            showingTrashSheet = true
-                        }
-                        .accessibilityIdentifier("records-trash-button")
-                    } label: {
-                        Label("更多记录操作", systemImage: "ellipsis.circle")
-                    }
-                    .tint(IOSColors.textPrimary)
-                    .accessibilityIdentifier("records-menu")
-                }
-            }
             if selecting {
                 ToolbarItemGroup(placement: .bottomBar) {
                     IOSRecordSelectAllButton(records: filteredRecords, selectedIDs: $selectedIDs)
@@ -324,6 +281,123 @@ struct IOSRecordsView: View {
             IOSTrashView(store: store)
                 .tint(IOSColors.brand)
         }
+    }
+
+    private struct RecordGroup: Identifiable {
+        let day: String?
+        let records: [RecordSnapshot]
+        var id: String? { day }
+    }
+
+    private var groups: [RecordGroup] {
+        guard query.order == .newest || query.order == .oldest else {
+            return [RecordGroup(day: nil, records: filteredRecords)]
+        }
+        let calendar = Calendar.current
+        let byDay = Dictionary(grouping: filteredRecords) { record in
+            calendar.startOfDay(for: Date(timeIntervalSince1970: Double(record.createdAtEpochSec)))
+        }
+        return byDay.keys.sorted(by: { query.order == .newest ? $0 > $1 : $0 < $1 }).map { date in
+            let label = calendar.isDateInToday(date) ? "今天" : calendar.isDateInYesterday(date) ? "昨天" :
+                date.formatted(.dateTime.year().month().day())
+            return RecordGroup(day: label, records: byDay[date] ?? [])
+        }
+    }
+
+    private func row(_ record: RecordSnapshot) -> some View {
+        Group {
+            if selecting {
+                IOSRecordCardRow(record: record)
+                    .contentShape(Rectangle())
+                    .tag(record.id)
+            } else {
+                Button {
+                    onSelectRecord(record.id)
+                } label: {
+                    IOSRecordCardRow(record: record)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    if record.canTrash && store.navigation.savingRecordId != record.id {
+                        Button(role: .destructive) {
+                            store.send(.trashRecord(recordId: record.id))
+                        } label: {
+                            Label("移入回收站", systemImage: "trash")
+                        }
+                    } else if record.archived {
+                        Button {
+                            store.send(.setRecordArchived(recordId: record.id, archived: false))
+                        } label: {
+                            Label("取消归档", systemImage: "archivebox")
+                        }
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("records-row-\(record.id)")
+        .listRowInsets(EdgeInsets())
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+    }
+
+    private var header: some View {
+        let trashCount = store.navigation.trashCount
+        return HStack(spacing: 6) {
+            Text(selecting ? "已选 \(selectedRecordIDs.count)" : "记录")
+                    .font(.largeTitle.bold()).foregroundStyle(IOSColors.textPrimary)
+            Spacer()
+            if selecting {
+                Button("取消") {
+                    selectedIDs.removeAll()
+                    selecting = false
+                }
+                .accessibilityIdentifier("records-cancel-selection")
+            } else {
+                Button("导入", systemImage: "square.and.arrow.down") {
+                    importing = true
+                }
+                .labelStyle(.iconOnly)
+                .frame(minWidth: 44, minHeight: 44)
+                .tint(IOSColors.textPrimary)
+                .accessibilityIdentifier("records-import-button")
+                Menu {
+                    Picker("排序", selection: $query.order) {
+                        ForEach(RecordSortOrder.allCases) { Text($0.title).tag($0) }
+                    }
+                    Picker("项目", selection: $query.project) {
+                        Text("全部项目").tag(RecordProjectFilter.all)
+                        Text("未归类").tag(RecordProjectFilter.unassigned)
+                        ForEach(projects, id: \.self) { Text($0).tag(RecordProjectFilter.project($0)) }
+                    }
+                    Menu("筛选录音") {
+                        ForEach(RecordFilterCategory.allCases) { category in
+                            Button(category.title) {
+                                segment = .all
+                                query.category = category
+                            }
+                            .accessibilityIdentifier("records-filter-\(category.rawValue)")
+                        }
+                    }
+                    .accessibilityIdentifier("records-filter-menu")
+                    Button("选择记录", systemImage: "checkmark.circle") { selecting = true }
+                        .disabled(store.records.isEmpty || isSearching || segment != .all)
+                        .accessibilityIdentifier("records-select-button")
+                    Button(trashCount > 0 ? "回收站 (\(trashCount))" : "回收站", systemImage: "trash") {
+                        showingTrashSheet = true
+                    }
+                    .accessibilityIdentifier("records-trash-button")
+                } label: {
+                    Image(systemName: "ellipsis").frame(width: 44, height: 44).accessibilityLabel("更多记录操作")
+                }
+                .tint(IOSColors.textPrimary)
+                .accessibilityIdentifier("records-menu")
+            }
+        }
+        .font(.title3)
+        .padding(.leading, 20)
+        .padding(.trailing, 10)
+        .padding(.top, 6)
     }
 
     private func refreshDerivedRecords() {

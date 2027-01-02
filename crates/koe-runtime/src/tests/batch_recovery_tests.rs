@@ -1810,3 +1810,108 @@ fn reopen_handles_legacy_interrupted_json_without_stage_safely() {
 }
 
 mod deepseek;
+
+fn ios_split_recording(interrupted_cloud: bool) -> (Sandbox, KoeRuntime) {
+    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+    let dir = Sandbox::new("ios-split");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    dispatch(
+        &mut rt,
+        json!({"type":"configure_speech","engine":"apple_speech"}),
+    );
+    dispatch(
+        &mut rt,
+        json!({"type":"local_asr_readiness","state":"ready","message":"ok"}),
+    );
+    let ids = ["head", "middle", "tail"];
+    let members = ids
+        .iter()
+        .zip([0, 1000, 2000])
+        .map(|(&id, start_ms)| {
+            save_test_wav(&dir.0, id, 16_000);
+            VoiceNoteMember {
+                record_id: id.into(),
+                start_ms,
+                end_ms: start_ms + 1000,
+                file_offset_ms: 0,
+            }
+        })
+        .collect();
+    let note = VoiceNoteMembers::new("bean-offline-7".into(), 3000, members, vec![]);
+    rt.store
+        .transact_voice_note(&ids, note, |w| {
+            for id in ids {
+                w.insert_record(id.into(), id.into(), RecordOrigin::Bean, 7, NOW, 1000)?;
+            }
+            w.append_transcript("head", "已完成", 0, 1000, "apple-speech")?;
+            if interrupted_cloud {
+                w.bind_speech_engine("middle", SpeechEngine::Cloud)?;
+                w.begin_analysis("middle", AnalysisStage::Transcribing)?;
+                assert!(w.interrupt_pending());
+            } else {
+                let key = w.begin_analysis("middle", AnalysisStage::Transcribing)?;
+                w.fail_analysis(&key, "failed")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    (dir, rt)
+}
+
+#[test]
+fn ios_selected_note_exposes_unqueued_interrupted_cloud_member() {
+    let (_dir, mut rt) = ios_split_recording(true);
+    let s = dispatch(&mut rt, json!({"type":"select_record","recordId":"head"}));
+    assert_eq!(s["detail"]["recordStage"], "failed");
+    assert!(s["speech"]["pendingRetryRecordId"].is_null());
+    assert_eq!(s["speech"]["blocker"], "cloud_selected_local_only");
+    let s = dispatch(
+        &mut rt,
+        json!({"type":"resolve_speech_and_transcribe","engine":"apple_speech","recordId":"head"}),
+    );
+    assert!(s["error"].is_null(), "{}", s["error"]);
+    assert_eq!(
+        rt.record("middle").unwrap().speech_engine,
+        Some(SpeechEngine::AppleSpeech)
+    );
+    assert!(rt
+        .active_local_speech_jobs()
+        .iter()
+        .any(|j| j.record_id == "middle"));
+}
+
+#[test]
+fn ios_retry_note_preserves_head_and_resumes_failed_and_pending_members() {
+    let (_dir, mut rt) = ios_split_recording(false);
+    let s = dispatch(&mut rt, json!({"type":"select_record","recordId":"head"}));
+    assert_eq!(s["detail"]["recordStage"], "failed");
+    let retry = dispatch(&mut rt, json!({"type":"transcribe","recordId":"head"}));
+    assert!(retry["error"].is_null(), "{}", retry["error"]);
+    assert_eq!(
+        rt.record("head")
+            .unwrap()
+            .aggregate
+            .spine
+            .first()
+            .unwrap()
+            .text,
+        "已完成"
+    );
+    assert!(rt
+        .active_local_speech_jobs()
+        .iter()
+        .any(|j| j.record_id == "middle"));
+    assert!(rt.processing.is_auto_transcribe_queued("tail"));
+    assert!(!rt.processing.is_auto_transcribe_queued("head"));
+    let op = rt.active_local_speech_jobs()[0].operation_id;
+    dispatch(
+        &mut rt,
+        json!({"type":"local_asr_finished","operationId":op}),
+    );
+    rt.poll_timers(0, NOW);
+    assert!(rt
+        .active_local_speech_jobs()
+        .iter()
+        .any(|j| j.record_id == "tail"));
+}

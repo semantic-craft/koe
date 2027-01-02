@@ -34,6 +34,18 @@ impl KoeRuntime {
         })
     }
 
+    pub(crate) fn needs_transcription(&self, part: &RecordHeader) -> bool {
+        Self::transcription_incomplete(part) && self.has_transcription_audio(part)
+    }
+
+    pub(crate) fn transcription_incomplete(part: &RecordHeader) -> bool {
+        !part.is_analysis_no_speech()
+            && !part.is_archived()
+            && (part.segment_count() == 0
+                || part.is_transcription_interrupted_or_failed()
+                || part.next_track_window_ms().is_some())
+    }
+
     // Prefer an unfinished physical recording to a summary of the incomplete note.
     // Read only headers; never hydrate the entire library to build the Today view.
     fn pending_item<'a>(&'a self, entry: &'a RecordHeader) -> Option<PendingItem<'a>> {
@@ -67,15 +79,7 @@ impl KoeRuntime {
                 return None;
             }
             has_text |= part.segment_count() != 0;
-            if part.is_analysis_no_speech() || part.is_archived() {
-                continue;
-            }
-            if (part.segment_count() == 0
-                || part.is_transcription_interrupted_or_failed()
-                || part.next_track_window_ms().is_some())
-                && transcribe.is_none()
-                && self.has_transcription_audio(part)
-            {
+            if transcribe.is_none() && self.needs_transcription(part) {
                 transcribe = Some(part);
             }
         }

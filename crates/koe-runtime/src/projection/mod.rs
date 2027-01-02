@@ -62,6 +62,12 @@ impl<T: Serialize> Serialize for Shared<T> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct LiveRecordRowDto<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bean_offline_note: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_stage: Option<&'static str>,
     id: &'a str,
     title: &'a str,
     created_at_epoch_sec: u64,
@@ -277,6 +283,8 @@ struct AskSnapshotDto<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProviderSnapshotDto<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_summary_consent: Option<&'static str>,
     meeting_audio_policy: &'static str,
     meeting_audio_policy_error: Option<&'a str>,
     meeting_audio_status: Option<String>,
@@ -384,6 +392,14 @@ struct CaptureLaneDto {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RecordDetailDto<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bean_offline_note: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_stage: Option<&'static str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    needs_text_summary_consent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_version: Option<u64>,
     id: &'a str,
@@ -657,6 +673,9 @@ impl KoeRuntime {
             .map(|text| text.chars().take(100).collect::<String>())
             .unwrap_or_default();
         LiveRecordRowDto {
+            display_title: self.display_title(record),
+            bean_offline_note: self.bean_offline_note(record),
+            record_stage: self.record_stage(record),
             id: record.id(),
             title: record.title(),
             created_at_epoch_sec: record.created_at_epoch_sec(),
@@ -850,7 +869,14 @@ impl KoeRuntime {
     fn provider_dto(&self) -> ProviderSnapshotDto<'_> {
         let config = self.store.state().provider;
         let proc_view = self.processing.view(&self.store);
+        use koe_engine::product::TextSummaryConsent;
         ProviderSnapshotDto {
+            text_summary_consent: match config.text_summary_consent {
+                TextSummaryConsent::Unset if !self.is_ios() => None,
+                TextSummaryConsent::Unset | TextSummaryConsent::Ask => Some("ask"),
+                TextSummaryConsent::Allowed => Some("allowed"),
+                TextSummaryConsent::LocalOnly => Some("local_only"),
+            },
             meeting_audio_policy: config.meeting_audio_policy.as_str(),
             meeting_audio_policy_error: proc_view.audio_policy_error,
             meeting_audio_status: if config.meeting_audio_policy == MeetingAudioPolicy::LocalOnly {
@@ -931,6 +957,7 @@ impl KoeRuntime {
         self.capture.hash_active_capture_ids(&mut h);
         self.speech.hash_session_ids(&mut h);
         h.write_opt_str(self.selection.selected_all_day_date.as_deref());
+        self.is_ios().hash(&mut h);
         h.write_str_val(&self.platform.host_display_name);
         self.capture.hash_projection_key(mic, &mut h);
         self.speech.hash_session_summaries(&mut h);
@@ -1125,7 +1152,7 @@ impl KoeRuntime {
             });
         let (device, dji) =
             self.device
-                .snapshot_dtos(&self.root, &self.store, live_record_id, live_duration_ms);
+                .snapshot_dtos(self, live_record_id, live_duration_ms);
         let can_control = !self.is_quitting() && !self.store.requires_reopen();
         SnapshotDto {
             platform: self.platform.to_dto(),
@@ -1369,7 +1396,12 @@ impl KoeRuntime {
                 || header.is_analysis_interrupted()
                 || header.is_analysis_no_speech()
                 || (header.is_analysis_idle() && header.next_track_window_ms().is_some()));
+        let record_stage = self.record_stage(header);
         RecordDetailDto {
+            display_title: self.display_title(header),
+            bean_offline_note: self.bean_offline_note(header),
+            record_stage,
+            needs_text_summary_consent: record_stage == Some("needs_consent"),
             input_version: self.reading_input_version(header, whole_entry, Some(record)),
             id: header.id(),
             title: header.title(),
@@ -1433,6 +1465,83 @@ impl KoeRuntime {
         record.duration_ms() > 0
             && record.is_analysis_no_speech()
             && self.device.awaiting_bean_original(&self.store, record.id())
+    }
+
+    fn bean_offline_note(&self, record: &RecordHeader) -> Option<bool> {
+        if !self.is_ios() || record.origin() != RecordOrigin::Bean {
+            return None;
+        }
+        let offline = if record.is_all_day_grouped() {
+            device::DeviceHub::is_offline_bean_all_day_segment(record)
+                && self
+                    .store
+                    .voice_note_for_record(record.id())
+                    .is_some_and(|note| {
+                        device::DeviceHub::is_offline_bean_batch(&note.batch_id, record.file_id())
+                    })
+        } else {
+            record.id().starts_with("bean-")
+                || self
+                    .store
+                    .voice_note_for_record(record.id())
+                    .is_some_and(|note| {
+                        device::DeviceHub::is_offline_bean_batch(&note.batch_id, record.file_id())
+                    })
+        };
+        offline.then_some(true)
+    }
+
+    fn display_title(&self, record: &RecordHeader) -> Option<String> {
+        if self.bean_offline_note(record).is_some() && record.title().starts_with("录音 ") {
+            self.env.bean_title(record.file_id())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn record_stage(&self, record: &RecordHeader) -> Option<&'static str> {
+        if !self.is_ios() {
+            return None;
+        }
+        let entry = self
+            .store
+            .record_header(self.entry_id(record.id()))
+            .unwrap_or(record);
+        let note = self.store.voice_note_for_record(entry.id());
+        let mut pending = false;
+        let mut failed = false;
+        let mut has_text = false;
+        for part in note
+            .into_iter()
+            .flat_map(|n| &n.members)
+            .filter_map(|m| self.store.record_header(&m.record_id))
+            .chain(note.is_none().then_some(entry))
+        {
+            if part.is_transcribing_pending() || self.has_active_local_opus_window(part) {
+                return Some("transcribing");
+            }
+            if part.is_summarizing_pending() || self.processing.has_pending_summary(part.id()) {
+                return Some("summarizing");
+            }
+            failed |= part.is_analysis_failed() || part.is_analysis_interrupted();
+            pending |= !part.is_analysis_no_speech()
+                && (part.segment_count() == 0 || part.next_track_window_ms().is_some());
+            has_text |= part.segment_count() > 0;
+        }
+        Some(if failed {
+            "failed"
+        } else if pending {
+            "pending_transcribe"
+        } else if !has_text {
+            "no_speech"
+        } else if self.needs_text_summary_consent(entry.id())
+            && !self.has_summary_review(entry)
+            && self.current_minutes_summary(entry).is_none()
+        {
+            "needs_consent"
+        } else {
+            "ready"
+        })
     }
 
     pub(crate) fn record_status(&self, record: &RecordHeader) -> &'static str {

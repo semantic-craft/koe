@@ -996,6 +996,7 @@ mod tests {
         let mut notice = None;
         let mut drain_err = None;
         runtime.processing.poll(crate::processing::PollContext {
+            allow_auto_summary: runtime.allows_auto_text_summary(),
             store: &mut runtime.store,
             device: &runtime.device,
             job_seq: &mut runtime.job_seq,
@@ -1026,6 +1027,7 @@ mod tests {
             }),
         });
         runtime.processing.poll(crate::processing::PollContext {
+            allow_auto_summary: runtime.allows_auto_text_summary(),
             store: &mut runtime.store,
             device: &runtime.device,
             job_seq: &mut runtime.job_seq,

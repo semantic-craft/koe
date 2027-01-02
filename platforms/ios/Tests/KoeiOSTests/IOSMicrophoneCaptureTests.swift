@@ -702,9 +702,13 @@ final class IOSMicrophoneCaptureTests: XCTestCase {
             completed.signal()
         }
 
-        let waitResult = completed.wait(timeout: .now() + .seconds(2))
-        XCTAssertEqual(waitResult, .success, "synchronous route/config notifications during resume must not deadlock")
-        guard waitResult == .success else { return }
+        let waitResult = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: completed.wait(timeout: .now() + .seconds(2)) == .success)
+            }
+        }
+        XCTAssertTrue(waitResult, "synchronous route/config notifications during resume must not deadlock")
+        guard waitResult else { return }
 
         XCTAssertEqual(source.captureState, .running)
         XCTAssertTrue(failures.withLock { $0.isEmpty })

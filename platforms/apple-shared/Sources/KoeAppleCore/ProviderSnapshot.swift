@@ -81,6 +81,7 @@ public struct ProviderCatalogSnapshot: Codable, Equatable, Sendable {
 }
 
 public struct ProviderSnapshot: Codable, Equatable, Sendable {
+    public let textSummaryConsent: String?
     public let meetingAudioPolicy: String
     public let meetingAudioStatus: String?
     public let meetingAudioPolicyError: String?
@@ -109,6 +110,7 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
     public var effectiveCatalog: ProviderCatalogSnapshot { catalog ?? .fallback }
 
     private enum CodingKeys: String, CodingKey {
+        case textSummaryConsent
         case configured, qwenConfigured, deepseekConfigured, doubaoConfigured, asrConfigured, asrIsRealtime
         case asrProvider, asrModel, llmProvider, model, enableThinking, qwenWorkspaceId
         case asrEndpoint, chatEndpoint, defaultAsrEndpoint, defaultChatEndpoint, catalog
@@ -140,8 +142,10 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
         credentialState: String,
         deepseekCredentialState: String,
         doubaoCredentialState: String = "missing",
-        isolated: Bool
+        isolated: Bool,
+        textSummaryConsent: String? = nil
     ) {
+        self.textSummaryConsent = textSummaryConsent
         self.meetingAudioPolicy = meetingAudioPolicy
         self.meetingAudioStatus = meetingAudioStatus
         self.meetingAudioPolicyError = meetingAudioPolicyError
@@ -209,6 +213,7 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
 extension ProviderSnapshot {
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        textSummaryConsent = try values.decodeIfPresent(String.self, forKey: .textSummaryConsent)
         meetingAudioPolicy = try values.decodeIfPresent(String.self, forKey: .meetingAudioPolicy) ?? "local_only"
         meetingAudioStatus = try values.decodeIfPresent(String.self, forKey: .meetingAudioStatus)
         meetingAudioPolicyError = try values.decodeIfPresent(String.self, forKey: .meetingAudioPolicyError)

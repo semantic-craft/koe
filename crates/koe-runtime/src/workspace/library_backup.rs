@@ -366,9 +366,10 @@ impl KoeRuntime {
                 self.listening = crate::capture::ListeningState::open(&self.root);
                 self.retention = crate::inbox_bridge::RetentionState::open(&self.root)?;
                 self.inbox_bridge = crate::inbox_bridge::InboxBridgeState::open(&self.root)?;
-                self.device.reset_library_custody();
+                let custody = self.device.reset_library_custody(&self.root);
                 self.processing.reset_library_state(&self.root)?;
                 self.refresh_audio_storage_summary();
+                custody?;
                 self.library_backup.status = "录音库已恢复".into();
                 self.notice = Some("录音库已恢复".into());
             }

@@ -1,6 +1,7 @@
 appId: com.semanticcraft.koe.ios
 ---
-- tapOn: "问 AI"
+- tapOn: "记录"
+- tapOn: {id: "records-ask"}
 - tapOn: {id: "ask-scope-picker"}
 - tapOn: "M9Note"
 - tapOn: {id: "ask-question-input"}

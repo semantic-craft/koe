@@ -38,7 +38,7 @@ use koe_engine::{
 };
 use serde::Serialize;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::Path,
 };
 
@@ -86,6 +86,9 @@ pub(crate) struct DeviceHub {
     explicit_disconnect_count: u64,
     captures: VecDeque<CaptureEvent>,
     auto_pull_attempted: std::collections::BTreeSet<u32>,
+    queued_transcribe_device_key: Option<String>,
+    queued_transcribe_files: BTreeMap<u32, u32>,
+    skip_auto_transcribe_on_save: std::collections::BTreeSet<u32>,
     manual_pull_queue: VecDeque<u32>,
     manual_pull_durations: HashMap<u32, u32>,
     manual_pull_known_trashed: HashMap<u32, usize>,
@@ -180,8 +183,15 @@ impl DeviceHub {
         self.outbound.extend(self.session.refresh_frames_at(now));
     }
 
+    pub(crate) fn reset_pull_session(&mut self) {
+        self.clear_pull_requests();
+        self.skip_auto_transcribe_on_save.clear();
+    }
+
     pub(crate) fn clear_pull_requests(&mut self) {
         self.preempting = false;
+        self.queued_transcribe_device_key = None;
+        self.queued_transcribe_files.clear();
         self.manual_pull_queue.clear();
         self.manual_pull_durations.clear();
         self.manual_pull_known_trashed.clear();
@@ -192,7 +202,7 @@ impl DeviceHub {
 
     fn disconnect(&mut self) {
         self.catalog_history.reset_link();
-        self.clear_pull_requests();
+        self.reset_pull_session();
         self.explicitly_disconnected = true;
         self.explicit_disconnect_count = self.explicit_disconnect_count.saturating_add(1);
         self.connection = None;
@@ -395,7 +405,7 @@ impl DeviceHub {
                 {
                     self.session
                         .detach_previous_recorder(outcome.catalog_updated);
-                    self.clear_pull_requests();
+                    self.reset_pull_session();
                     self.resume_after_disconnect = false;
                     self.auto_pull_attempted.clear();
                 }
@@ -406,6 +416,7 @@ impl DeviceHub {
                 || outcome.telemetry_updated
                 || outcome.session_key_established
                 || outcome.recording_stopped
+                || outcome.visible_catalog_progressed
                 || outcome.catalog_updated
                 || !outcome.new_marks_ms.is_empty()
                 || outcome.finalized_file_id.is_some()
@@ -434,7 +445,21 @@ impl DeviceHub {
         if (self.session.device_recording_active || self.session.active_is_realtime)
             && (!self.manual_pull_queue.is_empty() || self.allow_historical_auto_pull)
         {
-            self.clear_pull_requests();
+            if self.queued_transcribe_device_key.is_some()
+                && self.queued_transcribe_device_key.as_deref() == self.catalog_history.confirmed_owner()
+            {
+                // The scheduler waits for realtime to end. Keep only accepted user requests.
+                self.manual_pull_queue
+                    .retain(|id| self.queued_transcribe_files.contains_key(id));
+                self.manual_pull_durations
+                    .retain(|id, _| self.queued_transcribe_files.contains_key(id));
+                self.manual_pull_known_trashed
+                    .retain(|id, _| self.queued_transcribe_files.contains_key(id));
+                self.allow_historical_auto_pull = false;
+                self.auto_pull_idle_key = None;
+            } else {
+                self.clear_pull_requests();
+            }
         }
         if !self.session.is_offline_pull_suspended() {
             self.preempting = false;
@@ -513,6 +538,18 @@ struct GuideDto {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DeviceFileDto<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at_epoch_sec: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    queued_for_transcribe: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    entry_record_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_stage: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_title: Option<String>,
     id: u32,
     title: String,
     duration_ms: u32,
@@ -525,6 +562,8 @@ struct DeviceFileDto<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DeviceDto<'a> {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    catalog_loading: bool,
     phase: &'static str,
     state: &'static str,
     status_detail: String,
@@ -656,6 +695,9 @@ impl DeviceHub {
             explicit_disconnect_count: 0,
             captures: Default::default(),
             auto_pull_attempted: Default::default(),
+            queued_transcribe_device_key: None,
+            queued_transcribe_files: BTreeMap::new(),
+            skip_auto_transcribe_on_save: Default::default(),
             manual_pull_queue: VecDeque::new(),
             manual_pull_durations: HashMap::new(),
             manual_pull_known_trashed: HashMap::new(),
@@ -902,30 +944,91 @@ impl DeviceHub {
         );
     }
 
-    pub(crate) fn download_ble_file(
+    pub(crate) fn queued_for_transcribe(&self, file_id: u32) -> bool {
+        self.queued_transcribe_files.contains_key(&file_id)
+            && self.queued_transcribe_device_key.as_deref()
+                == self.catalog_history.confirmed_owner()
+    }
+
+    pub(crate) fn finish_transcribe_file(&mut self, file_id: u32) {
+        self.queued_transcribe_files.remove(&file_id);
+        if self.queued_transcribe_files.is_empty() {
+            self.queued_transcribe_device_key = None;
+        }
+    }
+
+    pub(crate) fn take_failed_transcribe_pull(&mut self) -> Option<String> {
+        let transfer = self.session.transfer;
+        let id = transfer.file_id;
+        if transfer.phase != TransferPhaseTag::Failed
+            || self.session.is_offline_pull_suspended()
+            || !self.queued_for_transcribe(id)
+        {
+            return None;
+        }
+        self.finish_transcribe_file(id);
+        self.manual_pull_queue.retain(|&queued| queued != id);
+        self.manual_pull_durations.remove(&id);
+        self.manual_pull_known_trashed.remove(&id);
+        Some(format!("录音取回失败（设备错误 {}），请重试。", transfer.error_code))
+    }
+
+    // None preserves the original DeviceDownload FIFO. Some represents a request to transcribe.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn download_ble_file_with_options(
         &mut self,
         file_id: u32,
+        prioritize: Option<bool>,
         quitting: bool,
         root: &Path,
         store: &mut ProductStore,
         now: u64,
         on_catalog_match: impl FnOnce(&mut ProductStore, u32) -> Result<(), String>,
-    ) -> Result<(), String> {
-        if !self.is_connected() {
+    ) -> Result<Option<String>, String> {
+        let connected = self.is_connected();
+        if !connected && prioritize.is_none() {
             return Err("请先连接录音豆".into());
+        }
+        let owner = if prioritize.is_some() {
+            Some(
+                self.catalog_history
+                    .confirmed_owner()
+                    .ok_or("请先确认录音豆身份")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let index = self.visible_catalog_record_index(root, store);
+        let entry = index.get(&file_id);
+        if entry.is_some_and(|e| e.synced) && prioritize.is_some() {
+            let record = entry
+                .and_then(|e| e.latest_record)
+                .ok_or("录音已删除或无法打开")?;
+            let id = store
+                .voice_note_entry_id(record.id())
+                .unwrap_or(record.id())
+                .to_owned();
+            self.clear_skip_auto_transcribe(root, file_id);
+            return Ok(Some(id));
         }
         if self.realtime_busy() {
             return Err("请等待当前录制结束".into());
         }
-        let duration_ms = self
-            .session
-            .iter_catalog()
-            .find(|v| v.file_id == file_id)
-            .map(|v| v.duration_ms)
-            .or_else(|| self.manual_pull_durations.get(&file_id).copied())
+        let duration_ms = entry
+            .map(|e| e.file.duration_ms)
+            .or_else(|| {
+                self.manual_pull_durations
+                    .get(&file_id)
+                    .copied()
+                    .filter(|_| prioritize.is_none())
+            })
             .ok_or("设备上没有这条录音")?;
-        if self.is_device_file_synced(root, store, file_id) {
-            return Ok(());
+        if entry.is_some_and(|e| e.synced) {
+            return Ok(None);
+        }
+        if let Some(entry) = entry.filter(|_| prioritize.is_some()) {
+            koe_client_services::recording_assets::check_bean_space(root, entry.file)?;
         }
         self.reset_failed_transfer_if_idle(quitting);
         let active = self.session.active_offline_file_id();
@@ -938,15 +1041,24 @@ impl DeviceHub {
         self.catalog_history.restore_download(root, file_id)?;
         if promote {
             self.active_pull_is_manual = true;
-        } else if !queued {
-            if active.is_none() {
+        } else if !queued || prioritize == Some(true) {
+            if queued {
+                self.manual_pull_queue.retain(|&id| id != file_id);
+            }
+            if connected && active.is_none() {
                 self.begin_manual_pull(file_id, duration_ms, now);
             } else {
-                self.manual_pull_queue.push_back(file_id);
+                if prioritize == Some(true) {
+                    self.manual_pull_queue.push_front(file_id);
+                } else {
+                    self.manual_pull_queue.push_back(file_id);
+                }
                 self.manual_pull_durations.insert(file_id, duration_ms);
                 self.manual_pull_known_trashed
                     .insert(file_id, Self::bean_trashed_count(store, file_id));
-                if !self.active_pull_is_manual
+                if connected
+                    && prioritize != Some(false)
+                    && !self.active_pull_is_manual
                     && store.state().ble_auto_connect
                     && self.session.reconnect_on_busy
                     && self.session.is_pulling_offline()
@@ -955,7 +1067,13 @@ impl DeviceHub {
                 }
             }
         }
-        Ok(())
+        if let Some(owner) = owner {
+            self.clear_skip_auto_transcribe(root, file_id);
+            self.queued_transcribe_device_key = Some(owner);
+            self.queued_transcribe_files
+                .insert(file_id, duration_ms.div_ceil(1000));
+        }
+        Ok(None)
     }
 
     pub(crate) fn prepare_ble_flight_record(
@@ -1021,24 +1139,25 @@ impl DeviceHub {
 
     pub(crate) fn snapshot_dtos<'a>(
         &'a self,
-        root: &Path,
-        store: &'a ProductStore,
+        runtime: &'a crate::KoeRuntime,
         live_record_id: Option<&'a str>,
         live_duration_ms: u64,
     ) -> (DeviceDto<'a>, DjiSnapshotDto) {
         (
-            self.device_dto(root, store, live_record_id, live_duration_ms),
+            self.device_dto(runtime, live_record_id, live_duration_ms),
             self.dji.snapshot(self.dji_case.snapshot()),
         )
     }
 
     fn device_dto<'a>(
         &'a self,
-        root: &Path,
-        store: &'a ProductStore,
+        runtime: &'a crate::KoeRuntime,
         live_record_id: Option<&'a str>,
         live_duration_ms: u64,
     ) -> DeviceDto<'a> {
+        let root = &runtime.root;
+        let store = &runtime.store;
+        let ios = runtime.is_ios();
         let device = &self.session;
         let (device_phase, device_state) = match device.connection_phase {
             ConnectionPhaseTag::Disconnected => ("disconnected", "未连接"),
@@ -1072,13 +1191,44 @@ impl DeviceHub {
             }
         };
         let device_name = self.device_name.as_deref().unwrap_or("Soundcore Work");
-        let file_index = self.catalog_record_index(root, store);
-        let files = device
-            .iter_catalog()
+        let file_index = if ios {
+            self.visible_catalog_record_index(root, store)
+        } else {
+            self.catalog_record_index(root, store)
+        };
+        let mut files: Vec<_> = if ios {
+            device.iter_visible_catalog().collect()
+        } else {
+            device.iter_catalog().collect()
+        };
+        if ios {
+            files.sort_unstable_by_key(|file| std::cmp::Reverse(file.file_id));
+        }
+        let files = files
+            .into_iter()
             .map(|file| {
                 let entry = file_index.get(&file.file_id);
                 let synced = entry.is_some_and(|entry| entry.synced);
+                let record = entry
+                    .filter(|_| ios && synced)
+                    .and_then(|e| e.latest_record)
+                    .and_then(|r| store.record_header(runtime.entry_id(r.id())));
+                let epoch = ios && koe_engine::commands::is_synced_epoch_file_id(file.file_id);
                 DeviceFileDto {
+                    display_title: if epoch {
+                        runtime.env.bean_title(file.file_id)
+                    } else {
+                        None
+                    },
+                    created_at_epoch_sec: epoch.then_some(u64::from(file.file_id)),
+                    queued_for_transcribe: ios
+                        && !synced
+                        && self.queued_for_transcribe(file.file_id),
+                    entry_record_id: record.map(|r| r.id().to_owned()),
+                    record_stage: record.and_then(|r| runtime.record_stage(r)),
+                    record_title: record
+                        .filter(|r| !r.title().starts_with("录音 "))
+                        .map(|r| r.title().to_owned()),
                     id: file.file_id,
                     title: format!("录音 {}", file.file_id),
                     duration_ms: file.duration_ms,
@@ -1141,6 +1291,7 @@ impl DeviceHub {
                 None => (false, false, String::new(), String::new(), "—".to_string()),
             };
         DeviceDto {
+            catalog_loading: ios && device.is_catalog_loading(),
             phase: device_phase,
             state: if restoring { "正在重新连接" } else { device_state },
             status_detail: if restoring {

@@ -99,9 +99,11 @@ pub(super) struct CatalogRecord<'a> {
 }
 
 pub(crate) struct SavedBeanRecording {
+    file_id: u32,
     pub(crate) id: String,
     pub(crate) was_trashed: bool,
     pub(crate) should_auto_transcribe: bool,
+    pub(crate) completed_file: Option<u32>,
     pub(crate) reset_live_speech: bool,
     pub(crate) notice: &'static str,
 }
@@ -162,7 +164,7 @@ impl DeviceHub {
         Some(staging)
     }
 
-    fn is_offline_bean_all_day_segment(record: &RecordHeader) -> bool {
+    pub(crate) fn is_offline_bean_all_day_segment(record: &RecordHeader) -> bool {
         record.origin() == RecordOrigin::Bean
             && record.is_all_day_grouped()
             && record.id().starts_with("bean-")
@@ -371,11 +373,50 @@ impl DeviceHub {
         }
     }
 
-    pub(crate) fn reset_library_custody(&mut self) {
+    pub(crate) fn defer_in_flight_auto_transcribe(&mut self, root: &Path) -> Result<(), String> {
+        // Consent can precede the first reconnect after a restart.
+        let mut by_owner = DiskBeanPullStaging::all_owner_part_ids(root);
+        let mut ids = BTreeSet::new();
+        ids.extend(self.session.active_offline_file_id());
+        ids.extend(&self.manual_pull_queue);
+        ids.extend(self.queued_transcribe_files.keys());
+        ids.extend(self.finalized.iter().map(|recording| recording.entry.id));
+        if let Some(owner) = self.catalog_history.confirmed_owner() {
+            by_owner.entry(owner.to_owned()).or_default().extend(&ids);
+        }
+        self.catalog_history
+            .mark_skip_auto_transcribe_for_owners(root, by_owner)?;
+        self.skip_auto_transcribe_on_save.extend(ids);
+        self.queued_transcribe_files.clear();
+        self.queued_transcribe_device_key = None;
+        Ok(())
+    }
+
+    pub(super) fn clear_skip_auto_transcribe(&mut self, root: &Path, id: u32) -> bool {
+        let persisted = self.catalog_history.clear_skip_auto_transcribe(root, id);
+        self.skip_auto_transcribe_on_save.remove(&id) || persisted
+    }
+
+    pub(crate) fn skip_auto_transcribe_on_save(
+        &mut self,
+        saved: &SavedBeanRecording,
+        root: &Path,
+    ) -> bool {
+        // Every cut belongs to the same pull. Only its final cut consumes the exclusion.
+        if saved.completed_file == Some(saved.file_id) {
+            self.clear_skip_auto_transcribe(root, saved.file_id)
+        } else {
+            self.skip_auto_transcribe_on_save.contains(&saved.file_id)
+                || self.catalog_history.has_skip_auto_transcribe(saved.file_id)
+        }
+    }
+
+    pub(crate) fn reset_library_custody(&mut self, root: &Path) -> Result<(), String> {
         self.invalidate_audio_inventory_cache();
-        self.clear_pull_requests();
+        self.reset_pull_session();
         self.auto_pull_attempted.clear();
         self.session.retain_custody_receipts(|_| false);
+        self.catalog_history.reset_skip_auto_transcribe(root)
     }
 
     pub(crate) fn invalidate_audio_inventory(&self) {
@@ -592,6 +633,8 @@ impl DeviceHub {
         if file_ids.is_empty() {
             return;
         }
+        self.queued_transcribe_files
+            .retain(|fid, _| !file_ids.contains(fid));
         self.manual_pull_durations
             .retain(|fid, _| !file_ids.contains(fid));
         self.manual_pull_known_trashed
@@ -611,6 +654,8 @@ impl DeviceHub {
         self.auto_pull_idle_key = None;
         self.session
             .retain_custody_receipts(|fid| !self.catalog_history.purged(store, fid));
+        self.queued_transcribe_files
+            .retain(|&fid, _| !self.catalog_history.purged(store, fid));
         self.manual_pull_durations
             .retain(|&fid, _| !self.catalog_history.purged(store, fid));
         self.manual_pull_known_trashed
@@ -1001,18 +1046,28 @@ impl DeviceHub {
         root: &Path,
         store: &'a ProductStore,
     ) -> HashMap<u32, CatalogRecord<'a>> {
-        self.catalog_record_index_with_inventory(root, store).0
+        self.catalog_record_index_with_inventory(root, store, self.session.iter_catalog())
+            .0
+    }
+
+    pub(super) fn visible_catalog_record_index<'a>(
+        &'a self,
+        root: &Path,
+        store: &'a ProductStore,
+    ) -> HashMap<u32, CatalogRecord<'a>> {
+        self.catalog_record_index_with_inventory(root, store, self.session.iter_visible_catalog())
+            .0
     }
 
     fn catalog_record_index_with_inventory<'a>(
         &'a self,
         root: &Path,
         store: &'a ProductStore,
+        files: impl Iterator<Item = &'a OfflineFileEntry>,
     ) -> (HashMap<u32, CatalogRecord<'a>>, Option<AudioInventory>) {
         let _ = self.ensure_offline_staging(root);
         let session = &self.session;
-        let mut index: HashMap<_, _> = session
-            .iter_catalog()
+        let mut index: HashMap<_, _> = files
             .filter(|file| file.file_id != 0)
             .map(|file| {
                 (
@@ -1133,14 +1188,13 @@ impl DeviceHub {
             let skip = self.catalog_history.purged(store, fid)
                 || newly_trashed
                 || self.is_device_file_synced(root, store, fid);
-            let Some(duration_ms) = self.manual_pull_durations.remove(&fid) else {
-                continue;
-            };
-            if !skip {
+            let duration = self.manual_pull_durations.remove(&fid);
+            if let Some(duration_ms) = duration.filter(|_| !skip) {
                 self.clear_suspended_pull();
                 self.begin_manual_pull(fid, duration_ms, now);
                 return true;
             }
+            self.finish_transcribe_file(fid);
         }
         false
     }
@@ -1243,7 +1297,8 @@ impl DeviceHub {
         }
         #[cfg(test)]
         self.auto_pull_evals.set(self.auto_pull_evals.get() + 1);
-        let (index, inventory) = self.catalog_record_index_with_inventory(root, store);
+        let (index, inventory) =
+            self.catalog_record_index_with_inventory(root, store, self.session.iter_catalog());
 
         // D3200 acknowledges Stop as pause (18/82 02) and may retain end_time=0.
         // Only a known saved preview can override that open-file guard.
@@ -1700,9 +1755,11 @@ impl DeviceHub {
                 let mut saved_items = VecDeque::with_capacity(prepared.len());
                 for seg in prepared {
                     saved_items.push_back(SavedBeanRecording {
+                        file_id: entry.id,
                         id: seg.id,
                         was_trashed: seg.was_trashed,
                         reset_live_speech: false,
+                        completed_file: None,
                         should_auto_transcribe: seg.has_audio && seg.is_new,
                         notice: if seg.has_audio {
                             "录音已取回并保存"
@@ -1712,6 +1769,9 @@ impl DeviceHub {
                     });
                 }
 
+                if let Some(last) = saved_items.back_mut() {
+                    last.completed_file = is_complete.then_some(entry.id);
+                }
                 let receipt_digest = combined_sha.finalize_hex();
                 if is_complete
                     && base_slice_offset == 0
@@ -1725,7 +1785,7 @@ impl DeviceHub {
                     })
                 {
                     if let Some(last) = saved_items.back() {
-                        self.catalog_history.received_record(entry.id, &last.id);
+                        self.catalog_history.received_record(&entry, &last.id, ctx.now);
                     }
                 }
                 if is_disk_staged {
@@ -1916,7 +1976,7 @@ impl DeviceHub {
                     .is_none_or(|r| !r.is_all_day_grouped())
                 && self.session.confirm_disk_custody(receipt)
             {
-                self.catalog_history.received_record(entry.id, &id);
+                self.catalog_history.received_record(&entry, &id, ctx.now);
             }
             if is_disk_staged {
                 if let Some(st) = staging.as_ref() {
@@ -1932,9 +1992,11 @@ impl DeviceHub {
                 ctx.targets.pop_front();
             }
             Ok(Some(SavedBeanRecording {
+                file_id: entry.id,
                 id,
                 was_trashed,
                 reset_live_speech,
+                completed_file: (is_complete && !is_realtime).then_some(entry.id),
                 should_auto_transcribe: has_audio && reused_audio.is_none() && (is_new || capture_id.is_some()),
                 notice: if has_audio {
                     "录音已取回并保存"

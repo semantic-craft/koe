@@ -389,10 +389,26 @@ pub enum CredentialBinding {
     Cleared,
 }
 
+/// Consent for sending transcript text to a summary service.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TextSummaryConsent {
+    /// Use the host default for a new or legacy workspace.
+    #[default]
+    Unset,
+    /// Ask separately for each recording.
+    Ask,
+    /// Permit automatic summaries of new transcripts.
+    Allowed,
+    /// Keep transcript summaries disabled.
+    LocalOnly,
+}
+
 /// Non-sensitive provider preferences and secure-item lifecycle metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderConfiguration {
-    /// Upload policy for meeting audio, independent of text services.
+    /// Permission to send transcript text, independent of audio uploads.
+    pub text_summary_consent: TextSummaryConsent,
+    /// Permission to upload meeting audio.
     pub meeting_audio_policy: MeetingAudioPolicy,
     /// Persisted speech engine selection.
     pub speech_engine: SpeechEngine,
@@ -429,6 +445,7 @@ pub struct ProviderConfiguration {
 impl Default for ProviderConfiguration {
     fn default() -> Self {
         Self {
+            text_summary_consent: TextSummaryConsent::Unset,
             meeting_audio_policy: MeetingAudioPolicy::default(),
             speech_engine: SpeechEngine::default(),
             asr_provider: CloudAsrProvider::default(),

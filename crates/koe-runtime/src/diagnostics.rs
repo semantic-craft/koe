@@ -139,7 +139,7 @@ impl KoeRuntime {
         let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
         serde_json::to_value(
             self.device
-                .snapshot_dtos(&self.root, &self.store, live_record_id, live_duration_ms)
+                .snapshot_dtos(self, live_record_id, live_duration_ms)
                 .0,
         )
         .unwrap_or(Value::Null)

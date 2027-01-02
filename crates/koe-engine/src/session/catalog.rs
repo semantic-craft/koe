@@ -11,6 +11,20 @@ impl TransportSession {
         self.catalog.iter()
     }
 
+    /// Staged pages are merged by file ID on ingest. Never mix them with the prior listing.
+    pub fn iter_visible_catalog(&self) -> impl Iterator<Item = &crate::models::OfflineFileEntry> {
+        let staged = self.is_catalog_loading() && !self.staged_catalog_entries.is_empty();
+        let mut seen = std::collections::BTreeSet::new();
+        let entries = if staged {
+            &self.staged_catalog_entries
+        } else {
+            &self.catalog
+        };
+        entries
+            .iter()
+            .filter(move |file| file.has_duration() && (!staged || seen.insert(file.file_id)))
+    }
+
     pub(super) fn finalize_staged_catalog(
         &mut self,
         now_epoch_sec: u64,
@@ -295,14 +309,18 @@ impl TransportSession {
                     new_wire_id_seen = true;
                 }
             }
+            let mut visible_changed = false;
             for file in page.files {
                 if let Some(existing) = self
                     .staged_catalog_entries
                     .iter_mut()
                     .find(|f| f.file_id == file.file_id)
                 {
+                    visible_changed |= existing.has_duration() != file.has_duration()
+                        || (file.has_duration() && existing.duration_ms != file.duration_ms);
                     *existing = file;
                 } else {
+                    visible_changed |= file.has_duration();
                     self.staged_catalog_entries.push(file);
                 }
             }
@@ -322,6 +340,7 @@ impl TransportSession {
                 && new_wire_id_seen
                 && next_page < 128
             {
+                outcome.visible_catalog_progressed |= visible_changed;
                 self.catalog_load_phase = CatalogLoadPhase::Paginating {
                     next_page: next_page + 1,
                 };

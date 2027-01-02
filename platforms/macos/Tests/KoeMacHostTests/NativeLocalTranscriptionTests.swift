@@ -28,8 +28,11 @@ private final class ControlledSpeechSession: LocalSpeechSession {
 
     func failReader() {
         reader = Task { @MainActor in
-            do { throw LocalSpeechError("系统识别任务已中断") }
-            catch { result?(.failure(error)) }
+            do {
+                throw LocalSpeechError("系统识别任务已中断")
+            } catch {
+                result?(.failure(error))
+            }
         }
     }
 
@@ -391,5 +394,28 @@ final class NativeLocalTranscriptionTests: XCTestCase {
         XCTAssertTrue(decodedRust.contains { if case let .audio(_, samples) = $0 { return samples == [100, -200, 300, -400] }; return false })
         XCTAssertTrue(decodedRust.contains { if case .finish = $0 { return true }; return false })
         XCTAssertTrue(store.drainLocalASREffectsData().isEmpty)
+    }
+}
+
+extension NativeLocalTranscriptionTests {
+    func testExplicitPrepareSequenceWhileWorkingAndReentrant() async {
+        let effects = data([["kind": "start", "operationId": 8]])
+        var count = 0
+        weak var callback: NativeLocalTranscription?
+        let adapter = NativeLocalTranscription(recognizer: ControlledSpeechRecognizer(), drain: { effects }, send: { event in
+            if case .localAsrReadiness("preparing", _) = event {
+                count += 1
+                if count == 1 { callback?.apply(prepareRequestSeq: 4) }
+            }
+        })
+        callback = adapter
+        adapter.apply()
+        adapter.apply(prepareRequestSeq: 4)
+        adapter.apply(prepareRequestSeq: 4)
+        XCTAssertEqual(count, 1)
+        adapter.apply(prepareRequestSeq: 5)
+        XCTAssertEqual(count, 2)
+        adapter.shutdown()
+        await adapter.waitUntilIdle()
     }
 }

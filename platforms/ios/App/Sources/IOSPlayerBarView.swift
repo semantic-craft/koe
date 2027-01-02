@@ -188,7 +188,7 @@ struct IOSMiniPlayerBar: View {
             IOSPlaybackToggle(store: store)
             Button { openRecord(recordId) } label: {
                 HStack(spacing: 8) {
-                    Text(record?.title ?? "录音回放")
+                    Text(record?.displayTitle ?? record?.title ?? "录音回放")
                         .font(IOSFonts.footnoteMedium)
                         .foregroundStyle(IOSColors.textPrimary)
                         .lineLimit(1)

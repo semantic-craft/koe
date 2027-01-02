@@ -1897,4 +1897,5 @@ fn local_asr_windowed_opus_advances_one_window_at_a_time_and_resumes_final_windo
     assert_eq!(tail_seg.start_ms, TEST_WIN_MS + 100);
 }
 
+mod ios_bean;
 mod offline_priority;

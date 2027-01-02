@@ -6,6 +6,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 IOS_DELIVERY_PY="$ROOT/scripts/lib/ios_delivery.py"
 
 TEAM_ID="${TEAM_ID:-LQAVR62TK2}"
+BUILD_NUMBER=""
 BUNDLE_ID="com.semanticcraft.koe.ios"
 SCHEME="KoeiOSApp"
 DERIVED_DATA="${KOE_IOS_DERIVED_DATA:-$ROOT/build/ios-release}"
@@ -39,6 +40,7 @@ Options:
   --ipa PATH             Verify and upload an existing .ipa (skips build/export)
   -o, --output-dir DIR   Directory for versioned .ipa and SHA256SUMS.txt (default: dist)
   --team-id ID           Apple Developer Team ID (default: LQAVR62TK2)
+  --build-number NUM     Override archive build number (positive integer)
   --skip-build           Skip build-native.sh device and xcodegen before archive
   --internal-only        Set testFlightInternalTestingOnly=true in exportOptions
   --validate-only        Run xcrun altool --validate-app without uploading
@@ -73,6 +75,15 @@ while [[ $# -gt 0 ]]; do
     --team-id)
       require_arg_value "$1" "$#" "${2:-}"
       TEAM_ID="$2"
+      shift
+      ;;
+    --build-number)
+      require_arg_value "$1" "$#" "${2:-}"
+      if [[ ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error: --build-number must be a positive integer" >&2
+        exit 2
+      fi
+      BUILD_NUMBER="$2"
       shift
       ;;
     --skip-build)
@@ -288,6 +299,7 @@ if [[ -z "$IPA_INPUT" ]]; then
     -authenticationKeyPath "$ASC_KEY_PATH" \
     -authenticationKeyID "$ASC_KEY_ID" \
     -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+    ${BUILD_NUMBER:+"CURRENT_PROJECT_VERSION=$BUILD_NUMBER"} \
     archive
 
   archive_apps_dir="$archive_path/Products/Applications"

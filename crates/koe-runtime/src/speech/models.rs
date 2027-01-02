@@ -19,9 +19,21 @@ struct SpeechModelDto<'a> {
     message: Option<&'a str>,
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SpeechSnapshotDto<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) blocker: Option<&'static str>,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub(crate) prepare_request_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_retry_record_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) supports_downloaded_models: Option<bool>,
     engine: &'static str,
     model_id: Option<&'a str>,
     models: Vec<SpeechModelDto<'a>>,
@@ -172,9 +184,17 @@ impl SpeechState {
         }
     }
 
+    pub(crate) fn apple_state(&self) -> Readiness {
+        self.local_asr_state
+    }
+
     pub(crate) fn speech_dto<'a>(&'a self, store: &'a ProductStore) -> SpeechSnapshotDto<'a> {
         let engine = &store.state().provider.speech_engine;
         SpeechSnapshotDto {
+            blocker: None,
+            prepare_request_seq: 0,
+            pending_retry_record_id: None,
+            supports_downloaded_models: None,
             engine: engine.as_str(),
             model_id: match engine {
                 SpeechEngine::Downloaded(id) => Some(id.as_str()),

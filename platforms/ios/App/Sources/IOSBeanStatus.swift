@@ -51,3 +51,54 @@ struct IOSOfflineTransferProgress: View {
         }
     }
 }
+
+extension DeviceSnapshot {
+    var transferInterrupted: Bool {
+        transferPhase == "suspended" || isReconnectingOffline || (!connected && progress > 0 && progress < 1)
+    }
+
+    func compactBeanLabel(released: Bool) -> String {
+        if released { return "已让出" }
+        if transferInterrupted { return isReconnectingOffline ? "正在重连" : "连接中断" }
+        if connected { return batteryPercent.map { "录音豆 \($0)%" } ?? "录音豆已连接" }
+        if phase == "disconnected" { return "未连接" }
+        return beanStatusLabel(released: false)
+    }
+
+    var transferLabel: String {
+        progress < 0.01 ? "不足 1%" : "\(Int(min(1, progress) * 100))%"
+    }
+}
+
+extension DeviceFileSnapshot {
+    var visibleTitle: String { recordTitle ?? displayTitle ?? title }
+    var localID: String? { entryRecordId ?? recordId }
+
+    var shortStatus: String {
+        if downloading { return "正在取回" }
+        if queued || queuedForTranscribe { return "已排队" }
+        switch recordStage {
+        case "transcribing": return "正在转成文字"
+        case "needs_consent": return "待确认"
+        case "summarizing": return "正在整理重点"
+        case "failed": return "未完成"
+        case "no_speech": return "未听到说话声"
+        case "ready": return recordTitle == nil ? "已转成文字" : "已整理"
+        default: return synced ? "待转写" : "在录音豆上"
+        }
+    }
+}
+
+enum IOSRecordingLabel {
+    static func duration(_ ms: UInt64) -> String {
+        let seconds = (ms / 1000) % 60
+        return ms < 60_000 ? "\(seconds) 秒" : "\(ms / 60_000) 分 " + String(format: "%02d 秒", seconds)
+    }
+
+    static func time(_ seconds: UInt64) -> String {
+        let date = Date(timeIntervalSince1970: Double(seconds))
+        if Calendar.current.isDateInToday(date) { return "今天 " + TimeLabel.timeOfDay(seconds) }
+        if Calendar.current.isDateInYesterday(date) { return "昨天 " + TimeLabel.timeOfDay(seconds) }
+        return TimeLabel.date(seconds)
+    }
+}

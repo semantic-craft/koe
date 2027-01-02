@@ -45,6 +45,8 @@ struct WorkspaceDto {
 #[serde(deny_unknown_fields)]
 struct ProviderDto {
     #[serde(default)]
+    text_summary_consent: Option<TextConsentDto>,
+    #[serde(default)]
     meeting_audio_policy: AudioPolicyDto,
     #[serde(default)]
     speech_engine: String,
@@ -73,6 +75,14 @@ struct ProviderDto {
     pending_credentials: Vec<String>,
     #[serde(default)]
     minutes_vocabulary: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TextConsentDto {
+    Ask,
+    LocalOnly,
+    Allowed,
 }
 
 #[derive(Default, Clone, Copy, Serialize, Deserialize)]
@@ -162,6 +172,12 @@ impl From<ProviderDto> for ProviderConfiguration {
             asr_endpoint
         };
         Self {
+            text_summary_consent: match p.text_summary_consent {
+                None => TextSummaryConsent::Unset,
+                Some(TextConsentDto::Ask) => TextSummaryConsent::Ask,
+                Some(TextConsentDto::Allowed) => TextSummaryConsent::Allowed,
+                Some(TextConsentDto::LocalOnly) => TextSummaryConsent::LocalOnly,
+            },
             meeting_audio_policy: match p.meeting_audio_policy {
                 AudioPolicyDto::CloudAllowed => MeetingAudioPolicy::CloudAllowed,
                 AudioPolicyDto::LocalOnly => MeetingAudioPolicy::LocalOnly,
@@ -562,6 +578,8 @@ struct WorkspaceTailRef<'a> {
 
 #[derive(Serialize)]
 struct ProviderRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_summary_consent: Option<TextConsentDto>,
     meeting_audio_policy: AudioPolicyDto,
     speech_engine: &'static str,
     speech_model_id: Option<&'a str>,
@@ -588,6 +606,12 @@ struct ProviderRef<'a> {
 impl<'a> ProviderRef<'a> {
     fn from_config(p: &'a ProviderConfiguration) -> Self {
         Self {
+            text_summary_consent: match p.text_summary_consent {
+                TextSummaryConsent::Unset => None,
+                TextSummaryConsent::Ask => Some(TextConsentDto::Ask),
+                TextSummaryConsent::Allowed => Some(TextConsentDto::Allowed),
+                TextSummaryConsent::LocalOnly => Some(TextConsentDto::LocalOnly),
+            },
             meeting_audio_policy: match p.meeting_audio_policy {
                 MeetingAudioPolicy::CloudAllowed => AudioPolicyDto::CloudAllowed,
                 MeetingAudioPolicy::LocalOnly => AudioPolicyDto::LocalOnly,
@@ -1922,4 +1946,27 @@ fn doubao_migrates_only_incompatible_seed_flash_pair_without_upload_consent() {
     );
     let local = "http://127.0.0.1:1234/flash";
     assert_eq!(load("volc.seedasr.auc", local).1, local);
+}
+
+#[test]
+fn text_consent_round_trip_omits_unset() {
+    use TextSummaryConsent::*;
+    for (value, encoded) in [
+        (Unset, None),
+        (Ask, Some("ask")),
+        (Allowed, Some("allowed")),
+        (LocalOnly, Some("local_only")),
+    ] {
+        let config = ProviderConfiguration {
+            text_summary_consent: value,
+            ..Default::default()
+        };
+        let raw = serde_json::to_value(ProviderRef::from_config(&config)).unwrap();
+        assert_eq!(
+            raw.get("text_summary_consent"),
+            encoded.map(serde_json::Value::from).as_ref()
+        );
+        let dto: ProviderDto = serde_json::from_value(raw).unwrap();
+        assert_eq!(ProviderConfiguration::from(dto).text_summary_consent, value);
+    }
 }

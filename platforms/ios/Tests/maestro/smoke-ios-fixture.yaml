@@ -17,9 +17,16 @@ appId: com.semanticcraft.koe.ios
 - extendedWaitUntil:
     notVisible: "让出控制权"
     timeout: 5000
-- scrollUntilVisible:
-    element: {id: "enter-workspace-notes"}
-    direction: DOWN
+# Scroll within the unobscured home viewport above the fixed capture and playback bars.
+- swipe:
+    start: 50%, 42%
+    end: 50%, 15%
+    duration: 420
+- waitForAnimationToEnd
+- tapOn: {id: "phone-capture"}
+- extendedWaitUntil:
+    visible: {id: "enter-workspace-notes"}
+    timeout: 8000
 - tapOn: {id: "enter-workspace-notes"}
 - assertVisible:
     id: "active-capture-bar"
@@ -36,13 +43,13 @@ appId: com.semanticcraft.koe.ios
     id: "ios-mini-player"
 - assertVisible:
     id: "active-capture-bar"
-- tapOn: "问 AI"
+- tapOn: "记录"
+- takeScreenshot: records
+- tapOn: {id: "records-ask"}
 - extendedWaitUntil:
     visible: "\\[S1\\]"
     timeout: 10000
-- longPressOn:
-    id: "ask-source-chip-1"
-- tapOn: "查看来源摘录"
+- tapOn: {id: "ask-source-excerpt-1"}
 - extendedWaitUntil:
     visible: "原文来源"
     timeout: 10000

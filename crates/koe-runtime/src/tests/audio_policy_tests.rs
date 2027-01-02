@@ -863,3 +863,140 @@ impl KoeRuntime {
         self.poll_mcp_ask_for(&id, &scope, elapsed_ms, now)
     }
 }
+
+#[test]
+fn ios_blockers_prepare_and_retry_bound_audio() {
+    for prepare in [false, true] {
+        let dir = Sandbox::new();
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+        dispatch(&mut rt, json!({"type":"configure_speech","engine":"cloud"}));
+        let id = imported(&mut rt, &dir.0);
+        let msg = rt.ensure_meeting_audio_upload().unwrap_err();
+        assert!(msg.starts_with("音频只留本机") && !msg.contains("已下载"));
+        assert_eq!(rt.snapshot(NOW)["speech"]["blocker"], "apple_unavailable");
+        rt.commit(|w| w.bind_speech_engine(&id, SpeechEngine::Downloaded("legacy".into())))
+            .unwrap();
+        let before = dispatch(
+            &mut rt,
+            json!({"type":"local_asr_readiness","state":"preparing","message":"wait"}),
+        );
+        assert_eq!(before["speech"]["blocker"], "cloud_selected_local_only");
+        assert_eq!(before["speech"]["supportsDownloadedModels"], false);
+        let cmd = if prepare {
+            json!({"type":"request_local_speech_prepare","recordId":id})
+        } else {
+            json!({"type":"resolve_speech_and_transcribe","engine":"apple_speech","recordId":id})
+        };
+        let snap = dispatch(&mut rt, cmd);
+        assert!(snap["error"].is_null(), "{}", snap["error"]);
+        assert_eq!(snap["speech"]["prepareRequestSeq"], 1);
+        assert!(snap["generation"].as_u64() > before["generation"].as_u64());
+        assert_eq!(snap["speech"]["blocker"], "apple_preparing");
+        assert_eq!(snap["speech"]["pendingRetryRecordId"], id);
+        assert_eq!(snap["provider"]["meetingAudioPolicy"], "local_only");
+        rt.drive_analysis_queue();
+        assert!(rt.processing.is_auto_transcribe_queued(&id));
+        dispatch(
+            &mut rt,
+            json!({"type":"local_asr_readiness","state":"ready","message":"ready"}),
+        );
+        rt.poll_timers(0, NOW);
+        assert!(rt
+            .active_local_speech_jobs()
+            .iter()
+            .any(|job| job.record_id == id));
+        assert!(rt.snapshot(NOW)["speech"]["pendingRetryRecordId"].is_null());
+    }
+}
+
+#[test]
+fn ios_cloud_resolution_requires_confirmation_and_one_commit() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    dispatch(
+        &mut rt,
+        json!({"type":"configure_speech","engine":"apple_speech"}),
+    );
+    let id = imported(&mut rt, &dir.0);
+    let mut cmd = json!({"type":"resolve_speech_and_transcribe","engine":"cloud","recordId":id});
+    assert!(dispatch(&mut rt, cmd.clone())["error"].is_string());
+    assert_eq!(
+        rt.snapshot(NOW)["provider"]["meetingAudioPolicy"],
+        "local_only"
+    );
+    cmd["allowCloudAudio"] = json!(true);
+    let fault = koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "blocked",
+    );
+    let failed = dispatch(&mut rt, cmd.clone());
+    drop(fault);
+    assert!(failed["error"].is_string());
+    assert_eq!(failed["speech"]["engine"], "apple_speech");
+    assert_eq!(failed["provider"]["meetingAudioPolicy"], "local_only");
+    drop(rt);
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    assert_eq!(rt.snapshot(NOW)["speech"]["engine"], "apple_speech");
+    assert_eq!(
+        rt.snapshot(NOW)["provider"]["meetingAudioPolicy"],
+        "local_only"
+    );
+    let revision = rt.store.state().revision;
+    let snap = dispatch(&mut rt, cmd);
+    assert_eq!(snap["speech"]["blocker"], "cloud_unconfigured");
+    assert_eq!(rt.store.state().revision, revision + 1);
+    assert_eq!(snap["provider"]["meetingAudioPolicy"], "cloud_allowed");
+    assert_eq!(snap["speech"]["engine"], "cloud");
+    rt.drive_analysis_queue();
+    assert!(rt.processing.is_auto_transcribe_queued(&id));
+}
+
+#[test]
+fn ios_rechecking_ready_apple_waits_for_new_readiness_and_falls_back_after_delete() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    let id = imported(&mut rt, &dir.0);
+    dispatch(
+        &mut rt,
+        json!({"type":"local_asr_readiness","state":"ready","message":"ok"}),
+    );
+    let s = dispatch(
+        &mut rt,
+        json!({"type":"request_local_speech_prepare","recordId":id}),
+    );
+    assert_eq!(s["speech"]["pendingRetryRecordId"], id);
+    assert!(rt.active_local_speech_jobs().is_empty());
+    assert_eq!(s["speech"]["blocker"], "apple_preparing");
+    let next = imported(&mut rt, &dir.0);
+    assert_ne!(next, id);
+    rt.processing.test_auto_transcribe_insert(next.clone());
+    let s = dispatch(&mut rt, json!({"type":"trash_record","recordId":id}));
+    assert!(s["error"].is_null(), "{}", s["error"]);
+    assert_eq!(s["speech"]["pendingRetryRecordId"], next);
+    dispatch(
+        &mut rt,
+        json!({"type":"local_asr_readiness","state":"ready","message":"ok"}),
+    );
+    assert!(rt
+        .active_local_speech_jobs()
+        .iter()
+        .any(|job| job.record_id == next));
+}
+
+#[test]
+fn ios_blocked_queue_survives_reaffirming_local_only() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    dispatch(&mut rt, json!({"type":"configure_speech","engine":"cloud"}));
+    let id = imported(&mut rt, &dir.0);
+    rt.processing.test_auto_transcribe_insert(id.clone());
+    rt.drive_analysis_queue();
+    assert!(rt.processing.is_auto_transcribe_queued(&id));
+    policy(&mut rt, "local_only");
+    assert!(rt.processing.is_auto_transcribe_queued(&id));
+}

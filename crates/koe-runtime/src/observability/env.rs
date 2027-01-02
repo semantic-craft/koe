@@ -312,6 +312,18 @@ impl RuntimeEnv {
         local_date_with_offset(epoch, self.tz_offset_secs)
     }
 
+    pub(crate) fn bean_title(&self, file_id: u32) -> Option<String> {
+        if !koe_engine::commands::is_synced_epoch_file_id(file_id) {
+            return None;
+        }
+        let utc = DateTime::from_timestamp(i64::from(file_id), 0)?;
+        let local = match self.tz_offset_secs {
+            Some(offset) => utc.with_timezone(&FixedOffset::east_opt(offset)?),
+            None => utc.with_timezone(&Local).fixed_offset(),
+        };
+        Some(local.format("%m-%d %H:%M 录音").to_string())
+    }
+
     pub(crate) fn effective_tz_offset_secs(&self) -> i32 {
         self.tz_offset_secs
             .unwrap_or_else(|| Local::now().offset().local_minus_utc())

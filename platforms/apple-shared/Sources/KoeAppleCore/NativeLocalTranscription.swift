@@ -106,6 +106,7 @@ public final class NativeLocalTranscription {
     public weak var store: HostSessionStore? {
         didSet {
             shutdown()
+            lastObservedPrepareSeq = store?.snapshot.speech.prepareRequestSeq ?? 0
             if store != nil { prepare() }
         }
     }
@@ -134,6 +135,7 @@ public final class NativeLocalTranscription {
     private var session: (any LocalSpeechSession)?
     private var operation: UInt64?
     private var epoch: UInt64 = 0
+    private var lastObservedPrepareSeq: UInt64 = 0
     private var prepareGeneration: UInt64 = 0
     private var deadline: ContinuousClock.Instant?
     private let now: () -> ContinuousClock.Instant
@@ -196,7 +198,12 @@ public final class NativeLocalTranscription {
         }
     }
 
-    public func apply() {
+    public func apply(prepareRequestSeq: UInt64? = nil) {
+        if let observedSeq = prepareRequestSeq ?? store?.snapshot.speech.prepareRequestSeq,
+           observedSeq > lastObservedPrepareSeq {
+            lastObservedPrepareSeq = observedSeq
+            prepare()
+        }
         guard worker == nil else {
             if let deadline, now() >= deadline {
                 if let operation {

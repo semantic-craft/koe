@@ -1,14 +1,13 @@
 import KoeAppleCore
 import SwiftUI
 
-enum IOSAppTab: Hashable {
-    case today
+enum IOSAppTab: Hashable, CaseIterable {
+    case recordings
     case records
-    case actions
-    case ask
 }
 
 enum IOSDetailRoute: Hashable {
+    case ask
     case record(String)
     case workspace(IOSModeWorkspaceRoute)
 }
@@ -17,11 +16,11 @@ struct IOSRootTabView: View {
     let store: HostSessionStore
     @Environment(IOSFileActions.self) private var fileActions: IOSFileActions?
 
-    @State private var selectedTab: IOSAppTab = .today
-    @State private var todayPath: [IOSDetailRoute] = []
+    @State private var selectedTab: IOSAppTab = .recordings
+    @State private var recordingsPath: [IOSDetailRoute] = []
     @State private var recordsPath: [IOSDetailRoute] = []
-    @State private var actionsPath: [IOSDetailRoute] = []
-    @State private var askPath: [IOSDetailRoute] = []
+    @State private var settingsFocus: IOSSettingsFocusSection?
+    @State private var speechCards: [IOSAppTab: Bool] = [:]
     @State private var dismissedNotice: String?
     @State private var showingDeviceSheet = false
     @State private var showingSettingsSheet = false
@@ -49,21 +48,24 @@ struct IOSRootTabView: View {
 
     private var tabs: some View {
         TabView(selection: tabSelection) {
-            tabNavigationStack(tab: .today, path: $todayPath) {
+            tabNavigationStack(tab: .recordings, path: $recordingsPath) {
                 IOSTodayView(
                     store: store,
                     onOpenDevice: { showingDeviceSheet = true },
                     onOpenWorkspace: { route in
-                        todayPath.append(IOSDetailRoute.workspace(route))
+                        recordingsPath.append(IOSDetailRoute.workspace(route))
                     },
-                    onOpenRecording: openTodayRecording
+                    onOpenRecording: openTodayRecording,
+                    onAsk: openAsk,
+                    onSettings: openSettings,
+                    isVisible: selectedTab == .recordings && recordingsPath.isEmpty
                 )
             }
             .tabItem {
-                Label("今天", systemImage: "square.grid.2x2")
-                .accessibilityIdentifier("tab-today")
+                Label("录音", systemImage: "waveform")
+                .accessibilityIdentifier("tab-recordings")
             }
-            .tag(IOSAppTab.today)
+            .tag(IOSAppTab.recordings)
 
             tabNavigationStack(tab: .records, path: $recordsPath) {
                 IOSRecordsView(
@@ -73,52 +75,30 @@ struct IOSRootTabView: View {
                     },
                     onOpenSource: { recordId, segmentId in
                         openSource(recordId: recordId, segmentId: segmentId)
-                    }
+                    },
+                    onAsk: openAsk
                 )
             }
             .tabItem {
-                Label("记录", systemImage: "tray.full")
+                Label("记录", systemImage: "text.book.closed")
                 .accessibilityIdentifier("tab-records")
             }
             .tag(IOSAppTab.records)
-
-            tabNavigationStack(tab: .actions, path: $actionsPath) {
-                IOSActionsView(
-                    store: store,
-                    onOpenSource: { source in
-                        openSource(source)
-                    }
-                )
-            }
-            .tabItem {
-                Label("行动", systemImage: "checklist")
-                .accessibilityIdentifier("tab-actions")
-            }
-            .tag(IOSAppTab.actions)
-
-            tabNavigationStack(tab: .ask, path: $askPath) {
-                IOSAskView(
-                    store: store,
-                    onOpenSource: { source in
-                        openSource(source)
-                    }
-                )
-            }
-            .tabItem {
-                Label("问 AI", systemImage: "bubble.left.and.text.bubble.right")
-                .accessibilityIdentifier("tab-ask")
-            }
-            .tag(IOSAppTab.ask)
         }
-        .onChange(of: todayPath) { previous, current in
-            guard current.isEmpty, case .record(let id) = previous.first,
-                  store.navigation.detailId == id, store.navigation.canGoBack else { return }
-            store.send(.back)
+        .onChange(of: recordingsPath) { previous, current in
+            handleReturn(from: previous, to: current)
+        }
+        .onChange(of: recordsPath) { previous, current in
+            handleReturn(from: previous, to: current)
+        }
+        .onChange(of: selectedTab) {
+            restoreDetail(in: selectedTab == .records ? recordsPath : recordingsPath)
         }
         .onChange(of: store.navigation.notice) { dismissedNotice = nil }
         .tint(IOSColors.brand)
         .sheet(isPresented: $showingDeviceSheet, onDismiss: {
             if openSettingsAfterDevice {
+                settingsFocus = nil
                 openSettingsAfterDevice = false
                 showingSettingsSheet = true
             }
@@ -136,7 +116,8 @@ struct IOSRootTabView: View {
         }) {
             IOSSettingsView(
                 store: store,
-                onExportDiagnostics: fileActions == nil ? nil : { pendingDiagnosticsExport = true }
+                onExportDiagnostics: fileActions == nil ? nil : { pendingDiagnosticsExport = true },
+                initialSection: settingsFocus
             )
             .tint(IOSColors.brand)
         }
@@ -150,31 +131,45 @@ struct IOSRootTabView: View {
     ) -> some View {
         VStack(spacing: 0) {
             NavigationStack(path: path) {
-                root()
-                    .toolbar {
-                        ToolbarItemGroup(placement: .topBarTrailing) {
+                VStack(spacing: 0) {
+                    if tab == .recordings {
+                        HStack(spacing: 8) {
+                            Text("录音").font(.largeTitle.bold()).foregroundStyle(IOSColors.textPrimary)
+                            Spacer(minLength: 4)
                             deviceStatusPill
                             settingsButton
                         }
+                        .padding(.leading, 20)
+                        .padding(.trailing, 10)
+                        .padding(.top, 6)
+                        .background(IOSColors.bgPanel)
                     }
-                    .navigationDestination(for: IOSDetailRoute.self) { route in
-                        switch route {
-                        case .record(let recordId):
-                            IOSRecordDetailView(
-                                store: store, recordId: recordId, onOpenRelatedSource: openSource,
-                                onAsk: openAsk, onNextPending: openTodayRecording
-                            )
-                        case .workspace(let modeRoute):
-                            IOSModeWorkspacesView(
-                                store: store,
-                                route: modeRoute,
-                                onSelectRecord: openRecordInCurrentTab,
-                                onOpenSource: openSource,
-                                onOpenQuickNoteSource: openQuickNoteSource,
-                                onAsk: openAsk
-                            )
-                        }
+                    root()
+                }
+                .toolbar(.hidden, for: .navigationBar)
+                .navigationDestination(for: IOSDetailRoute.self) { route in
+                    switch route {
+                    case .ask:
+                        IOSAskView(store: store, onOpenSource: openSource)
+                    case .record(let recordId):
+                        IOSRecordDetailView(
+                            store: store, recordId: recordId, onOpenRelatedSource: openSource,
+                            onAsk: openAsk, onNextPending: openTodayRecording, onSettings: openSettings
+                        )
+                    case .workspace(let modeRoute):
+                        IOSModeWorkspacesView(
+                            store: store,
+                            route: modeRoute,
+                            onSelectRecord: openRecordInCurrentTab,
+                            onOpenSource: openSource,
+                            onOpenQuickNoteSource: openQuickNoteSource,
+                            onAsk: openAsk
+                        )
                     }
+                }
+            }
+            .onPreferenceChange(IOSSpeechCardVisible.self) { visible in
+                speechCards[tab] = visible
             }
             if tab == selectedTab {
                 dockedOverlayStack(route: path.wrappedValue.last)
@@ -188,6 +183,7 @@ struct IOSRootTabView: View {
         let pillLabel = device.beanStatusLabel(released: isReleased)
         let dotColor: Color = {
             if isReleased { return IOSColors.textMuted }
+            if device.transferInterrupted { return IOSColors.warning }
             if device.connected { return IOSColors.success }
             return device.phase == "disconnected" ? IOSColors.textMuted : IOSColors.warning
         }()
@@ -195,7 +191,7 @@ struct IOSRootTabView: View {
         return Button {
             showingDeviceSheet = true
         } label: {
-            devicePillContent(label: pillLabel, dotColor: dotColor)
+            devicePillContent(label: device.compactBeanLabel(released: isReleased), dotColor: dotColor)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("device-status-pill")
@@ -220,52 +216,36 @@ struct IOSRootTabView: View {
             .monospacedDigit()
             .lineLimit(1)
         }
-        if #available(iOS 26, *) {
-            content
-                .padding(.horizontal, 6)
-                .frame(minHeight: 32)
-                .contentShape(Rectangle())
-        } else {
-            content
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(IOSColors.bgSubtle, in: Capsule())
-                .overlay(Capsule().stroke(IOSColors.border, lineWidth: 1))
-                .contentShape(Rectangle())
-        }
+        content
+            .padding(.horizontal, 12)
+            .frame(minHeight: 36)
+            .background(IOSColors.surface1, in: Capsule())
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
     }
 
     private var settingsButton: some View {
         Button {
+            settingsFocus = nil
             showingSettingsSheet = true
         } label: {
-            settingsIconContent
+            Image(systemName: "gearshape")
+                .font(.title3)
+                .foregroundStyle(IOSColors.textPrimary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("settings-button")
         .accessibilityLabel("设置")
     }
 
-    @ViewBuilder
-    private var settingsIconContent: some View {
-        let icon = Image(systemName: "gearshape")
-            .font(IOSFonts.subheadlineMedium)
-            .foregroundStyle(IOSColors.textPrimary)
-        if #available(iOS 26, *) {
-            icon
-                .frame(minWidth: 32, minHeight: 32)
-                .contentShape(Rectangle())
-        } else {
-            icon
-                .frame(width: 34, height: 34)
-                .background(IOSColors.bgSubtle, in: Circle())
-                .overlay(Circle().stroke(IOSColors.border, lineWidth: 1))
-                .contentShape(Rectangle())
-        }
+    private var errorBar: IOSHostErrorBar {
+        IOSHostErrorBar(store: store, speechCardVisible: speechCards[selectedTab] == true)
     }
 
     private func hasVisibleDockedBars(route: IOSDetailRoute?) -> Bool {
-        if store.navigation.effectiveError != nil { return true }
+        if errorBar.message != nil { return true }
         if let notice = store.navigation.notice, !notice.isEmpty, notice != dismissedNotice { return true }
         if IOSMiniPlayerBar.miniPlayerRecordID(store.navigation, visibleRoute: route) != nil { return true }
         if store.liveCaption != nil { return true }
@@ -277,7 +257,7 @@ struct IOSRootTabView: View {
     private func dockedOverlayStack(route: IOSDetailRoute?) -> some View {
         if hasVisibleDockedBars(route: route) {
             VStack(spacing: 6) {
-                IOSHostErrorBar(store: store)
+                errorBar
                 if let notice = store.navigation.notice, !notice.isEmpty, notice != dismissedNotice {
                     HStack(spacing: 8) {
                         Text(notice)
@@ -328,23 +308,48 @@ struct IOSRootTabView: View {
 
     private func popToRoot(for tab: IOSAppTab) {
         switch tab {
-        case .today: todayPath = []
+        case .recordings: recordingsPath = []
         case .records: recordsPath = []
-        case .actions: actionsPath = []
-        case .ask: askPath = []
+        }
+    }
+
+    private func handleReturn(from previous: [IOSDetailRoute], to current: [IOSDetailRoute]) {
+        guard previous.count > current.count else { return }
+        if case .record(let id) = previous.last, store.navigation.detailId == id, store.navigation.canGoBack {
+            store.send(.back)
+        }
+        restoreDetail(in: current)
+    }
+
+    private func restoreDetail(in path: [IOSDetailRoute]) {
+        if case .record(let id) = path.last, store.navigation.detailId != id {
+            store.send(.selectRecord(recordId: id))
         }
     }
 
     private func openAsk() {
-        askPath.removeAll()
-        selectedTab = .ask
+        if selectedTab != .records {
+            recordsPath = [.ask]
+            selectedTab = .records
+        } else if recordsPath.last != .ask {
+            recordsPath.append(.ask)
+        }
+    }
+
+    private func openSettings(_ section: IOSSettingsFocusSection) {
+        settingsFocus = section
+        showingSettingsSheet = true
     }
 
     private func openTodayRecording(_ command: HostCommand) {
         guard store.sendReturningError(command) == nil,
               let id = store.navigation.detailId, store.navigation.section == "detail" else { return }
         // Rust selects the next record. Replace this detail so Back returns directly to Today.
-        todayPath = [.record(id)]
+        if selectedTab == .records {
+            recordsPath = [.record(id)]
+        } else {
+            recordingsPath = [.record(id)]
+        }
     }
 
     private func openRecordInCurrentTab(_ recordId: String) {
@@ -368,10 +373,8 @@ struct IOSRootTabView: View {
 
     private func showRecordInCurrentTab(_ recordId: String) {
         switch selectedTab {
-        case .today: todayPath.append(IOSDetailRoute.record(recordId))
+        case .recordings: recordingsPath.append(IOSDetailRoute.record(recordId))
         case .records: recordsPath.append(IOSDetailRoute.record(recordId))
-        case .actions: actionsPath.append(IOSDetailRoute.record(recordId))
-        case .ask: askPath.append(IOSDetailRoute.record(recordId))
         }
     }
 }
@@ -423,9 +426,18 @@ private struct IOSUndoTrashBar: View {
 struct IOSHostErrorBar: View {
     let store: HostSessionStore
     var identifier = "host-error"
+    var speechCardVisible = false
+
+    private var handledPolicyError: Bool {
+        guard speechCardVisible, let blocker = store.settings.speech.blocker,
+              blocker == "cloud_selected_local_only" || blocker == "apple_unavailable" else { return false }
+        return store.navigation.effectiveError == "音频只留本机；请切换到 Apple 本机语音，或先保留原音稍后处理。文字纪要与问答仍可使用已配置的文字服务。"
+    }
+
+    var message: String? { handledPolicyError ? nil : store.navigation.effectiveError }
 
     var body: some View {
-        if let errorMessage = store.navigation.effectiveError {
+        if let errorMessage = message {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(IOSFonts.footnote)

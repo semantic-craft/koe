@@ -23,6 +23,8 @@ struct Disk {
 struct Listing {
     last_checked: u64,
     entries: BTreeMap<u32, Entry>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    skip_auto_transcribe: BTreeSet<u32>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -119,6 +121,77 @@ impl CatalogHistory {
         }
     }
 
+    // A link interruption clears "current", but a cached catalog keeps its confirmed owner.
+    pub(in crate::device) fn confirmed_owner(&self) -> Option<&str> {
+        (!self.staging_owner.starts_with("unknown-")).then_some(self.staging_owner.as_str())
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_skip_auto_transcribe(
+        &mut self,
+        root: &Path,
+        ids: impl IntoIterator<Item = u32>,
+    ) -> Result<(), String> {
+        let Some(key) = self.confirmed_owner() else {
+            return Ok(());
+        };
+        let by_owner = BTreeMap::from([(key.to_owned(), ids.into_iter().collect())]);
+        self.mark_skip_auto_transcribe_for_owners(root, by_owner)
+    }
+
+    pub(super) fn mark_skip_auto_transcribe_for_owners(
+        &mut self,
+        root: &Path,
+        by_owner: BTreeMap<String, BTreeSet<u32>>,
+    ) -> Result<(), String> {
+        let mut changed = false;
+        for (owner, ids) in by_owner {
+            if ids.is_empty() {
+                continue;
+            }
+            let listing = self.disk.devices.entry(owner).or_default();
+            listing.skip_auto_transcribe.extend(ids);
+            changed = true;
+        }
+        if changed && !self.unreadable {
+            self.disk.save(root)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_skip_auto_transcribe(&self, id: u32) -> bool {
+        self.confirmed_owner()
+            .and_then(|key| self.disk.devices.get(key))
+            .is_some_and(|listing| listing.skip_auto_transcribe.contains(&id))
+    }
+
+    pub(super) fn clear_skip_auto_transcribe(&mut self, root: &Path, id: u32) -> bool {
+        if self.confirmed_owner().is_none() {
+            return false;
+        }
+        let removed = self
+            .disk
+            .devices
+            .get_mut(&self.staging_owner)
+            .is_some_and(|listing| listing.skip_auto_transcribe.remove(&id));
+        if removed && !self.unreadable {
+            let _ = self.disk.save(root);
+        }
+        removed
+    }
+
+    pub(super) fn reset_skip_auto_transcribe(&mut self, root: &Path) -> Result<(), String> {
+        let mut changed = false;
+        for listing in self.disk.devices.values_mut() {
+            changed |= !listing.skip_auto_transcribe.is_empty();
+            listing.skip_auto_transcribe.clear();
+        }
+        if changed && !self.unreadable {
+            self.disk.save(root)?;
+        }
+        Ok(())
+    }
+
     pub(in crate::device) fn auto_download(&self) -> bool {
         !self.unreadable && !self.disk.pause_downloads
     }
@@ -161,7 +234,7 @@ impl CatalogHistory {
     // D3200 file numbers may be timestamps. Keep the pre-history fallback
     // only where there is no conflicting evidence from an identified device.
     pub(super) fn belongs_elsewhere(&self, id: u32, matches: impl Fn(&str) -> bool) -> bool {
-        let Some(key) = &self.device else {
+        let Some(key) = self.confirmed_owner() else {
             return false;
         };
         let owns = |listing: &Listing| {
@@ -285,12 +358,17 @@ impl CatalogHistory {
 
     // A second device can contain byte-identical audio. Its own successful
     // pull is evidence even when content addressing reused the same record.
-    pub(super) fn received_record(&mut self, id: u32, record: &str) {
-        if let Some(entry) = self
-            .device
-            .as_ref()
-            .and_then(|key| self.disk.entry_mut(key, id))
-        {
+    pub(super) fn received_record(
+        &mut self,
+        file: &koe_engine::session::RecordingEntry,
+        record: &str,
+        now: u64,
+    ) {
+        if let Some(key) = &self.device {
+            let listing = self.disk.devices.entry(key.clone()).or_default();
+            let entry = listing.entries.entry(file.id).or_default();
+            entry.duration_ms = u32::try_from(file.duration_ms).unwrap_or(u32::MAX);
+            entry.last_seen = now;
             entry.record = Some(record.to_owned());
             entry.saved = true;
             self.revision = None;
@@ -458,6 +536,17 @@ impl DeviceHub {
         store: &ProductStore,
         now: u64,
     ) -> Result<(), String> {
+        // A first-page pull can finish before the listing. Persist its owner
+        // without applying a partial catalog or advancing last_checked.
+        let history = &mut self.catalog_history;
+        if history.receipt_changed && !history.current && history.received.is_none() {
+            if history.unreadable {
+                return Err("录音豆历史清单不可读，已暂停自动取回，仍可手动取回".into());
+            }
+            history.disk.save(root)?;
+            history.receipt_changed = false;
+            return Ok(());
+        }
         let revision = store.state().revision;
         if let Some(disk) = self
             .catalog_history

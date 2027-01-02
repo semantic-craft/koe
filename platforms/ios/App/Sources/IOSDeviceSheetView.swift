@@ -168,7 +168,7 @@ struct IOSDeviceSheetView: View {
                             ForEach(device.files) { file in
                                 HStack(spacing: 10) {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(file.title)
+                                        Text(file.visibleTitle)
                                             .font(IOSFonts.footnoteMedium)
                                             .foregroundStyle(IOSColors.textPrimary)
                                             .lineLimit(1)

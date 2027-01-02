@@ -1,0 +1,221 @@
+{
+  "version": 2,
+  "generation": 42,
+  "section": "today",
+  "canGoBack": false,
+  "selectedRecordId": "bean-0",
+  "focusSegmentId": null,
+  "platform": {
+    "id": "ios",
+    "hostDisplayName": "iPhone",
+    "supportsSystemAudio": false,
+    "supportsSelfUpdate": false,
+    "nativeSpeechLabel": "Apple 本机"
+  },
+  "records": [
+    {
+      "id": "bean-0",
+      "title": "周末带孩子去植物园",
+      "createdAtEpochSec": 1798878720,
+      "durationMs": 138000,
+      "source": "Soundcore Work",
+      "status": "已整理",
+      "segmentCount": 3,
+      "archived": false,
+      "mode": "all_day",
+      "beanOfflineNote": true,
+      "recordStage": "ready",
+      "preview": ""
+    },
+    {
+      "id": "bean-2",
+      "title": "科学课豆苗观察",
+      "createdAtEpochSec": 1798852800,
+      "durationMs": 304000,
+      "source": "Soundcore Work",
+      "status": "已整理",
+      "segmentCount": 3,
+      "archived": false,
+      "mode": "all_day",
+      "beanOfflineNote": true,
+      "recordStage": "ready",
+      "preview": ""
+    }
+  ],
+  "trashRecords": [],
+  "undoTrash": null,
+  "detail": {
+    "id": "bean-0",
+    "title": "周末带孩子去植物园",
+    "createdAtEpochSec": 1798878720,
+    "durationMs": 138000,
+    "source": "Soundcore Work",
+    "status": "已整理",
+    "archived": false,
+    "mode": "all_day",
+    "segments": [
+      {
+        "id": "s0",
+        "startMs": 6000,
+        "endMs": 11000,
+        "text": "周六上午九点，在植物园南门集合。",
+        "timed": true,
+        "isEdited": false
+      },
+      {
+        "id": "s1",
+        "startMs": 52000,
+        "endMs": 57000,
+        "text": "周日可能下雨，我们提前一天去。",
+        "timed": true,
+        "isEdited": false
+      },
+      {
+        "id": "s2",
+        "startMs": 123000,
+        "endMs": 128000,
+        "text": "周五晚上装好水壶和遮阳帽，再查一下南门停车场几点开。",
+        "timed": true,
+        "isEdited": false
+      }
+    ],
+    "summary": [],
+    "highlights": [],
+    "audioPath": "/tmp/koe-ios-fixture-meeting.wav",
+    "canRetranscribe": true,
+    "isProcessing": false,
+    "minutesStale": false,
+    "canEditTranscript": true,
+    "speakers": [],
+    "structuredMinutes": {
+      "title": "周末带孩子去植物园",
+      "overview": "周六上午九点在植物园南门集合。因为周日可能下雨，提前一天去。",
+      "topics": [],
+      "chapters": [],
+      "decisions": [],
+      "actions": [],
+      "questions": []
+    },
+    "beanOfflineNote": true,
+    "recordStage": "ready"
+  },
+  "tasks": [
+    {
+      "id": "task-0",
+      "text": "周五晚上把水壶和遮阳帽装进背包",
+      "state": "accepted",
+      "completed": false,
+      "sources": [
+        {
+          "recordId": "bean-0",
+          "segmentId": "s2",
+          "title": "周末带孩子去植物园",
+          "quote": "周五晚上装好水壶和遮阳帽，再查一下南门停车场几点开。",
+          "startMs": 123000
+        }
+      ]
+    },
+    {
+      "id": "task-1",
+      "text": "查一下南门停车场开放时间",
+      "state": "accepted",
+      "completed": false,
+      "sources": [
+        {
+          "recordId": "bean-0",
+          "segmentId": "s2",
+          "title": "周末带孩子去植物园",
+          "quote": "周五晚上装好水壶和遮阳帽，再查一下南门停车场几点开。",
+          "startMs": 123000
+        }
+      ]
+    }
+  ],
+  "memories": [],
+  "ask": {
+    "scope": "all",
+    "phase": "idle",
+    "messages": []
+  },
+  "device": {
+    "phase": "connected",
+    "state": "已连接",
+    "connected": true,
+    "busy": false,
+    "batteryPercent": 86,
+    "files": [
+      {
+        "id": 1798878720,
+        "createdAtEpochSec": 1798878720,
+        "title": "录音 1798878720",
+        "displayTitle": "01-02 16:32 录音",
+        "durationMs": 138000,
+        "synced": true,
+        "entryRecordId": "bean-0",
+        "recordId": "bean-0",
+        "recordStage": "ready",
+        "recordTitle": "周末带孩子去植物园"
+      },
+      {
+        "id": 1798869900,
+        "createdAtEpochSec": 1798869900,
+        "title": "录音 1798869900",
+        "displayTitle": "01-02 14:05 录音",
+        "durationMs": 760000
+      },
+      {
+        "id": 1798852800,
+        "createdAtEpochSec": 1798852800,
+        "title": "录音 1798852800",
+        "displayTitle": "01-02 09:20 录音",
+        "durationMs": 304000,
+        "synced": true,
+        "entryRecordId": "bean-2",
+        "recordId": "bean-2",
+        "recordStage": "ready",
+        "recordTitle": "科学课豆苗观察"
+      }
+    ]
+  },
+  "provider": {
+    "meetingAudioPolicy": "local_only",
+    "meetingAudioStatus": null,
+    "meetingAudioPolicyError": null,
+    "configured": true,
+    "qwenConfigured": false,
+    "deepseekConfigured": false,
+    "doubaoConfigured": false,
+    "asrConfigured": false,
+    "asrIsRealtime": true,
+    "asrProvider": "qwen",
+    "asrModel": "qwen-audio-3.1-asr-flash-streaming",
+    "llmProvider": "deepseek",
+    "model": "deepseek-flash",
+    "enableThinking": false,
+    "qwenWorkspaceId": "",
+    "asrEndpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/inference",
+    "chatEndpoint": "https://api.deepseek.com/chat/completions",
+    "credentialState": "missing",
+    "deepseekCredentialState": "missing",
+    "doubaoCredentialState": "missing",
+    "isolated": true,
+    "textSummaryConsent": "ask"
+  },
+  "speech": {
+    "engine": "apple_speech",
+    "modelId": null,
+    "models": [],
+    "appleState": "ready",
+    "appleMessage": "Apple 本机语音识别已就绪"
+  },
+  "activeCapture": null,
+  "liveCaption": null,
+  "playback": {
+    "positionMs": 0,
+    "isPlaying": false,
+    "requestId": 0,
+    "lanes": []
+  },
+  "error": null,
+  "notice": null
+}

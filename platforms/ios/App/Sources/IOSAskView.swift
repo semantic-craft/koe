@@ -18,7 +18,8 @@ struct IOSAskView: View {
         let ask = store.ask
         let records = store.records
         let providerConfigured = store.settings.provider.configured
-        let selectedRecordTitle = records.first { $0.id == ask.recordId }?.title
+        let selected = records.first { $0.id == ask.recordId }
+        let selectedRecordTitle = selected?.displayTitle ?? selected?.title
 
         VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -29,7 +30,7 @@ struct IOSAskView: View {
 
                 Menu {
                     ForEach(records) { record in
-                        Button(record.title) { store.send(.setAskScope(scope: "record", recordId: record.id)) }
+                        Button(record.displayTitle ?? record.title) { store.send(.setAskScope(scope: "record", recordId: record.id)) }
                             .accessibilityIdentifier("ask-scope-\(record.id)")
                     }
                     if store.recordWindow.hasMore {

@@ -485,6 +485,29 @@ pub(crate) enum HostIntent {
     SetBleAutoConnect {
         enabled: bool,
     },
+    QueueBeanRecording {
+        file_id: u32,
+        #[serde(default = "default_true")]
+        prioritize: bool,
+    },
+    RequestLocalSpeechPrepare {
+        #[serde(default)]
+        record_id: Option<String>,
+    },
+    ResolveSpeechAndTranscribe {
+        engine: String,
+        #[serde(default)]
+        record_id: Option<String>,
+        #[serde(default)]
+        allow_cloud_audio: bool,
+    },
+    SetTextSummaryConsent {
+        consent: String,
+        #[serde(default)]
+        record_id: Option<String>,
+        #[serde(default)]
+        remember: Option<bool>,
+    },
     DeviceDownload {
         file_id: u32,
     },

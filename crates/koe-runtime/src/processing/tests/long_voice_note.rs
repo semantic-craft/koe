@@ -118,7 +118,7 @@ fn long_voice_note_commits_one_edition_after_both_blocks() {
                 assert!(rt.processing.pending.is_empty());
                 assert!(!rt
                     .processing
-                    .has_queued_auto_work(&rt.store, |_| SpeechEngine::Cloud, true));
+                    .has_queued_auto_work(&rt.store, |_| SpeechEngine::Cloud, true, rt.allows_auto_text_summary()));
                 let other = if id == "a" { "b" } else { "a" };
                 rt.processing.queue_auto_summarize(other.into());
             }
@@ -306,7 +306,7 @@ fn check_auto_bean_note(mode: RecordMode) {
         assert!(!rt.drive_analysis_queue());
         assert!(!rt
             .processing
-            .has_queued_auto_work(&rt.store, |_| SpeechEngine::Cloud, true));
+            .has_queued_auto_work(&rt.store, |_| SpeechEngine::Cloud, true, rt.allows_auto_text_summary()));
     }
 }
 
@@ -515,4 +515,156 @@ fn long_voice_note_cancelled_attempt_cannot_publish_or_trigger_retry() {
         assert!(rt.store.voice_note_edition("a").unwrap().is_none());
         assert!(rt.store.voice_note_progress("a").unwrap().is_some());
     }
+}
+
+fn ios_command(rt: &mut KoeRuntime, cmd: Value) -> Value {
+    serde_json::from_str(&rt.dispatch_json(&cmd.to_string(), 1_800_000_010)).unwrap()
+}
+
+#[test]
+fn ios_consent_guards_scheduler_manual_prompt_and_next_block() {
+    let (_dir, mut rt) = long_voice_note(true, Some("a"));
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    for id in ["a", "b"] {
+        rt.processing.queue_auto_summarize(id.into());
+    }
+    assert!(!rt.processing.has_ready_work(
+        &rt.store,
+        &rt.device,
+        &rt.speech,
+        false,
+        rt.allows_auto_text_summary(),
+        false
+    ));
+    assert!(!rt.processing.has_queued_auto_work(
+        &rt.store,
+        |_| SpeechEngine::Cloud,
+        true,
+        rt.allows_auto_text_summary()
+    ));
+    assert!(!rt.drive_analysis_queue());
+    let s = ios_command(&mut rt, json!({"type":"select_record","recordId":"a"}));
+    assert_eq!(s["provider"]["textSummaryConsent"], "ask");
+    assert_eq!(s["detail"]["needsTextSummaryConsent"], true);
+    assert_eq!(s["detail"]["recordStage"], "needs_consent");
+    let s = ios_command(
+        &mut rt,
+        json!({"type":"set_text_summary_consent","consent":"dismiss_once","recordId":"a"}),
+    );
+    assert_ne!(s["detail"]["needsTextSummaryConsent"], true);
+    assert_eq!(s["provider"]["textSummaryConsent"], "ask");
+    let s = ios_command(&mut rt, json!({"type":"summarize","recordId":"a"}));
+    assert_eq!(s["detail"]["needsTextSummaryConsent"], true);
+    assert!(rt.processing.pending.is_empty());
+    let s = ios_command(
+        &mut rt,
+        json!({"type":"set_text_summary_consent","consent":"allowed","recordId":"b","remember":false}),
+    );
+    assert_eq!(s["provider"]["textSummaryConsent"], "ask");
+    rt.drive_analysis_queue();
+    assert_eq!(rt.processing.pending.len(), 1);
+    reply_note_block(&mut rt, "准备出发");
+    assert_eq!(rt.processing.pending.len(), 1);
+    ios_command(
+        &mut rt,
+        json!({"type":"set_text_summary_consent","consent":"local_only"}),
+    );
+    reply_note_block(&mut rt, "改成明天走");
+    assert!(rt.processing.pending.is_empty());
+    assert!(!request_card_summary(&mut rt));
+    assert!(rt.processing.pending.is_empty());
+}
+
+#[test]
+fn ios_remember_only_selected_then_future_no_backfill() {
+    let (dir, mut rt) = long_voice_note(false, Some("a"));
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    rt.commit(|w| {
+        for id in ["old", "future"] {
+            w.insert_record(
+                id.into(),
+                id.into(),
+                RecordOrigin::ImportedAudio,
+                0,
+                1_800_000_000,
+                1000,
+            )?;
+            w.append_transcript(id, "line", 0, 800, "fixture")?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    rt.processing.queue_auto_summarize("old".into());
+    let s = ios_command(
+        &mut rt,
+        json!({"type":"set_text_summary_consent","consent":"allowed","recordId":"a"}),
+    );
+    assert_eq!(s["provider"]["textSummaryConsent"], "allowed");
+    assert_eq!(
+        rt.record_stage(rt.store.record_header("a").unwrap()),
+        Some("summarizing")
+    );
+    rt.drive_analysis_queue();
+    assert_eq!(rt.processing.pending.len(), 1);
+    assert!(!rt.processing.auto_summarize.contains("old"));
+    for text in ["准备出发", "改成明天走", "改成明天走"] {
+        reply_note_block(&mut rt, text);
+    }
+    assert!(rt.processing.pending.is_empty());
+    assert_eq!(
+        rt.record_stage(rt.store.record_header("a").unwrap()),
+        Some("ready")
+    );
+    rt.processing.queue_auto_summarize("future".into());
+    assert!(rt.drive_analysis_queue());
+    assert_eq!(rt.processing.pending.len(), 1);
+    drop(rt);
+    let rt = KoeRuntime::open(&dir.0).unwrap();
+    assert_eq!(
+        rt.snapshot(1_800_000_020)["provider"]["textSummaryConsent"],
+        "allowed"
+    );
+}
+
+#[test]
+fn ios_consent_without_service_waits_and_one_time_expires_after_completion() {
+    let dir = TempDir::new("ios-ask");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    assert!(rt.allows_auto_text_summary());
+    assert!(rt.snapshot(1_800_000_000)["provider"]["textSummaryConsent"].is_null());
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    rt.commit(|w| {
+        w.insert_record(
+            "a".into(),
+            "first".into(),
+            RecordOrigin::ImportedAudio,
+            0,
+            1_800_000_000,
+            1000,
+        )?;
+        w.append_transcript("a", "line", 0, 800, "fixture")?;
+        Ok(())
+    })
+    .unwrap();
+    ios_command(
+        &mut rt,
+        json!({"type":"set_text_summary_consent","consent":"allowed","remember":false,"recordId":"a"}),
+    );
+    assert!(rt.processing.pending.is_empty());
+    assert!(rt.processing.is_auto_summarize_queued("a"));
+    configure_voice_test(&mut rt);
+    rt.drive_analysis_queue();
+    assert_eq!(rt.processing.pending.len(), 1);
+    ios_command(
+        &mut rt,
+        json!({"type":"set_text_summary_consent","consent":"allowed","remember":false,"recordId":"a"}),
+    );
+    assert_eq!(rt.processing.pending.len(), 1);
+    reply_note(&mut rt, Err("service unavailable"));
+    assert!(!rt.allows_text_summary_for_record("a"));
+    assert!(!rt.processing.is_auto_summarize_queued("a"));
+    assert_eq!(
+        rt.snapshot(1_800_000_010)["provider"]["textSummaryConsent"],
+        "ask"
+    );
 }
