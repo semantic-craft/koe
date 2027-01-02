@@ -148,6 +148,13 @@ impl HostPlatformProfile {
 
 impl Default for HostPlatformProfile {
     fn default() -> Self {
-        Self::macos()
+        #[cfg(target_os = "ios")]
+        {
+            Self::for_kind(HostPlatformKind::Ios)
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Self::macos()
+        }
     }
 }

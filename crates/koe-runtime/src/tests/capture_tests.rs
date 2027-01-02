@@ -1461,3 +1461,28 @@ fn cloud_interim_sentences_do_not_persist_or_wipe_live_minutes() {
     });
     server.join().unwrap();
 }
+
+#[test]
+fn ios_live_minutes_wait_for_text_consent() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    command(
+        &mut rt,
+        json!({"type":"configure_provider","model":"test","apiKey":"fixture","deepseekApiKey":"fixture","chatEndpoint":format!("http://{}/chat/completions",listener.local_addr().unwrap())}),
+    );
+    let (id, op) = start_local(&mut rt, 915);
+    rt.commit(|w| w.set_record_mode(&id, koe_engine::product::RecordMode::Meeting))
+        .unwrap();
+    local_result(&mut rt, op, "讨论", 0, true);
+    rt.poll_timers(1, NOW);
+    rt.drive_live_minutes(25_000);
+    assert!(!rt.processing.has_pending_summary(&id));
+    command(
+        &mut rt,
+        json!({"type":"set_text_summary_consent","consent":"allowed"}),
+    );
+    rt.drive_live_minutes(25_000);
+    assert!(rt.processing.has_pending_summary(&id));
+}

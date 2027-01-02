@@ -102,6 +102,7 @@ pub(crate) struct SavedBeanRecording {
     pub(crate) id: String,
     pub(crate) was_trashed: bool,
     pub(crate) should_auto_transcribe: bool,
+    pub(crate) completed_file: Option<u32>,
     pub(crate) reset_live_speech: bool,
     pub(crate) notice: &'static str,
 }
@@ -162,7 +163,7 @@ impl DeviceHub {
         Some(staging)
     }
 
-    fn is_offline_bean_all_day_segment(record: &RecordHeader) -> bool {
+    pub(crate) fn is_offline_bean_all_day_segment(record: &RecordHeader) -> bool {
         record.origin() == RecordOrigin::Bean
             && record.is_all_day_grouped()
             && record.id().starts_with("bean-")
@@ -592,6 +593,8 @@ impl DeviceHub {
         if file_ids.is_empty() {
             return;
         }
+        self.queued_transcribe_files
+            .retain(|fid, _| !file_ids.contains(fid));
         self.manual_pull_durations
             .retain(|fid, _| !file_ids.contains(fid));
         self.manual_pull_known_trashed
@@ -611,6 +614,8 @@ impl DeviceHub {
         self.auto_pull_idle_key = None;
         self.session
             .retain_custody_receipts(|fid| !self.catalog_history.purged(store, fid));
+        self.queued_transcribe_files
+            .retain(|&fid, _| !self.catalog_history.purged(store, fid));
         self.manual_pull_durations
             .retain(|&fid, _| !self.catalog_history.purged(store, fid));
         self.manual_pull_known_trashed
@@ -1001,18 +1006,28 @@ impl DeviceHub {
         root: &Path,
         store: &'a ProductStore,
     ) -> HashMap<u32, CatalogRecord<'a>> {
-        self.catalog_record_index_with_inventory(root, store).0
+        self.catalog_record_index_with_inventory(root, store, self.session.iter_catalog())
+            .0
+    }
+
+    pub(super) fn visible_catalog_record_index<'a>(
+        &'a self,
+        root: &Path,
+        store: &'a ProductStore,
+    ) -> HashMap<u32, CatalogRecord<'a>> {
+        self.catalog_record_index_with_inventory(root, store, self.session.iter_visible_catalog())
+            .0
     }
 
     fn catalog_record_index_with_inventory<'a>(
         &'a self,
         root: &Path,
         store: &'a ProductStore,
+        files: impl Iterator<Item = &'a OfflineFileEntry>,
     ) -> (HashMap<u32, CatalogRecord<'a>>, Option<AudioInventory>) {
         let _ = self.ensure_offline_staging(root);
         let session = &self.session;
-        let mut index: HashMap<_, _> = session
-            .iter_catalog()
+        let mut index: HashMap<_, _> = files
             .filter(|file| file.file_id != 0)
             .map(|file| {
                 (
@@ -1133,14 +1148,13 @@ impl DeviceHub {
             let skip = self.catalog_history.purged(store, fid)
                 || newly_trashed
                 || self.is_device_file_synced(root, store, fid);
-            let Some(duration_ms) = self.manual_pull_durations.remove(&fid) else {
-                continue;
-            };
-            if !skip {
+            let duration = self.manual_pull_durations.remove(&fid);
+            if let Some(duration_ms) = duration.filter(|_| !skip) {
                 self.clear_suspended_pull();
                 self.begin_manual_pull(fid, duration_ms, now);
                 return true;
             }
+            self.finish_transcribe_file(fid);
         }
         false
     }
@@ -1243,7 +1257,8 @@ impl DeviceHub {
         }
         #[cfg(test)]
         self.auto_pull_evals.set(self.auto_pull_evals.get() + 1);
-        let (index, inventory) = self.catalog_record_index_with_inventory(root, store);
+        let (index, inventory) =
+            self.catalog_record_index_with_inventory(root, store, self.session.iter_catalog());
 
         // D3200 acknowledges Stop as pause (18/82 02) and may retain end_time=0.
         // Only a known saved preview can override that open-file guard.
@@ -1703,6 +1718,7 @@ impl DeviceHub {
                         id: seg.id,
                         was_trashed: seg.was_trashed,
                         reset_live_speech: false,
+                        completed_file: None,
                         should_auto_transcribe: seg.has_audio && seg.is_new,
                         notice: if seg.has_audio {
                             "录音已取回并保存"
@@ -1712,6 +1728,9 @@ impl DeviceHub {
                     });
                 }
 
+                if let Some(last) = saved_items.back_mut() {
+                    last.completed_file = is_complete.then_some(entry.id);
+                }
                 let receipt_digest = combined_sha.finalize_hex();
                 if is_complete
                     && base_slice_offset == 0
@@ -1935,6 +1954,7 @@ impl DeviceHub {
                 id,
                 was_trashed,
                 reset_live_speech,
+                completed_file: (is_complete && !is_realtime).then_some(entry.id),
                 should_auto_transcribe: has_audio && reused_audio.is_none() && (is_new || capture_id.is_some()),
                 notice: if has_audio {
                     "录音已取回并保存"

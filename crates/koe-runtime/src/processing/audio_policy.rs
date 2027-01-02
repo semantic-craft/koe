@@ -5,6 +5,7 @@ use koe_client_services::product_store::{ProductStore, RecordHeader};
 use koe_engine::audio::silence_squeeze::SilenceSqueezePlan;
 use koe_engine::product::{AnalysisStage, MeetingAudioPolicy};
 
+const IOS_LOCAL_ONLY: &str = "音频只留本机；请切换到 Apple 本机语音，或先保留原音稍后处理。文字纪要与问答仍可使用已配置的文字服务。";
 const ANDROID_LOCAL_ONLY: &str = "音频只留本机，云端转写已关闭。如需云端转写，请在设置的「语音识别」中配置服务，并开启「允许将录音音频上传到云端」。";
 const LOCAL_ASR_UNAVAILABLE: &str = "音频只留本机；请在语音设置选择 Apple 或已下载的本机模型。文字纪要与问答仍可使用已配置的文字服务。";
 
@@ -26,6 +27,9 @@ impl ProcessingHub {
         store: &ProductStore,
         platform: &HostPlatformProfile,
     ) {
+        if platform.kind == HostPlatformKind::Ios {
+            return;
+        }
         let configured = &store.state().provider.speech_engine;
         self.auto_transcribe.retain(|id| {
             store.record_header(id).is_some_and(|record| {
@@ -57,6 +61,7 @@ impl KoeRuntime {
         }
         match self.store.state().provider.meeting_audio_policy {
             MeetingAudioPolicy::CloudAllowed => Ok(()),
+            MeetingAudioPolicy::LocalOnly if self.is_ios() => Err(IOS_LOCAL_ONLY.into()),
             MeetingAudioPolicy::LocalOnly if self.platform.kind == HostPlatformKind::Android => {
                 Err(ANDROID_LOCAL_ONLY.into())
             }
@@ -80,8 +85,10 @@ impl KoeRuntime {
             self.cancel_cloud_captures();
             let store = &self.store;
             let configured = &store.state().provider.speech_engine;
+            let already_blocked = self.is_ios()
+                && store.state().provider.meeting_audio_policy == MeetingAudioPolicy::LocalOnly;
             self.processing.revoke_cloud_for_audio_policy(|id| {
-                store.record_header(id).is_some_and(|record| {
+                already_blocked || store.record_header(id).is_some_and(|record| {
                     is_free_local_speech_engine(crate::speech::record_effective_speech_engine(
                         record, configured,
                     ))

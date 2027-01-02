@@ -701,3 +701,56 @@ fn transferred_desktop_model_can_retry_with_native_speech_on_ios() {
         }
     }
 }
+
+#[test]
+fn ios_cloud_uncertain_batch_needs_explicit_retry() {
+    let dir = Sandbox::new("ios-explicit-cloud");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    let listener = deepseek_listener(&mut rt);
+    let id = transfer_interrupted_file(&mut rt, SpeechEngine::Cloud, false, InterruptedAudio::Bean);
+    rt.processing.test_auto_transcribe_insert(id.to_owned());
+    rt.drive_analysis_queue();
+    assert!(!rt.processing.has_pending_transcription(id));
+    assert!(listener.accept().is_err());
+    let s = dispatch(
+        &mut rt,
+        json!({"type":"resolve_speech_and_transcribe","engine":"cloud","allowCloudAudio":true,"recordId":id}),
+    );
+    assert!(s["error"].is_null(), "{}", s["error"]);
+    assert!(rt.processing.has_pending_transcription(id));
+    reply_deepseek(&mut rt, &listener, 0, Some("确认转写"));
+    drain_deepseek(&mut rt, id);
+    assert_eq!(rt.store.record_header(id).unwrap().segment_count(), 1);
+}
+
+#[test]
+fn ios_interrupted_binding_blocker_rebind_and_resume() {
+    for engine in [
+        SpeechEngine::Cloud,
+        SpeechEngine::Downloaded("sensevoice-small".into()),
+    ] {
+        let dir = Sandbox::new("ios-legacy-bound");
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+        let id = transfer_interrupted_file(&mut rt, engine, false, InterruptedAudio::Bean);
+        dispatch(&mut rt, json!({"type":"select_record","recordId":id}));
+        let s = dispatch(
+            &mut rt,
+            json!({"type":"local_asr_readiness","state":"ready","message":"ok"}),
+        );
+        assert_eq!(s["speech"]["blocker"], "cloud_selected_local_only");
+        let s = dispatch(
+            &mut rt,
+            json!({"type":"resolve_speech_and_transcribe","engine":"apple_speech","recordId":id}),
+        );
+        assert!(s["error"].is_null(), "{}", s["error"]);
+        assert_eq!(s["speech"]["engine"], "apple_speech");
+        assert!(s["speech"]["blocker"].is_null());
+        assert_eq!(s["detail"]["recordStage"], "transcribing");
+        assert_eq!(
+            rt.record(id).unwrap().speech_engine,
+            Some(SpeechEngine::AppleSpeech)
+        );
+    }
+}

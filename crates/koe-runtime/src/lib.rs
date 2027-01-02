@@ -277,10 +277,12 @@ impl KoeRuntime {
             .speech_engine
             .clone()
         {
-            if runtime.processing.has_queued_auto_transcribe() {
-                let _ = runtime.prepare_speech_model(&id);
-            } else {
-                runtime.startup_speech_prep_model = Some(id);
+            if !runtime.is_ios() {
+                if runtime.processing.has_queued_auto_transcribe() {
+                    let _ = runtime.prepare_speech_model(&id);
+                } else {
+                    runtime.startup_speech_prep_model = Some(id);
+                }
             }
         }
         Ok(runtime)
@@ -385,8 +387,8 @@ impl KoeRuntime {
             &self.store,
             &self.device,
             &self.speech,
-            self.is_quitting(),
-            self.env.is_replay_mode(),
+            self.is_quitting() || self.env.is_replay_mode(),
+            self.allows_auto_text_summary(),
             cloud_upload_err,
         ) {
             min_delay(&mut best, Some(0), immediate_delay_ms);
@@ -412,7 +414,7 @@ impl KoeRuntime {
 
         let proc_view = self.processing.view(&self.store);
         let can_dispatch_live_minutes =
-            !self.is_quitting() && proc_view.text_provider_configured && !proc_view.summary_busy;
+            !self.is_quitting() && self.allows_auto_text_summary() && proc_view.text_provider_configured && !proc_view.summary_busy;
         min_delay(
             &mut best,
             self.capture.next_timer_delay_ms(
@@ -473,6 +475,7 @@ impl KoeRuntime {
                 &self.store,
                 |id| self.record_speech_engine(id),
                 cloud_upload_ok,
+                self.allows_auto_text_summary(),
             );
         let failure = if self.store.requires_reopen() {
             Some("无法确认保存结果，退出已暂停。请保留应用并恢复存储后处理。".to_string())
@@ -725,7 +728,17 @@ impl KoeRuntime {
     }
 
     pub(crate) fn speech_dto(&self) -> speech::SpeechSnapshotDto<'_> {
-        self.speech.speech_dto(&self.store)
+        let mut dto = self.speech.speech_dto(&self.store);
+        if self.is_ios() {
+            dto.supports_downloaded_models = Some(false);
+            dto.prepare_request_seq = self.processing.prepare_request_seq();
+            dto.pending_retry_record_id = self.pending_speech_retry();
+            dto.blocker = self.speech_blocker(
+                dto.pending_retry_record_id
+                    .or(self.selection.location.record.as_deref()),
+            );
+        }
+        dto
     }
 
     pub(crate) fn live_caption_dto(&self) -> Option<speech::LiveCaptionDto<'_>> {
@@ -904,6 +917,10 @@ impl KoeRuntime {
     #[must_use]
     pub fn record_header(&self, id: &str) -> Option<&RecordHeader> {
         self.store.record_header(id)
+    }
+
+    fn is_ios(&self) -> bool {
+        self.platform.kind == host::platform::HostPlatformKind::Ios
     }
 
     fn entry_id<'a>(&'a self, id: &'a str) -> &'a str {
@@ -1537,7 +1554,7 @@ impl KoeRuntime {
             self.capture.refresh_audio_storage(&self.root);
         }
         if let Some(model_id) = self.startup_speech_prep_model.take() {
-            if matches!(
+            if !self.is_ios() && matches!(
                 &self.store.state().provider.speech_engine,
                 SpeechEngine::Downloaded(id) if *id == model_id
             ) && !self.speech.speech_ready(&SpeechEngine::Downloaded(model_id.clone()), false, false)
@@ -1960,6 +1977,14 @@ impl KoeRuntime {
             let already_transcribed = self.store.record_header(&saved.id).is_some_and(|h| {
                 h.segment_count() > 0 && !h.has_recoverable_partial_transcription()
             });
+            // Only the last saved member can consume the intent for the entire file.
+            if let Some(fid) = saved
+                .completed_file
+                .filter(|fid| self.device.queued_for_transcribe(*fid))
+            {
+                self.enqueue_speech_members(self.pending_members(&saved.id));
+                self.device.finish_transcribe_file(fid);
+            }
             if saved.should_auto_transcribe && !had_live && !already_transcribed {
                 self.processing.enqueue_auto_transcribe([saved.id]);
             }

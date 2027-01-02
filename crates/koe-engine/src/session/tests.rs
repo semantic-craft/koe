@@ -1220,6 +1220,23 @@
     }
 
     #[test]
+    fn visible_catalog_deduplicates_valid_entries_and_resets_on_switch() {
+        let mut session = TransportSession::new();
+        session.request_full_catalog_at(100);
+        let page: Vec<_> = (1..=10).map(|id| (id, 800, Some(500))).collect();
+        let frame = build_1b0e_page_with_tail(10, &page, None, None);
+        session.ingest_ble_chunk(&frame, 100);
+        let mut duplicate = session.staged_catalog_entries[0].clone();
+        session.staged_catalog_entries.push(duplicate.clone());
+        duplicate.file_id = 77;
+        duplicate.duration_ms = 0;
+        session.staged_catalog_entries.push(duplicate);
+        assert_eq!(session.iter_visible_catalog().count(), 10);
+        session.detach_previous_recorder(false);
+        assert_eq!(session.iter_visible_catalog().count(), 0);
+    }
+
+    #[test]
     fn catalog_retry_does_not_publish_a_late_tail_as_page_zero() {
         let page: Vec<_> = (1..=10).map(|id| (id, 800, Some(500))).collect();
         let first = build_1b0e_page_with_tail(10, &page, None, None);
@@ -1232,6 +1249,10 @@
             let mut session = TransportSession::new();
             session.request_full_catalog_at(100);
             let start = session.ingest_ble_chunk(&first, 100);
+            assert!(start.visible_catalog_progressed);
+            assert!(!start.catalog_updated);
+            assert_eq!(session.iter_visible_catalog().count(), 10);
+            assert_eq!(session.iter_catalog().count(), 0);
             assert_eq!(
                 start.outbound_tx_frames,
                 [DeviceCommands::list_files_with_end_time(1)]
@@ -1242,11 +1263,14 @@
                 [DeviceCommands::list_files_with_end_time(0)]
             );
             let stale = session.ingest_ble_chunk(&late, 103);
+            assert!(!stale.visible_catalog_progressed);
+            assert_eq!(session.iter_visible_catalog().count(), 10);
             assert_eq!(stale.completed_catalog, None);
             assert!(!session.has_complete_catalog());
             assert_eq!(session.iter_catalog().count(), 10);
 
             let refreshed = session.ingest_ble_chunk(&first, 104);
+            assert!(refreshed.visible_catalog_progressed);
             assert_eq!(
                 refreshed.outbound_tx_frames,
                 [DeviceCommands::list_files_with_end_time(1)]

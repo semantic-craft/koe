@@ -146,6 +146,10 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case deviceCloseGuide
     case deviceRefresh
     case deviceRelease
+    case queueBeanRecording(fileId: UInt32, prioritize: Bool)
+    case requestLocalSpeechPrepare(recordId: String?)
+    case resolveSpeechAndTranscribe(engine: String, recordId: String?, allowCloudAudio: Bool)
+    case setTextSummaryConsent(consent: String, recordId: String?, remember: Bool?)
     case deviceDownload(fileId: UInt32)
     case deviceDownloadAll
     case setBleAutoConnect(enabled: Bool)
@@ -194,7 +198,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case windowDays, query, limit
         case itemId, decision, completed, due, speaker, fromSpeaker, toSpeaker, term
         case question, scope, positionMs, isPlaying, lane, rate
-        case enabled, mode, action, clockNs, source, fileId
+        case enabled, mode, action, clockNs, source, fileId, prioritize, allowCloudAudio, consent, remember
         case engine, modelId, policy, apiKey, deepseekApiKey, doubaoApiKey, clearDoubaoApiKey, asrProvider, asrModel, llmProvider
         case model, enableThinking, qwenWorkspaceId, asrEndpoint, chatEndpoint, authorize, provider
         case days, inboxDir, fileName, error
@@ -268,6 +272,10 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .deviceCloseGuide: "device_close_guide"
         case .deviceRefresh: "device_refresh"
         case .deviceRelease: "device_release"
+        case .queueBeanRecording: "queue_bean_recording"
+        case .requestLocalSpeechPrepare: "request_local_speech_prepare"
+        case .resolveSpeechAndTranscribe: "resolve_speech_and_transcribe"
+        case .setTextSummaryConsent: "set_text_summary_consent"
         case .deviceDownload: "device_download"
         case .deviceDownloadAll: "device_download_all"
         case .setBleAutoConnect: "set_ble_auto_connect"
@@ -456,6 +464,19 @@ public enum HostCommand: Encodable, Equatable, Sendable {
              let .setBleAutoConnect(enabled),
              let .setBeanAutoDownload(enabled):
             try c.encode(enabled, forKey: .enabled)
+        case let .queueBeanRecording(fileId, prioritize):
+            try c.encode(fileId, forKey: .fileId)
+            try c.encode(prioritize, forKey: .prioritize)
+        case let .requestLocalSpeechPrepare(recordId):
+            try c.encodeIfPresent(recordId, forKey: .recordId)
+        case let .resolveSpeechAndTranscribe(engine, recordId, allowCloudAudio):
+            try c.encode(engine, forKey: .engine)
+            try c.encodeIfPresent(recordId, forKey: .recordId)
+            try c.encode(allowCloudAudio, forKey: .allowCloudAudio)
+        case let .setTextSummaryConsent(consent, recordId, remember):
+            try c.encode(consent, forKey: .consent)
+            try c.encodeIfPresent(recordId, forKey: .recordId)
+            try c.encodeIfPresent(remember, forKey: .remember)
         case let .deviceDownload(fileId):
             try c.encode(fileId, forKey: .fileId)
         case let .configureSpeech(engine, modelId):

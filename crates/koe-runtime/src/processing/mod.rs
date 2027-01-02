@@ -1,11 +1,13 @@
 mod app_update;
 mod audio_policy;
+mod consent;
 pub mod credentials;
 pub(crate) mod daily_rollup;
 pub(crate) mod cloud_asr;
 mod dual_lane;
 mod pool;
 mod provider_settings;
+mod speech_retry;
 mod voice_note;
 mod voice_queue;
 pub(crate) mod writing;
@@ -184,6 +186,10 @@ pub(crate) struct ProcessingHub {
     completed: VecDeque<ProviderEvent>,
     auto_transcribe: BTreeSet<String>,
     auto_summarize: BTreeSet<String>,
+    one_time_text_summary_allowed: BTreeSet<String>,
+    dismissed_text_summary_prompt: BTreeSet<String>,
+    pending_retry_record_id: Option<String>,
+    prepare_request_seq: u64,
     summary_validation_retried: BTreeSet<(String, u64)>,
     daily_rollups: daily_rollup::DailyRollupStore,
     audio_policy_error: Option<String>,
@@ -197,6 +203,7 @@ pub(super) struct PollContext<'a> {
     pub(super) job_seq: &'a mut JobSequence,
     pub(super) root: &'a Path,
     pub(super) quitting: bool,
+    pub(super) allow_auto_summary: bool,
     pub(super) eff_now: u64,
     pub(super) replay_mode: bool,
     pub(super) error: &'a mut Option<RuntimeError>,
@@ -249,6 +256,10 @@ impl ProcessingHub {
             completed: VecDeque::new(),
             auto_transcribe: BTreeSet::new(),
             auto_summarize: BTreeSet::new(),
+            one_time_text_summary_allowed: BTreeSet::new(),
+            dismissed_text_summary_prompt: BTreeSet::new(),
+            pending_retry_record_id: None,
+            prepare_request_seq: 0,
             summary_validation_retried: BTreeSet::new(),
             daily_rollups,
             audio_policy_error: None,
@@ -275,20 +286,20 @@ impl ProcessingHub {
         store: &ProductStore,
         device: &DeviceHub,
         speech: &crate::speech::SpeechState,
-        quitting: bool,
-        replay_mode: bool,
+        paused: bool,
+        allow_auto_summary: bool,
         cloud_upload_err: bool,
     ) -> bool {
         if self.provider.has_pending_events() || !self.completed.is_empty() {
             return true;
         }
-        if quitting || replay_mode {
+        if paused {
             return false;
         }
         if self
             .auto_summarize
             .iter()
-            .any(|id| self.auto_summary_ready(store, Some(device), id))
+            .any(|id| self.permits_summary(allow_auto_summary, id) && self.auto_summary_ready(store, Some(device), id))
             && self.text_provider_configured_for(store)
             && (!self.has_pending_in_lane(ProviderLane::Summary)
                 || self
@@ -485,6 +496,8 @@ impl ProcessingHub {
             ev.record_id.len().hash(h);
             h.write(ev.record_id.as_bytes());
         }
+        self.one_time_text_summary_allowed.hash(h);
+        self.dismissed_text_summary_prompt.hash(h);
         self.auto_transcribe.len().hash(h);
         for id in &self.auto_transcribe {
             id.len().hash(h);
@@ -525,11 +538,12 @@ impl ProcessingHub {
         store: &ProductStore,
         record_engine: impl Fn(&str) -> SpeechEngine,
         cloud_upload_ok: bool,
+        allow_auto_summary: bool,
     ) -> bool {
         (self
             .auto_summarize
             .iter()
-            .any(|id| self.auto_summary_ready(store, None, id))
+            .any(|id| self.permits_summary(allow_auto_summary, id) && self.auto_summary_ready(store, None, id))
             && self.text_provider_configured_for(store))
             || !self.local_opus_windows.is_empty()
             || (!self.auto_transcribe.is_empty()
@@ -543,6 +557,9 @@ impl ProcessingHub {
     pub(crate) fn reset_library_state(&mut self, root: &Path) -> Result<(), String> {
         self.auto_transcribe.clear();
         self.auto_summarize.clear();
+        self.pending_retry_record_id = None;
+        self.one_time_text_summary_allowed.clear();
+        self.dismissed_text_summary_prompt.clear();
         self.local_opus_windows.clear();
         self.dual_transcriptions.clear();
         self.summary_validation_retried.clear();
@@ -552,6 +569,8 @@ impl ProcessingHub {
 
     pub(crate) fn detach_records(&mut self, removed_ids: &BTreeSet<String>) {
         for id in removed_ids {
+            self.one_time_text_summary_allowed.remove(id);
+            self.dismissed_text_summary_prompt.remove(id);
             self.auto_transcribe.remove(id);
             self.auto_summarize.remove(id);
             self.local_opus_windows.remove(id);
@@ -630,11 +649,14 @@ impl ProcessingHub {
         self.local_opus_windows.contains_key(id)
     }
 
-    fn next_auto_summarize_id(&self, store: &ProductStore, device: &DeviceHub) -> Option<String> {
+    fn next_auto_summarize_id(&self, store: &ProductStore, device: &DeviceHub, allow_auto_summary: bool) -> Option<String> {
         if self.text_provider_configured_for(store) && !self.has_pending_in_lane(ProviderLane::Summary) {
             self.auto_summarize
                 .iter()
-                .find(|id| self.auto_summary_ready(store, Some(device), id))
+                .find(|id| {
+                    self.permits_summary(allow_auto_summary, id)
+                        && self.auto_summary_ready(store, Some(device), id)
+                })
                 .cloned()
         } else {
             None
@@ -1177,6 +1199,13 @@ impl ProcessingHub {
             }
             self.completed.pop_front();
             self.pending.remove(&event.operation_id);
+            if let PendingWork::Summary(key, _) = &work {
+                if !self.has_pending_summary(&key.record_id)
+                    && !self.auto_summarize.contains(&key.record_id)
+                {
+                    self.one_time_text_summary_allowed.remove(&key.record_id);
+                }
+            }
             changed = true;
             if succeeded {
                 if let PendingWork::Transcription(key, _) = work {
@@ -1750,10 +1779,25 @@ impl KoeRuntime {
     }
 
     pub(crate) fn start_summary(&mut self, id: &str) -> Result<(), String> {
-        self.try_start_summary(id, true).map_err(|e| e.message())
+        let entry = self.entry_id(id).to_owned();
+        if !self.allows_text_summary_for_record(&entry) {
+            self.processing.dismissed_text_summary_prompt.remove(&entry);
+            if self.effective_text_summary_consent()
+                == koe_engine::product::TextSummaryConsent::LocalOnly
+            {
+                return Err("已选择仅转写文字，请在设置中允许整理或为本条授权".into());
+            }
+            return Ok(());
+        }
+        let target = if self.is_ios() { entry.as_str() } else { id };
+        self.try_start_summary(target, true)
+            .map_err(|e| e.message())
     }
 
     fn try_start_summary(&mut self, id: &str, explicit: bool) -> Result<(), StartError> {
+        if !self.allows_text_summary_for_record(id) {
+            return Err("请先允许发送文字整理".into());
+        }
         if self.speech.record_status(id).is_active_capture {
             return self.try_start_live_summary_inner(id);
         }
@@ -1772,6 +1816,9 @@ impl KoeRuntime {
     }
 
     fn try_start_live_summary_inner(&mut self, id: &str) -> Result<(), StartError> {
+        if !self.allows_text_summary_for_record(id) {
+            return Err("请先允许发送文字整理".into());
+        }
         let capture = &mut self.capture;
         let speech = &self.speech;
         self.processing.start_live_summary_job(
@@ -1836,6 +1883,7 @@ impl KoeRuntime {
         let quitting = self.is_quitting();
         let replay_mode = self.env.is_replay_mode();
         self.processing.poll(PollContext {
+            allow_auto_summary: self.allows_auto_text_summary(),
             store: &mut self.store,
             device: &self.device,
             job_seq: &mut self.job_seq,
@@ -1855,7 +1903,11 @@ impl KoeRuntime {
         }
         let mut progressed = self.drive_local_opus_windows();
         let _ = self.reclaim_stale_summaries();
-        if let Some(id) = self.processing.next_auto_summarize_id(&self.store, &self.device) {
+        if let Some(id) = self.processing.next_auto_summarize_id(
+            &self.store,
+            &self.device,
+            self.allows_auto_text_summary(),
+        ) {
             progressed |= self.drive_next_auto_item(&id, true);
         }
         let active_asr_key_empty = self.active_asr_key().is_empty();
@@ -1895,6 +1947,9 @@ impl KoeRuntime {
                 if self.processing.has_pending_transcription(&id)
                     || self.device.awaiting_bean_original(&self.store, &id)
                 {
+                    continue;
+                }
+                if self.speech_blocker(Some(&id)).is_some() {
                     continue;
                 }
                 let engine = self.record_speech_engine(&id);
@@ -1956,7 +2011,7 @@ impl KoeRuntime {
     pub(crate) fn drive_live_minutes(&mut self, elapsed_ms: u64) {
         let processing = self.processing.view(&self.store);
         let can_dispatch =
-            !self.is_quitting() && processing.text_provider_configured && !processing.summary_busy;
+            !self.is_quitting() && self.allows_auto_text_summary() && processing.text_provider_configured && !processing.summary_busy;
         let Some(id) =
             self.capture
                 .advance_live_minutes(&self.store, &self.speech, elapsed_ms, can_dispatch)

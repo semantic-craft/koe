@@ -845,3 +845,35 @@ fn legacy_manifest_loads_but_unknown_or_duplicate_transcription_guards_are_rejec
         assert!(rt.store.record("saved").is_some());
     }
 }
+
+#[test]
+fn ios_consent_stays_with_destination_on_restore() {
+    let (_dir, mut source) = fixture();
+    let other = Sandbox::new("consent-destination");
+    let mut dest = KoeRuntime::open(&other.0).unwrap();
+    for (rt, value) in [(&mut source, "allowed"), (&mut dest, "local_only")] {
+        let snap = dispatch(
+            rt,
+            json!({"type":"set_text_summary_consent","consent":value}),
+        );
+        assert_eq!(snap["provider"]["textSummaryConsent"], value);
+    }
+    let backup = success(&mut source, json!({"type":"create_library_backup"}));
+    let path = &backup["entries"][0]["path"];
+    let bytes = fs::read(path.as_str().unwrap()).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("text_summary_consent"));
+    let pre = success(
+        &mut dest,
+        json!({"type":"preview_library_restore","path":path}),
+    );
+    success(
+        &mut dest,
+        json!({"type":"confirm_library_restore","token":pre["preview"]["token"]}),
+    );
+    drop(dest);
+    let dest = KoeRuntime::open(&other.0).unwrap();
+    assert_eq!(
+        dest.snapshot(NOW)["provider"]["textSummaryConsent"],
+        "local_only"
+    );
+}

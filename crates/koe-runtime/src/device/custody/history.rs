@@ -119,6 +119,11 @@ impl CatalogHistory {
         }
     }
 
+    // A link interruption clears "current", but a cached catalog keeps its confirmed owner.
+    pub(in crate::device) fn confirmed_owner(&self) -> Option<&str> {
+        (!self.staging_owner.starts_with("unknown-")).then_some(self.staging_owner.as_str())
+    }
+
     pub(in crate::device) fn auto_download(&self) -> bool {
         !self.unreadable && !self.disk.pause_downloads
     }
@@ -161,7 +166,7 @@ impl CatalogHistory {
     // D3200 file numbers may be timestamps. Keep the pre-history fallback
     // only where there is no conflicting evidence from an identified device.
     pub(super) fn belongs_elsewhere(&self, id: u32, matches: impl Fn(&str) -> bool) -> bool {
-        let Some(key) = &self.device else {
+        let Some(key) = self.confirmed_owner() else {
             return false;
         };
         let owns = |listing: &Listing| {

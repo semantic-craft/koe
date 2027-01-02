@@ -1427,3 +1427,14 @@ pub fn compact_wav_lane_to_opus(
         opus_duration_ms,
     })
 }
+
+/// Check the minimum staging space before accepting a manual Bean transfer.
+pub fn check_bean_space(
+    root: &Path,
+    file: &koe_engine::models::OfflineFileEntry,
+) -> Result<(), String> {
+    if fs2::available_space(root).map_err(|e| e.to_string())? < file.estimated_transfer_bytes() {
+        return Err("本机空间不足，无法取回录音".into());
+    }
+    Ok(())
+}

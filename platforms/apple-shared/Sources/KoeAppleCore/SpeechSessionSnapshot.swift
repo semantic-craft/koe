@@ -49,6 +49,42 @@ public struct SpeechSnapshot: Codable, Equatable, Sendable {
     public let models: [SpeechModelSnapshot]
     public let appleState: String
     public let appleMessage: String?
+    public let blocker: String?
+    public let prepareRequestSeq: UInt64
+    public let pendingRetryRecordId: String?
+    public let supportsDownloadedModels: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case engine, modelId, models, appleState, appleMessage
+        case blocker, prepareRequestSeq, pendingRetryRecordId, supportsDownloadedModels
+    }
+
+    public init(engine: String, modelId: String?, models: [SpeechModelSnapshot], appleState: String,
+                appleMessage: String?, blocker: String? = nil, prepareRequestSeq: UInt64 = 0,
+                pendingRetryRecordId: String? = nil, supportsDownloadedModels: Bool? = nil) {
+        self.engine = engine
+        self.modelId = modelId
+        self.models = models
+        self.appleState = appleState
+        self.appleMessage = appleMessage
+        self.blocker = blocker
+        self.prepareRequestSeq = prepareRequestSeq
+        self.pendingRetryRecordId = pendingRetryRecordId
+        self.supportsDownloadedModels = supportsDownloadedModels
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        engine = try c.decode(String.self, forKey: .engine)
+        modelId = try c.decodeIfPresent(String.self, forKey: .modelId)
+        models = try c.decode([SpeechModelSnapshot].self, forKey: .models)
+        appleState = try c.decode(String.self, forKey: .appleState)
+        appleMessage = try c.decodeIfPresent(String.self, forKey: .appleMessage)
+        blocker = try c.decodeIfPresent(String.self, forKey: .blocker)
+        prepareRequestSeq = try c.decodeIfPresent(UInt64.self, forKey: .prepareRequestSeq) ?? 0
+        pendingRetryRecordId = try c.decodeIfPresent(String.self, forKey: .pendingRetryRecordId)
+        supportsDownloadedModels = try c.decodeIfPresent(Bool.self, forKey: .supportsDownloadedModels)
+    }
 
     public static let empty = SpeechSnapshot(
         engine: "apple_speech", modelId: nil, models: [], appleState: "unavailable", appleMessage: nil

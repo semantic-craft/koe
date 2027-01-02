@@ -306,7 +306,8 @@ impl ProcessingHub {
         };
         match step {
             Step::Request { user, progress } => {
-                if ctx.quitting
+                if !self.permits_summary(ctx.allow_auto_summary, id)
+                    || ctx.quitting
                     || note.grant != Grant::Note
                     || !self.text_provider_configured_for(store)
                 {
