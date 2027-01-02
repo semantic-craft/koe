@@ -88,6 +88,7 @@ class SystemAndroidBleTransport(
     private var activeAddress: String? = null
     private var activeDisplayName: String? = null
     private var writeCharacteristic: BluetoothGattCharacteristic? = null
+    private var notifyCharacteristic: BluetoothGattCharacteristic? = null
     private var payloadMtu: Int = DEFAULT_PAYLOAD_MTU
     private var servicesDiscoveryStarted: Boolean = false
     private var linkReadyReported: Boolean = false
@@ -248,6 +249,7 @@ class SystemAndroidBleTransport(
             activeAddress = address
             activeDisplayName = displayName
             writeCharacteristic = null
+            notifyCharacteristic = null
             payloadMtu = DEFAULT_PAYLOAD_MTU
             servicesDiscoveryStarted = false
             linkReadyReported = false
@@ -359,9 +361,14 @@ class SystemAndroidBleTransport(
         characteristic: BluetoothGattCharacteristic,
         value: ByteArray,
     ) {
-        if (!synchronized(lock) { activeGatt === gatt && linkReadyReported }) return
-        if (!isD3200NotifyCharacteristic(characteristic.uuid.toString(), characteristic.service?.uuid?.toString())) return
-        transportListener?.onNotifyBytes(value.copyOf())
+        val cachedNotify = synchronized(lock) {
+            if (activeGatt !== gatt || !linkReadyReported) return
+            notifyCharacteristic
+        }
+        if (characteristic !== cachedNotify &&
+            !isD3200NotifyCharacteristic(characteristic.uuid.toString(), characteristic.service?.uuid?.toString())
+        ) return
+        transportListener?.onNotifyBytes(value)
     }
 
     private fun closeAndNotifyDisconnect(gatt: BluetoothGatt, errorMessage: String?) {
@@ -378,6 +385,7 @@ class SystemAndroidBleTransport(
         activeAddress = null
         activeDisplayName = null
         writeCharacteristic = null
+        notifyCharacteristic = null
         payloadMtu = DEFAULT_PAYLOAD_MTU
         servicesDiscoveryStarted = false
         linkReadyReported = false
@@ -487,6 +495,7 @@ class SystemAndroidBleTransport(
             synchronized(lock) {
                 if (activeGatt !== gatt) return
                 writeCharacteristic = bestWrite
+                notifyCharacteristic = bestNotify
             }
             val localOk = try { gatt.setCharacteristicNotification(bestNotify, true) } catch (e: SecurityException) { logBleWarning("set_notify", e); false }
             val cccd = bestNotify.getDescriptor(UUID.fromString(CCCD_UUID))
@@ -536,7 +545,7 @@ class SystemAndroidBleTransport(
         ) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 val value = characteristic.value ?: return
-                handleCharacteristicChanged(gatt, characteristic, value)
+                handleCharacteristicChanged(gatt, characteristic, value.copyOf())
             }
         }
     }

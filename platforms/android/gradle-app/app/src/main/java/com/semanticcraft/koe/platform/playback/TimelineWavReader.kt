@@ -2,9 +2,13 @@ package com.semanticcraft.koe.platform.playback
 
 import com.semanticcraft.koe.core.PlaybackAssetSnapshot
 import com.semanticcraft.koe.core.PlaybackSegmentSnapshot
+import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 
 class TimelineWavReader(plan: PlaybackAssetSnapshot) : AutoCloseable {
@@ -25,11 +29,15 @@ class TimelineWavReader(plan: PlaybackAssetSnapshot) : AutoCloseable {
     }
 
     private val raf: RandomAccessFile
+    private val channel: FileChannel
     private val dataOffset: Long
+    private val dataEndOffset: Long
     private val frameBytes: Int
     private val segments: List<MappedSegment>
-    private val ioBuffer = ByteArray(IO_BUFFER_BYTES)
-    private var fileCursor: Long = -1L
+    private val window = ByteBuffer.allocateDirect(32 * 1024).order(ByteOrder.LITTLE_ENDIAN)
+    private val shortView = window.asShortBuffer()
+    private var windowFileOffset = 0L
+    private var windowValidBytes = 0
     private var segmentCursor: Int = 0
     private var closed: Boolean = false
 
@@ -56,9 +64,11 @@ class TimelineWavReader(plan: PlaybackAssetSnapshot) : AutoCloseable {
             require(resolvedRate > 0) { "Invalid playback sample rate: $resolvedRate" }
 
             raf = opened
+            channel = raf.channel
             dataOffset = header.dataOffset
             channelCount = header.channelCount
             frameBytes = header.channelCount * BYTES_PER_SAMPLE
+            dataEndOffset = dataOffset + header.sourceFrames * frameBytes
             sampleRate = resolvedRate
 
             val durationFrames = nsToFrames(plan.durationNs.coerceAtLeast(0L), resolvedRate)
@@ -96,8 +106,8 @@ class TimelineWavReader(plan: PlaybackAssetSnapshot) : AutoCloseable {
     fun readFrames(dest: ShortArray, maxFrames: Int): Int {
         check(!closed) { "TimelineWavReader is closed" }
         require(maxFrames >= 0) { "maxFrames must be non-negative: $maxFrames" }
-        require(dest.size >= maxFrames * channelCount) {
-            "Destination array length ${dest.size} is smaller than ${maxFrames * channelCount}"
+        require(maxFrames <= dest.size / channelCount) {
+            "Destination array length ${dest.size} is smaller than ${maxFrames.toLong() * channelCount}"
         }
         if (maxFrames == 0 || positionFrame >= totalFrames) return 0
 
@@ -120,8 +130,7 @@ class TimelineWavReader(plan: PlaybackAssetSnapshot) : AutoCloseable {
             } else {
                 val offsetInSegment = positionFrame - segment.timelineStartFrame
                 val availableInSegment = segment.frameCount - offsetInSegment
-                val maxBufferFrames = (ioBuffer.size / frameBytes).coerceAtLeast(1)
-                val chunkFrames = minOf(remainingRequested, availableInSegment, maxBufferFrames.toLong()).toInt()
+                val chunkFrames = minOf(remainingRequested, availableInSegment).toInt()
                 val byteOffset = dataOffset + (segment.sourceStartFrame + offsetInSegment) * frameBytes
                 readSourceFrames(byteOffset, chunkFrames, dest, framesWritten * channelCount)
                 framesWritten += chunkFrames
@@ -138,21 +147,34 @@ class TimelineWavReader(plan: PlaybackAssetSnapshot) : AutoCloseable {
     }
 
     private fun readSourceFrames(byteOffset: Long, frameCount: Int, dest: ShortArray, destShortOffset: Int) {
-        val byteCount = frameCount * frameBytes
-        if (fileCursor != byteOffset) {
-            raf.seek(byteOffset)
-            fileCursor = byteOffset
+        var offset = byteOffset
+        var output = destShortOffset
+        var remaining = frameCount * channelCount
+        while (remaining > 0) {
+            if (offset < windowFileOffset || offset >= windowFileOffset + windowValidBytes) {
+                refillWindow(offset)
+            }
+            val bytePos = (offset - windowFileOffset).toInt()
+            val samplesNow = minOf(remaining, (windowValidBytes - bytePos) / BYTES_PER_SAMPLE)
+            shortView.position(bytePos / BYTES_PER_SAMPLE)
+            shortView.get(dest, output, samplesNow)
+            offset += samplesNow * BYTES_PER_SAMPLE
+            output += samplesNow
+            remaining -= samplesNow
         }
-        raf.readFully(ioBuffer, 0, byteCount)
-        fileCursor += byteCount.toLong()
-        val sampleCount = frameCount * channelCount
-        var byteIndex = 0
-        for (i in 0 until sampleCount) {
-            val lo = ioBuffer[byteIndex].toInt() and 0xFF
-            val hi = ioBuffer[byteIndex + 1].toInt() shl 8
-            dest[destShortOffset + i] = (lo or hi).toShort()
-            byteIndex += 2
+    }
+
+    private fun refillWindow(offset: Long) {
+        windowValidBytes = 0
+        window.clear()
+        window.limit(minOf(window.capacity().toLong(), dataEndOffset - offset).toInt())
+        while (window.hasRemaining()) {
+            val n = channel.read(window, offset + window.position())
+            if (n < 0) throw EOFException("Truncated WAV data")
+            if (n == 0) throw IOException("WAV read made no progress")
         }
+        windowFileOffset = offset
+        windowValidBytes = window.position()
     }
 
     private fun findSegmentIndex(frame: Long): Int {
@@ -171,7 +193,6 @@ class TimelineWavReader(plan: PlaybackAssetSnapshot) : AutoCloseable {
 
     companion object {
         private const val BYTES_PER_SAMPLE = 2
-        private const val IO_BUFFER_BYTES = 8192
         private const val NANOS_PER_SECOND = 1_000_000_000L
         private const val MILLIS_PER_SECOND = 1_000L
 

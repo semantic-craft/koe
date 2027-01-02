@@ -163,7 +163,9 @@ data class QuickNoteCardSnapshot(
     val topics: List<QuickNoteTopicSnapshot> = emptyList(),
     val nextSteps: List<WorkspaceSourcedItemSnapshot> = emptyList(),
     val inputVersion: Long? = null,
-)
+) {
+    internal val segmentIndex by lazy { TranscriptSegmentIndex(segments) }
+}
 
 @Serializable
 data class QuickNoteWorkspaceSnapshot(

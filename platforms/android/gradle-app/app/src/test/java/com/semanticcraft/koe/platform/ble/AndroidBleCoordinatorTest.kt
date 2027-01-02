@@ -56,12 +56,14 @@ class AndroidBleCoordinatorTest {
     }
 
     private class InMemoryAddressStore(var saved: String? = null) : BleAddressStore {
+        var clearCount = 0
         override fun read(): String? = saved
         override fun write(address: String) {
             saved = address
         }
 
         override fun clear() {
+            clearCount++
             saved = null
         }
     }
@@ -395,6 +397,8 @@ class AndroidBleCoordinatorTest {
 
         h.store.send(HostCommand.SetBleAutoConnect(enabled = false))
 
+        repeat(5) { h.coordinator.onSnapshotChanged(h.bridge.snapshot) }
+        assertEquals(1, h.addressStore.clearCount)
         assertNull(h.addressStore.read())
         assertEquals(1, h.transport.writtenChunks.size)
         assertArrayEquals(BleHex.decode(stopHex), h.transport.writtenChunks[0])
@@ -407,6 +411,26 @@ class AndroidBleCoordinatorTest {
         assertTrue(writeIdx >= 0 && disconnectIdx > writeIdx)
         val types = h.bridge.dispatchedEvents.map { it["type"]?.jsonPrimitive?.content }
         assertTrue("expected device_disconnect in $types", "device_disconnect" in types)
+    }
+
+    @Test
+    fun disabledAutoConnectClearsOncePerDisableAndAgainOnRebind() {
+        val h = createHarness()
+        h.store.send(HostCommand.SetBleAutoConnect(enabled = false))
+        repeat(10) { h.coordinator.onSnapshotChanged(h.bridge.snapshot) }
+        assertEquals(1, h.addressStore.clearCount)
+        h.coordinator.onSessionUnbound()
+        h.coordinator.onSessionBound(h.store)
+        h.coordinator.onSnapshotChanged(h.bridge.snapshot)
+        assertEquals(2, h.addressStore.clearCount)
+        h.store.send(HostCommand.SetBleAutoConnect(enabled = true))
+        h.transport.activeListener!!.onCandidateDiscovered("AA", "soundcore Work")
+        h.transport.activeListener!!.onLinkReady("AA", "soundcore Work", 244)
+        assertEquals("AA", h.addressStore.read())
+        h.store.send(HostCommand.SetBleAutoConnect(enabled = false))
+        h.coordinator.onSnapshotChanged(h.bridge.snapshot)
+        assertEquals(3, h.addressStore.clearCount)
+        assertNull(h.addressStore.read())
     }
 
     @Test

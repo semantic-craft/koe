@@ -41,12 +41,14 @@ import java.util.Locale
 
 internal fun RecordDetailSnapshot.excerpt(claim: String, citations: List<String>): String? {
     if (minutesStale || claim.isBlank() || citations.isEmpty()) return null
-    val ids = citations.toSet()
-    val selected = segments.filter { it.id in ids }
-    if (selected.size != ids.size || selected.map { it.id }.toSet() != ids) return null
+    val selected = citations.toSet().map { id ->
+        val index = segmentIndex.uniqueIndexByGlobalId(id)
+        if (index < 0) return null
+        index
+    }.sorted()
     return buildString {
         append("纪要归纳（非原话）\n").append(claim)
-        selected.forEach { append("\n\n").append(it.quotation(id)) }
+        selected.forEach { append("\n\n").append(segments[it].quotation(id)) }
     }
 }
 
@@ -75,7 +77,8 @@ internal val RecordDetailSnapshot.visibleChapters: List<SummaryChapterSnapshot>
     }
 
 internal fun RecordDetailSnapshot.transcriptItemIndex(segmentId: String?): Int? {
-    val segment = segments.indexOfFirst { it.id == segmentId }
+    if (segmentId == null) return null
+    val segment = segmentIndex.firstIndexByGlobalId(segmentId)
     if (segment < 0) return null
     val headerItems = if (visibleChapters.isEmpty()) 1 else 2
     return headerItems + segment

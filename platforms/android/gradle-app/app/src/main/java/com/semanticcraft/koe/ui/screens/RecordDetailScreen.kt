@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -74,6 +75,8 @@ import com.semanticcraft.koe.ui.theme.KoeTheme
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 private val highlightWhitespace = Regex("\\s+")
@@ -103,7 +106,6 @@ fun RecordDetailScreen(
     onNextPending: (String) -> Unit = { store.send(HostCommand.NextPending(it)) },
 ) {
     val slice by store.recordDetail.collectAsStateWithLifecycle()
-    val records by store.records.collectAsStateWithLifecycle()
     val colors = KoeTheme.colors
     val scope = rememberCoroutineScope()
     var selectedTab by rememberSaveable(recordId) { mutableStateOf(DetailTab.SUMMARY) }
@@ -150,6 +152,13 @@ fun RecordDetailScreen(
             topic.title.isNotBlank() || topic.summary.isNotBlank() || topic.citations.isNotEmpty() || topic.points.isNotEmpty()
         } || it.decisions.isNotEmpty() || it.actions.isNotEmpty() || it.questions.isNotEmpty()
     }
+    val sections = remember(detail, minutes) {
+        detail?.summary?.filter {
+            (it.imported || minutes == null && !detail.minutesStale) &&
+                (it.text.isNotBlank() || it.sources.isNotEmpty())
+        }.orEmpty()
+    }
+    val keyedSections = remember(sections) { SummarySectionItem.keyed(sections) }
     val chapters = detail?.visibleChapters.orEmpty()
     val focusIndex = detail?.transcriptItemIndex(slice.focusSegmentId)
     fun scrollToSegment(index: Int) {
@@ -203,7 +212,15 @@ fun RecordDetailScreen(
             detail.transcriptItemIndex(line.globalSegmentId)?.let(::scrollToSegment)
         }
     }
-    val fallbackRecord = records.firstOrNull { it.id == recordId }
+    val fallbackRecord = if (detail == null) key(store, recordId) {
+        val fallback = remember(store, recordId) {
+            store.records.map { records -> records.firstOrNull { it.id == recordId } }.distinctUntilChanged()
+        }
+        val record by fallback.collectAsStateWithLifecycle(
+            initialValue = remember(store, recordId) { store.records.value.firstOrNull { it.id == recordId } },
+        )
+        record
+    } else null
 
     editing?.let { original ->
         WritingEditor(original, store) { editing = null }
@@ -251,7 +268,7 @@ fun RecordDetailScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 highlights.forEach { (source, line) ->
-                    val canReplay = detail?.segments?.firstOrNull { it.id == line.globalSegmentId }?.canReplay == true
+                    val canReplay = detail?.firstSegmentByGlobalId(line.globalSegmentId)?.canReplay == true
                     val preview = remember(source.quote) { highlightPreview(source.quote) }
                     KoeFilterChip(
                         if (canReplay) "回听 ${TimeLabel.duration(source.startMs)} $preview" else "原话 $preview",
@@ -317,7 +334,7 @@ fun RecordDetailScreen(
                                 isBusy = detail.isProcessing,
                             ) { claim, ids ->
                                 Citations(detail, claim, ids, ::jumpTo) { id ->
-                                    val segment = detail.segments.firstOrNull { it.id == id }
+                                    val segment = detail.firstSegmentByGlobalId(id)
                                     if (segment != null && segment.marksMs.isNotEmpty()) {
                                         val line = detail.voiceSource(id)
                                         ManualMarks(line, StableList(segment.marksMs)) { openLine(line, it) }
@@ -325,16 +342,11 @@ fun RecordDetailScreen(
                                 }
                             }
                         }
-                        val sections = detail.summary.filter {
-                            (it.imported || minutes == null && !detail.minutesStale) &&
-                                (it.text.isNotBlank() || it.sources.isNotEmpty())
-                        }
                         if (detail.minutesStale) {
-                            val segments = detail.segments.associateBy { it.id }
                             val sources = detail.summary.filterNot { it.imported }.flatMap { it.sources }
                                 .distinctBy { it.recordId to it.segmentId }
                                 .mapNotNull { source ->
-                                    segments[detail.voiceSource(source)?.globalSegmentId]?.let { source.copy(quote = it.text) }
+                                    detail.firstSegmentByGlobalId(detail.voiceSource(source)?.globalSegmentId)?.let { source.copy(quote = it.text) }
                                 }
                             if (sources.isNotEmpty()) item {
                                 WorkspaceSources(StableList(sources), ::followSource, "summary")
@@ -344,7 +356,7 @@ fun RecordDetailScreen(
                             item { WorkspaceTitle("原话") }
                             items(detail.segments, key = { "quote-" + it.id }) { TranscriptSegment(it) }
                         } else {
-                            items(SummarySectionItem.keyed(sections), key = { it.id }) { keyed ->
+                            items(keyedSections, key = { it.id }) { keyed ->
                                 val item = keyed.section
                                 KoeCard {
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

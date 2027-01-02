@@ -53,6 +53,22 @@ public final class KoeNativeBridge {
       long lastProjectedNowSec,
       long nowEpochSec);
 
+  /** Writes all 8 slots, including on rejection. Returns false if the output cannot be written. */
+  public static native boolean nativeSessionIngestPcmInto(
+      long handle,
+      byte[] recordId,
+      byte[] sessionId,
+      byte[] lane,
+      long sequence,
+      long epoch,
+      long capturedStartNs,
+      boolean hasTiming,
+      short[] samples,
+      int sampleCount,
+      long lastProjectedNowSec,
+      long nowEpochSec,
+      long[] outReceipt);
+
   public static native long[] nativeSessionReportPlaybackProgress(
       long handle,
       byte[] recordId,
@@ -61,6 +77,17 @@ public final class KoeNativeBridge {
       boolean isPlaying,
       long lastProjectedNowSec,
       long nowEpochSec);
+
+  /** Writes all 7 slots, including on rejection. Returns false if the output cannot be written. */
+  public static native boolean nativeSessionReportPlaybackProgressInto(
+      long handle,
+      byte[] recordId,
+      long requestId,
+      long positionMs,
+      boolean isPlaying,
+      long lastProjectedNowSec,
+      long nowEpochSec,
+      long[] outReceipt);
 
   public static native byte[] nativeSessionDrainBleTx(long handle);
 

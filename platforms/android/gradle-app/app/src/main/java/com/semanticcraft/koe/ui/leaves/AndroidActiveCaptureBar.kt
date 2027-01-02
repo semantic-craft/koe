@@ -19,6 +19,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -28,16 +29,40 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.semanticcraft.koe.core.ActiveCaptureSnapshot
 import com.semanticcraft.koe.core.CaptureAction
 import com.semanticcraft.koe.core.CaptureMode
 import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.TimeLabel
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
+import com.semanticcraft.koe.ui.components.StableList
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
 import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+
+private data class CaptureBarState(
+    val mode: CaptureMode,
+    val phase: String,
+    val sourceLabel: String,
+    val durationSeconds: Long,
+    val actions: StableList<CaptureAction>,
+    val error: String?,
+)
+
+private fun ActiveCaptureSnapshot.barState() =
+    CaptureBarState(mode, phase, sourceLabel, durationMs / 1000L, StableList(actions), error)
+
+private data class WorkspaceActionsState(
+    val mode: CaptureMode,
+    val phase: String,
+    val actions: StableList<CaptureAction>,
+)
+
+private fun ActiveCaptureSnapshot.actionsState() = WorkspaceActionsState(mode, phase, StableList(actions))
 
 @Composable
 fun AndroidActiveCaptureBar(
@@ -45,7 +70,12 @@ fun AndroidActiveCaptureBar(
     modifier: Modifier = Modifier,
     workspaceMode: CaptureMode? = null,
 ) {
-    val capture by store.activeCapture.collectAsStateWithLifecycle()
+    val states = remember(store) {
+        store.activeCapture.map { it?.barState() }.distinctUntilChanged()
+    }
+    val capture by states.collectAsStateWithLifecycle(
+        initialValue = remember(store) { store.activeCapture.value?.barState() },
+    )
     val active = capture ?: return
     if (active.mode == workspaceMode) return
     val colors = KoeTheme.colors
@@ -96,7 +126,7 @@ fun AndroidActiveCaptureBar(
 
 @Composable
 private fun ActiveCaptureStatusRow(
-    active: com.semanticcraft.koe.core.ActiveCaptureSnapshot,
+    active: CaptureBarState,
     isLive: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -134,7 +164,7 @@ private fun ActiveCaptureStatusRow(
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
-                text = active.error ?: "${TimeLabel.duration(active.durationMs)} · ${active.sourceLabel}",
+                text = active.error ?: "${TimeLabel.duration(active.durationSeconds * 1000L)} · ${active.sourceLabel}",
                 color = if (active.error != null) colors.danger else colors.textSecondary,
                 fontSize = KoeFontSizes.xs,
                 style = TextStyle(fontFeatureSettings = KoeTabularDigits),
@@ -148,7 +178,7 @@ private fun ActiveCaptureStatusRow(
 @Composable
 private fun ActiveCaptureActionRow(
     store: HostSessionStore,
-    active: com.semanticcraft.koe.core.ActiveCaptureSnapshot,
+    active: CaptureBarState,
     isLive: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -157,7 +187,7 @@ private fun ActiveCaptureActionRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (isLive) MarkHighlightButton(store, "capture-action-mark")
-        active.actions.forEach { action ->
+        active.actions.items.forEach { action ->
             KoePrimaryButton(
                 title = captureActionTitle(action),
                 isPrimary = action == CaptureAction.END,
@@ -180,11 +210,16 @@ private fun capturePhaseLabel(phase: String): String =
 
 @Composable
 internal fun WorkspaceCaptureActions(store: HostSessionStore, mode: CaptureMode) {
-    val capture by store.activeCapture.collectAsStateWithLifecycle()
+    val states = remember(store) {
+        store.activeCapture.map { it?.actionsState() }.distinctUntilChanged()
+    }
+    val capture by states.collectAsStateWithLifecycle(
+        initialValue = remember(store) { store.activeCapture.value?.actionsState() },
+    )
     val active = capture?.takeIf { it.mode == mode } ?: return
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (active.phase == "recording") MarkHighlightButton(store, "workspace-capture-mark")
-        active.actions.forEach { action ->
+        active.actions.items.forEach { action ->
             KoePrimaryButton(
                 title = captureActionTitle(action),
                 onClick = { store.performCaptureAction(action) },

@@ -28,11 +28,11 @@ data class DjiImportState(
 
 class AndroidDjiVolumeAdapter(private val context: Context) : AndroidHostAdapter {
     private val worker = Executors.newSingleThreadExecutor()
-    private val prefs = context.getSharedPreferences("dji-case", Context.MODE_PRIVATE)
+    private val prefs by lazy { context.getSharedPreferences("dji-case", Context.MODE_PRIVATE) }
     private val reader = DjiTreeReader(context.contentResolver)
     private val stage = DjiStage(context.cacheDir) { StatFs(context.cacheDir.path).availableBytes }
-    private val status = MutableStateFlow(DjiImportState(remembered = prefs.contains("trees")))
-    val state = status.asStateFlow()
+    private val status by lazy { MutableStateFlow(DjiImportState(remembered = prefs.contains("trees"))) }
+    val state by lazy { status.asStateFlow() }
     @Volatile private var session: HostSessionStore? = null
     @Volatile private var batch: StagedBatch? = null
     private var sawActiveImport = false

@@ -49,12 +49,12 @@ data class MicrophoneSnapshot(
                 sampleCount > 0 && rate > 0 -> sampleCount.toLong() * 1_000L / rate.toLong()
                 else -> 0L
             }
-            lanes + (
-                lane to existingLane.copy(
-                    nextSequence = nextSequence,
-                    durationMs = existingLane.durationMs + laneDelta,
-                )
+            val updatedLane = existingLane.copy(
+                nextSequence = nextSequence,
+                durationMs = existingLane.durationMs + laneDelta,
             )
+            if (lanes.size == 1) java.util.Collections.singletonMap(lane, updatedLane)
+            else lanes + (lane to updatedLane)
         } else {
             lanes
         }

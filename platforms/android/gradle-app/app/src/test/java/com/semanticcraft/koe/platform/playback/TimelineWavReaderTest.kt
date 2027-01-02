@@ -3,8 +3,10 @@ package com.semanticcraft.koe.platform.playback
 import com.semanticcraft.koe.core.PlaybackAssetSnapshot
 import com.semanticcraft.koe.core.PlaybackSegmentSnapshot
 import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -75,6 +77,54 @@ class TimelineWavReaderTest {
 
     private fun le32(value: Int): ByteArray =
         ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array()
+
+    @Test
+    fun bulkReadsMatchEverySampleAcrossWindowsShortTailAndReverseSeeks() = withTempDir { dir ->
+        for (channels in 1..2) {
+            val window = 32768 / (2 * channels)
+            val frames = window * 3 + 17
+            val samples = ShortArray(frames * channels) { (it * 977 - 32_768).toShort() }
+            val file = File(dir, "windows.wav")
+            writeWav(file, 16_000, channels, samples, preFmtChunks = listOf("JUNK" to byteArrayOf(1)))
+            TimelineWavReader(PlaybackAssetSnapshot(audioPath = file.path)).use { reader ->
+                fun checkRead(start: Int, requested: Int) {
+                    reader.seekToFrame(start.toLong())
+                    val actual = ShortArray(requested * channels) { 123 }
+                    val count = minOf(frames - start, requested)
+                    assertEquals(count, reader.readFrames(actual, requested))
+                    val expected = ShortArray(actual.size) { 123 }
+                    samples.copyInto(expected, 0, start * channels, (start + count) * channels)
+                    assertArrayEquals(expected, actual)
+                }
+                checkRead(0, window - 3)
+                checkRead(window - 3, window + 9)
+                checkRead(frames - 7, 41)
+                checkRead(window + 1, 17)
+                checkRead(3, 2 * window + 1)
+            }
+        }
+    }
+
+    @Test
+    fun cachedPrefixSurvivesSourceMutationButPartialRefillThrowsEof() = withTempDir { dir ->
+        val file = File(dir, "short.wav")
+        val samples = ShortArray(16_400) { (it + 7).toShort() }
+        writeWav(file, 16_000, 1, samples)
+        TimelineWavReader(PlaybackAssetSnapshot(audioPath = file.path)).use { reader ->
+            val out = ShortArray(1)
+            assertEquals(1, reader.readFrames(out, 1))
+            RandomAccessFile(file, "rw").use { writer ->
+                val data = writer.length() - samples.size * 2
+                writer.seek(data + 32766)
+                writer.writeShort(0)
+                writer.setLength(data + 32771)
+            }
+            reader.seekToFrame(16_383)
+            assertEquals(1, reader.readFrames(out, 1))
+            assertEquals(samples[16_383], out[0])
+            assertThrows(EOFException::class.java) { reader.readFrames(ShortArray(16), 16) }
+        }
+    }
 
     @Test
     fun continuousMonoWavReadsAcrossExtraChunksSeeksAccuratelyAndStopsAtEof() = withTempDir { dir ->

@@ -1,6 +1,13 @@
 package com.semanticcraft.koe.platform
 
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Context
+import android.content.pm.ProviderInfo
+import android.database.MatrixCursor
+import android.net.Uri
+import android.os.Bundle
+import android.provider.DocumentsContract
 import androidx.core.net.toUri
 import com.semanticcraft.koe.bridge.KoeNativeBridge
 import com.semanticcraft.koe.core.HostBridgeClient
@@ -12,6 +19,7 @@ import com.semanticcraft.koe.core.InboxSyncSnapshot
 import com.semanticcraft.koe.core.PcmIngestReceipt
 import com.semanticcraft.koe.core.PcmIngestStatus
 import com.semanticcraft.koe.core.PlaybackProgressReceipt
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
@@ -30,7 +38,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowContentResolver
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -123,6 +133,101 @@ class TextInboxSyncBridgeTest {
         override fun sessionDrainBleTx(handle: Long): ByteArray = ByteArray(0)
         override fun sessionDrainLocalAsr(handle: Long): ByteArray = ByteArray(0)
         override fun sessionPollTimers(handle: Long, elapsedMs: Long, nowEpochSec: Long): Long = current.generation
+    }
+
+    @Test
+    fun resolverQueriesOncePerBatchAndTracksCreatedDocumentsForSameName() {
+        val dir = Files.createTempDirectory("koe-inbox-batch").toFile()
+        val app = RuntimeEnvironment.getApplication()
+        val authority = "koe.test.inbox"
+        val tree = DocumentsContract.buildTreeDocumentUri(authority, "root")
+        val outputs = mutableListOf<ByteArrayOutputStream>()
+        val deleted = mutableListOf<String>()
+        var queries = 0
+        var largestWrite = 0
+        val provider = object : ContentProvider() {
+            override fun onCreate() = true
+            override fun query(
+                uri: Uri, projection: Array<out String>?, selection: String?,
+                selectionArgs: Array<out String>?, sortOrder: String?,
+            ): MatrixCursor {
+                queries++
+                return MatrixCursor(requireNotNull(projection)).apply {
+                    addRow(arrayOf("old", "a.koepack"))
+                }
+            }
+
+            override fun call(method: String, arg: String?, extras: Bundle?): Bundle = Bundle().apply {
+                when (method) {
+                    "android:deleteDocument" -> {
+                        val uri = requireNotNull(extras?.getParcelable("uri", Uri::class.java))
+                        deleted.add(DocumentsContract.getDocumentId(uri))
+                    }
+                    "android:createDocument" -> {
+                        val uri = DocumentsContract.buildDocumentUriUsingTree(tree, "new" + outputs.size)
+                        val output = object : ByteArrayOutputStream() {
+                            override fun write(bytes: ByteArray, offset: Int, count: Int) {
+                                largestWrite = maxOf(largestWrite, count)
+                                super.write(bytes, offset, count)
+                            }
+                        }
+                        outputs.add(output)
+                        shadowOf(app.contentResolver).registerOutputStream(uri, output)
+                        putParcelable("uri", uri)
+                    }
+                    else -> error(method)
+                }
+            }
+
+            override fun getType(uri: Uri): String? = null
+            override fun insert(uri: Uri, values: ContentValues?): Uri = error("insert")
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = error("delete")
+            override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int =
+                error("update")
+        }
+        provider.attachInfo(app, ProviderInfo().also { it.authority = authority })
+        ShadowContentResolver.registerProviderInternal(authority, provider)
+        try {
+            val files = listOf("a.koepack", "b.koepack", "sub/b.koepack").mapIndexed { index, name ->
+                File(dir, name).apply {
+                    parentFile!!.mkdirs()
+                    writeBytes(ByteArray(70_001 + index) { (it + index).toByte() })
+                }
+            }
+            val sync = InboxSyncSnapshot(enabled = true, inboxDir = tree.toString(), outboxPendingFiles = files.map { it.path })
+            val snapshot = HostSnapshot.empty.copy(generation = 1, inboxSync = sync)
+            val client = RecordingInboxBridgeClient(snapshot)
+            val store = HostSessionStore(dir.path, client)
+            val adapter = TextInboxSyncBridge(ContentResolverSafInboxSink(app), ioExecutor = Executor(Runnable::run))
+            adapter.onSessionBound(store)
+            assertEquals(1, queries)
+            assertEquals(client.dispatched.toString(), listOf("old", "new1"), deleted)
+            assertEquals(3, outputs.size)
+            assertEquals(32 * 1024, largestWrite)
+            files.forEachIndexed { i, file -> assertArrayEquals(file.readBytes(), outputs[i].toByteArray()) }
+            assertEquals(3L, store.settings.value.inboxSync.exportedCount)
+            adapter.onSnapshotChanged(snapshot.copy(inboxSync = sync.copy(outboxPendingFiles = emptyList())))
+            adapter.onSnapshotChanged(snapshot)
+            assertEquals(2, queries)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun emptyQueueReturnsBeforeBuildingPendingSetOrSchedulingIo() {
+        val adapter = TextInboxSyncBridge(
+            sink = { _, _, _ -> error("unexpected write") },
+            savedTreeUriProvider = { error("unexpected directory lookup") },
+            ioExecutor = Executor { error("unexpected task") },
+        )
+        adapter.onSessionBound(HostSessionStore("/tmp/koe-empty", RecordingInboxBridgeClient()))
+        val empty = object : AbstractList<String>() {
+            override fun isEmpty() = true
+            override val size: Int get() = error("empty queue should bypass toSet")
+            override fun get(index: Int): String = error("unexpected access")
+        }
+        adapter.onSnapshotChanged(HostSnapshot.empty.copy(inboxSync = InboxSyncSnapshot(enabled = true, outboxPendingFiles = empty)))
     }
 
     @Test

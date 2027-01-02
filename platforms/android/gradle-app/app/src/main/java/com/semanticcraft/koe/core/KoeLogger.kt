@@ -98,12 +98,27 @@ object KoeLogger {
         error: Throwable? = null,
     ): String = record(DiagnosticLogLevel.ERROR, tag, operation, message, errorCode, error)
 
+    private fun normalizeLine(message: String): String {
+        val first = message.indexOfFirst { it == '\r' || it == '\n' || it == '\t' }
+        if (first < 0) return message
+        val chars = message.toCharArray()
+        var read = first
+        var write = first
+        while (read < chars.size) {
+            chars[write++] = when (val ch = chars[read++]) {
+                '\r' -> {
+                    if (read < chars.size && chars[read] == '\n') read++
+                    ' '
+                }
+                '\n', '\t' -> ' '
+                else -> ch
+            }
+        }
+        return String(chars, 0, write)
+    }
+
     fun redact(message: String): String {
-        val singleLine = message
-            .replace("\r\n", " ")
-            .replace('\n', ' ')
-            .replace('\r', ' ')
-            .replace('\t', ' ')
+        val singleLine = normalizeLine(message)
         val noJsonAuth = jsonAuthorizationRegex.replace(singleLine, "\"authorization\":\"[REDACTED]\"")
         val noKvAuth = kvAuthorizationRegex.replace(noJsonAuth, "Authorization$1 [REDACTED]")
         val noBearer = bearerRegex.replace(noKvAuth, "Bearer [REDACTED]")
@@ -125,12 +140,12 @@ object KoeLogger {
     internal class PendingError(
         private val tag: String,
         private val operation: String,
-        private val message: String,
+        message: String,
         private val errorCode: String?,
-        private val error: Throwable? = null,
+        error: Throwable? = null,
     ) {
         val detail: String = formatDetail(message, error)
-        fun emit() { e(tag, operation, message, errorCode, error) }
+        fun emit() { recordRedacted(DiagnosticLogLevel.ERROR, tag, operation, detail, errorCode) }
     }
 
     @OptIn(ExperimentalSerializationApi::class)
@@ -158,7 +173,16 @@ object KoeLogger {
         errorCode: String?,
         error: Throwable?,
     ): String {
-        val redactedMessage = formatDetail(message, error)
+        return recordRedacted(level, tag, operation, formatDetail(message, error), errorCode)
+    }
+
+    private fun recordRedacted(
+        level: DiagnosticLogLevel,
+        tag: String,
+        operation: String,
+        redactedMessage: String,
+        errorCode: String?,
+    ): String {
         val redactedCode = errorCode?.let(::redact)
         val entry = DiagnosticLogEntry(
             timestampEpochMs = System.currentTimeMillis().coerceAtLeast(0L),

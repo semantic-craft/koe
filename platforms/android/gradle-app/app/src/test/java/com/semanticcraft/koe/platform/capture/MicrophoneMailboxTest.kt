@@ -2,11 +2,66 @@ package com.semanticcraft.koe.platform.capture
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Test
 
 class MicrophoneMailboxTest {
+    @Test
+    fun prefixDefinesValueAndSlotStorageIsReusedOnlyAfterAck() {
+        val mailbox = MicrophoneMailbox(0, limit = 1)
+        mailbox.append(CapturedPcm(shortArrayOf(1, 2, 3), 10))
+        val storage = requireNotNull(mailbox.peek()).pcm.samples
+        mailbox.acknowledge(0)
+        mailbox.append(CapturedPcm(shortArrayOf(4, 5, 6, 7), 20, sampleCount = 2))
+        val short = requireNotNull(mailbox.peek()).pcm
+        assertSame(storage, short.samples)
+        val expected = CapturedPcm(shortArrayOf(4, 5), 20)
+        assertEquals(expected, short)
+        assertEquals(expected.hashCode(), short.hashCode())
+        assertNotEquals(short, short.copy(sampleCount = 3))
+        assertNotEquals(short, short.copy(capturedStartNs = 30))
+        assertNotEquals(short, CapturedPcm(shortArrayOf(4, 9), 20))
+        mailbox.acknowledge(1)
+        mailbox.append(CapturedPcm(ShortArray(8193), 30, sampleCount = 8192))
+        val grown = requireNotNull(mailbox.peek()).pcm
+        assertNotSame(storage, grown.samples)
+        assertEquals(8192, grown.sampleCount)
+    }
+
+    @Test
+    fun invalidPrefixLengthsFailBeforeCopyingOrAdvancing() {
+        for (count in listOf(-1, 0, 3)) {
+            val mailbox = MicrophoneMailbox(0)
+            mailbox.append(CapturedPcm(ShortArray(2), 1, count))
+            assertEquals(MicrophoneMailbox.OVERFLOW_MESSAGE, mailbox.error)
+            assertNull(mailbox.peek())
+            assertEquals(0L, mailbox.finalSequence)
+        }
+    }
+
+    @Test
+    fun stalledConsumerRetainsEveryAcceptedSampleThroughOverflowAndFurtherCallbacks() {
+        val mailbox = MicrophoneMailbox(nextSequence = 0)
+        val scratch = ShortArray(1024)
+        repeat(96) { block ->
+            for (i in scratch.indices) scratch[i] = (block * 173 + i).toShort()
+            mailbox.append(CapturedPcm(scratch, block.toLong()))
+        }
+        assertEquals(MicrophoneMailbox.OVERFLOW_MESSAGE, mailbox.error)
+        assertEquals(64L, mailbox.finalSequence)
+        repeat(64) { block ->
+            val accepted = requireNotNull(mailbox.peek())
+            assertEquals(block.toLong(), accepted.sequence)
+            assertArrayEquals(ShortArray(1024) { (block * 173 + it).toShort() }, accepted.pcm.samples)
+            mailbox.acknowledge(accepted.sequence)
+        }
+        assertNull(mailbox.peek())
+    }
+
     @Test
     fun stoppedProducerKeepsAcceptedTailUntilAcknowledged() {
         val mailbox = MicrophoneMailbox(nextSequence = 0L)

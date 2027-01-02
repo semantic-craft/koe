@@ -28,39 +28,64 @@ class ContentResolverSafInboxSink(
 ) : SafInboxSink {
     override fun writePack(treeUri: String, fileName: String, bytes: ByteArray) {
         require(isValidDocumentName(fileName)) { "同步文件名无效: $fileName" }
-        val resolver = context.contentResolver
-        val tree = treeUri.toUri()
-        val treeDocId = DocumentsContract.getTreeDocumentId(tree)
-        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(tree, treeDocId)
-        val existingUri = findExistingChildDocument(resolver, tree, treeDocId, fileName)
-        var createdFresh = false
-        val targetUri = if (existingUri != null) {
-            val deleted = runCatching { DocumentsContract.deleteDocument(resolver, existingUri) }.getOrDefault(false)
-            if (deleted) {
-                createdFresh = true
-                DocumentsContract.createDocument(resolver, parentDocUri, TextInboxSyncBridge.PACK_MIME_TYPE, fileName)
+        Directory(treeUri).write(fileName) { it.write(bytes) }
+    }
+
+    // Each drain owns its directory snapshot and scratch buffer. Skipped packs do no SAF I/O.
+    internal fun batchWriter(treeUri: String): (File) -> Unit {
+        val directory by lazy(LazyThreadSafetyMode.NONE) { Directory(treeUri) }
+        val buffer by lazy(LazyThreadSafetyMode.NONE) { ByteArray(32 * 1024) }
+        return { file ->
+            val fileName = file.name
+            require(isValidDocumentName(fileName)) { "同步文件名无效: $fileName" }
+            file.inputStream().use { input ->
+                directory.write(fileName) { output ->
+                    val bytes = buffer
+                    while (true) {
+                        val count = input.read(bytes)
+                        if (count < 0) break
+                        output.write(bytes, 0, count)
+                    }
+                }
+            }
+        }
+    }
+
+    private inner class Directory(treeUri: String) {
+        private val resolver = context.contentResolver
+        private val tree = treeUri.toUri()
+        private val treeDocId = DocumentsContract.getTreeDocumentId(tree)
+        private val parent = DocumentsContract.buildDocumentUriUsingTree(tree, treeDocId)
+        private val children = queryChildren(resolver, tree, treeDocId)
+
+        fun write(fileName: String, writeContent: (OutputStream) -> Unit) {
+            val existing = children[fileName]?.let { DocumentsContract.buildDocumentUriUsingTree(tree, it) }
+            val create = existing == null || delete(fileName, existing)
+            val target = if (create) {
+                DocumentsContract.createDocument(resolver, parent, TextInboxSyncBridge.PACK_MIME_TYPE, fileName)
                     ?: throw IOException("无法在同步目录创建文件: $fileName")
             } else {
-                existingUri
+                requireNotNull(existing)
             }
-        } else {
-            createdFresh = true
-            DocumentsContract.createDocument(resolver, parentDocUri, TextInboxSyncBridge.PACK_MIME_TYPE, fileName)
-                ?: throw IOException("无法在同步目录创建文件: $fileName")
+            try {
+                if (create) children[fileName] = DocumentsContract.getDocumentId(target)
+                val output = openTruncatingOutputStream(resolver, target, requireTruncate = !create)
+                    ?: throw IOException("无法打开同步文件输出流: $fileName")
+                output.use { stream ->
+                    writeContent(stream)
+                    stream.flush()
+                }
+            } catch (error: Exception) {
+                if (create) delete(fileName, target)
+                if (error is IOException) throw error
+                throw IOException(error.message ?: TextInboxSyncBridge.DEFAULT_WRITE_ERROR, error)
+            }
         }
-        try {
-            val output = openTruncatingOutputStream(resolver, targetUri, requireTruncate = !createdFresh)
-                ?: throw IOException("无法打开同步文件输出流: $fileName")
-            output.use { stream ->
-                stream.write(bytes)
-                stream.flush()
-            }
-        } catch (error: Exception) {
-            if (createdFresh) {
-                runCatching { DocumentsContract.deleteDocument(resolver, targetUri) }
-            }
-            if (error is IOException) throw error
-            throw IOException(error.message ?: TextInboxSyncBridge.DEFAULT_WRITE_ERROR, error)
+
+        private fun delete(fileName: String, uri: Uri): Boolean {
+            val deleted = runCatching { DocumentsContract.deleteDocument(resolver, uri) }.getOrDefault(false)
+            if (deleted) children.remove(fileName)
+            return deleted
         }
     }
 
@@ -72,12 +97,12 @@ class ContentResolverSafInboxSink(
             fileName != "." &&
             fileName != ".."
 
-    private fun findExistingChildDocument(
+    private fun queryChildren(
         resolver: ContentResolver,
         treeUri: Uri,
         treeDocId: String,
-        fileName: String,
-    ): Uri? = runCatching {
+    ): MutableMap<String, String> = runCatching {
+        val children = HashMap<String, String>()
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
         resolver.query(
             childrenUri,
@@ -91,16 +116,15 @@ class ContentResolverSafInboxSink(
         )?.use { cursor ->
             val idIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameIndex = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            if (idIndex < 0 || nameIndex < 0) return@use null
+            if (idIndex < 0 || nameIndex < 0) return@use
             while (cursor.moveToNext()) {
-                if (!cursor.isNull(nameIndex) && cursor.getString(nameIndex) == fileName && !cursor.isNull(idIndex)) {
-                    val docId = cursor.getString(idIndex)
-                    return@use DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                if (!cursor.isNull(nameIndex) && !cursor.isNull(idIndex)) {
+                    children.putIfAbsent(cursor.getString(nameIndex), cursor.getString(idIndex))
                 }
             }
-            null
         }
-    }.getOrNull()
+        children
+    }.getOrElse { HashMap() }
 
     private fun openTruncatingOutputStream(
         resolver: ContentResolver,
@@ -180,8 +204,11 @@ class TextInboxSyncBridge(
                 return
             }
             val pending = inboxSync.outboxPendingFiles
+            if (pending.isEmpty()) {
+                settledByPath.clear()
+                return
+            }
             settledByPath.keys.retainAll(pending.toSet())
-            if (pending.isEmpty()) return
             val resolvedTreeUri = inboxSync.inboxDir?.takeIf { it.isNotBlank() }
                 ?: savedTreeUri()
                 ?: return
@@ -198,9 +225,10 @@ class TextInboxSyncBridge(
         val (treeUri, candidates) = batch
         try {
             ioExecutor.execute {
+                val writeFile = (sink as? ContentResolverSafInboxSink)?.batchWriter(treeUri)
                 for (srcPath in candidates) {
                     try {
-                        exportSinglePack(targetStore, treeUri, srcPath)
+                        exportSinglePack(targetStore, treeUri, srcPath, writeFile)
                     } finally {
                         synchronized(lock) {
                             inFlightPaths.remove(srcPath)
@@ -216,7 +244,12 @@ class TextInboxSyncBridge(
         }
     }
 
-    private fun exportSinglePack(targetStore: HostSessionStore, treeUri: String, srcPath: String) {
+    private fun exportSinglePack(
+        targetStore: HostSessionStore,
+        treeUri: String,
+        srcPath: String,
+        writeFile: ((File) -> Unit)?,
+    ) {
         if (!isStoreBound(targetStore)) return
         val srcFile = File(srcPath)
         if (runCatching { Files.isSymbolicLink(srcFile.toPath()) }.getOrDefault(true)) return
@@ -238,8 +271,11 @@ class TextInboxSyncBridge(
         if (shouldSkip) return
 
         try {
-            val bytes = srcFile.readBytes()
-            sink.writePack(treeUri, fileName, bytes)
+            if (writeFile != null) {
+                writeFile(srcFile)
+            } else {
+                sink.writePack(treeUri, fileName, srcFile.readBytes())
+            }
             val shouldAck = synchronized(lock) {
                 if (boundStore === targetStore) {
                     settledByPath[srcPath] = SettledExport(

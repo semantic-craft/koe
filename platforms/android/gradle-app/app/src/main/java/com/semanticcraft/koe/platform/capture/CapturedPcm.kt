@@ -5,14 +5,24 @@ import com.semanticcraft.koe.core.MicrophoneSnapshot
 data class CapturedPcm(
     val samples: ShortArray,
     val capturedStartNs: Long,
+    val sampleCount: Int = samples.size,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is CapturedPcm) return false
-        return capturedStartNs == other.capturedStartNs && samples.contentEquals(other.samples)
+        if (capturedStartNs != other.capturedStartNs || sampleCount != other.sampleCount) return false
+        if (sampleCount > samples.size || sampleCount > other.samples.size) return false
+        for (i in 0 until sampleCount) {
+            if (samples[i] != other.samples[i]) return false
+        }
+        return true
     }
 
-    override fun hashCode(): Int = 31 * samples.contentHashCode() + capturedStartNs.hashCode()
+    override fun hashCode(): Int {
+        var hash = 31 * capturedStartNs.hashCode() + sampleCount
+        for (i in 0 until minOf(sampleCount, samples.size)) hash = 31 * hash + samples[i]
+        return hash
+    }
 }
 
 data class CaptureSession(
@@ -50,6 +60,7 @@ data class CaptureIdentity(
 interface AndroidMicrophoneSource {
     fun requestPermission(onResult: (Boolean) -> Unit)
 
+    /** The samples passed to onChunk are borrowed only until the callback returns. */
     fun start(
         inputId: String,
         expectedSampleRate: Int?,
@@ -84,6 +95,7 @@ class MicrophoneMailbox(
 
     private val lock = Any()
     private val ring = arrayOfNulls<Block>(limit.coerceAtLeast(1))
+    private val slotSamples = arrayOfNulls<ShortArray>(ring.size)
     private var head = 0
     private var count = 0
     private var sequence = nextSequence
@@ -93,13 +105,17 @@ class MicrophoneMailbox(
     fun append(pcm: CapturedPcm) {
         synchronized(lock) {
             if (closed) return
-            if (pcm.samples.isEmpty() || pcm.samples.size > MAX_CHUNK_SAMPLES || count >= limit) {
+            val size = pcm.sampleCount
+            if (size !in 1..minOf(pcm.samples.size, MAX_CHUNK_SAMPLES) || count >= limit) {
                 failure = OVERFLOW_MESSAGE
                 closed = true
                 return
             }
             val tail = (head + count) % ring.size
-            ring[tail] = Block(sequence = sequence, pcm = pcm)
+            val samples = slotSamples[tail]?.takeIf { it.size >= size }
+                ?: ShortArray(size).also { slotSamples[tail] = it }
+            System.arraycopy(pcm.samples, 0, samples, 0, size)
+            ring[tail] = Block(sequence, CapturedPcm(samples, pcm.capturedStartNs, size))
             count += 1
             sequence += 1L
         }
@@ -132,6 +148,7 @@ class MicrophoneMailbox(
         }
     }
 
+    /** The head slot remains owned by the consumer until acknowledge. */
     fun peek(): Block? = synchronized(lock) {
         if (count > 0) ring[head] else null
     }

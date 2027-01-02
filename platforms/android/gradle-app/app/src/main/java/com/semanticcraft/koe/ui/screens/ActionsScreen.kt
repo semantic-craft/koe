@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -50,28 +51,36 @@ fun ActionsScreen(
     onOpenSource: (SourceSnapshot) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val tasks by store.tasks.collectAsStateWithLifecycle()
-    val memories by store.memories.collectAsStateWithLifecycle()
     val colors = KoeTheme.colors
     var selectedSegment by rememberSaveable { mutableStateOf(ActionsSegment.TASKS) }
 
     var filter by rememberSaveable(selectedSegment) { mutableStateOf("活跃") }
-    val activeTasks = tasks.filter {
-        when (filter) {
-            "已忽略" -> it.state == "dismissed"
-            "已完成" -> it.completed && it.state == "accepted"
-            "待处理" -> !it.completed && it.state != "dismissed"
-            else -> it.state != "dismissed"
+    val activeTasks = if (selectedSegment == ActionsSegment.TASKS) {
+        val tasks by store.tasks.collectAsStateWithLifecycle()
+        remember(tasks, filter) {
+            tasks.filter {
+                when (filter) {
+                    "已忽略" -> it.state == "dismissed"
+                    "已完成" -> it.completed && it.state == "accepted"
+                    "待处理" -> !it.completed && it.state != "dismissed"
+                    else -> it.state != "dismissed"
+                }
+            }
         }
-    }
-    val activeMemories = memories.filter {
-        when (filter) {
-            "已忽略" -> it.state == "dismissed"
-            "已记住" -> it.state == "accepted"
-            "待确认" -> it.state == "proposed"
-            else -> it.state != "dismissed"
+    } else emptyList()
+    val activeMemories = if (selectedSegment == ActionsSegment.MEMORIES) {
+        val memories by store.memories.collectAsStateWithLifecycle()
+        remember(memories, filter) {
+            memories.filter {
+                when (filter) {
+                    "已忽略" -> it.state == "dismissed"
+                    "已记住" -> it.state == "accepted"
+                    "待确认" -> it.state == "proposed"
+                    else -> it.state != "dismissed"
+                }
+            }
         }
-    }
+    } else emptyList()
 
     Column(
         modifier = modifier

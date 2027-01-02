@@ -247,18 +247,7 @@ open class KoeApplication : Application() {
                     verificationTrace = BuildConfig.DEBUG && debugWorkspace != null,
                     commandExecutor = commandExecutor,
                 )
-                created.openSession()
-                created.sendEventSync(
-                    HostAdapterEvent.SyncAppMetadata(
-                        version = BuildConfig.VERSION_NAME,
-                        build = BuildConfig.VERSION_CODE.toString(),
-                        platform = "android",
-                        hostDisplayName = "Android",
-                        supportsSystemAudio = false,
-                        supportsSelfUpdate = BuildConfig.ALLOW_SELF_UPDATE,
-                        nativeSpeechLabel = "Android 本机",
-                    ),
-                )
+                openLaunchSession(created)
                 currentStore = created
                 newlyCreated = true
                 created
@@ -336,6 +325,22 @@ open class KoeApplication : Application() {
         const val DEFAULT_WORKSPACE_DIR = "KoeWorkspace"
         const val CREDENTIALS_DIR_NAME = "koe-credentials"
         const val TRACE_FILE_NAME = "koe-trace.json"
+
+        internal fun openLaunchSession(created: HostSessionStore) {
+            if (created.openSession(refreshInitialSnapshot = false)) {
+                created.sendInitialEventOrRefreshSync(
+                    HostAdapterEvent.SyncAppMetadata(
+                        version = BuildConfig.VERSION_NAME,
+                        build = BuildConfig.VERSION_CODE.toString(),
+                        platform = "android",
+                        hostDisplayName = "Android",
+                        supportsSystemAudio = false,
+                        supportsSelfUpdate = BuildConfig.ALLOW_SELF_UPDATE,
+                        nativeSpeechLabel = "Android 本机",
+                    ),
+                )
+            }
+        }
 
         internal fun resolveSafeWorkspaceDir(baseDir: File, rawSubpath: String?): File {
             val fallback = File(baseDir, DEFAULT_WORKSPACE_DIR)

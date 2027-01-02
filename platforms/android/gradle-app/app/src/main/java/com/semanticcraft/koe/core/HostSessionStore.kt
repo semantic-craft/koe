@@ -22,6 +22,8 @@ class HostSessionStore(
 ) {
     internal val stateLock = Any()
     private var currentSnapshot: HostSnapshot = HostSnapshot.empty
+    private var cachedLiveSegmentsRef: List<SegmentSnapshot>? = null
+    private var cachedLiveMaxEndMs = 0L
     private var publishSequence: Long = 0L
     private var sessionEpoch: Long = 0L
     private var lastProjectedNowSec: Long = 0L
@@ -72,7 +74,9 @@ class HostSessionStore(
 
     init { if (autoOpen) openSession() }
 
-    fun openSession(): Boolean {
+    fun openSession(): Boolean = openSession(refreshInitialSnapshot = true)
+
+    internal fun openSession(refreshInitialSnapshot: Boolean): Boolean {
         var pendingLog: KoeLogger.PendingError? = null
         val opened = synchronized(stateLock) {
             if (handle != 0L) return true
@@ -99,8 +103,10 @@ class HostSessionStore(
         }
         pendingLog?.emit()
         if (!opened) return false
-        refreshSnapshot()
-        onStateMutated?.invoke()
+        if (refreshInitialSnapshot) {
+            refreshSnapshot()
+            onStateMutated?.invoke()
+        }
         return true
     }
 
@@ -216,7 +222,7 @@ class HostSessionStore(
     }
 
     fun sendReturningError(command: HostCommand, nowEpochSec: Long = 0L): String? =
-        encodeAndDispatch("command", command.commandType, nowEpochSec, command::toJsonString)
+        encodeAndDispatch("command", command.commandType, nowEpochSec, command::toJsonString)?.error
 
     fun send(event: HostAdapterEvent, nowEpochSec: Long = 0L, afterDispatch: (() -> Unit)? = null) {
         enqueueOrRun {
@@ -229,10 +235,17 @@ class HostSessionStore(
         encodeAndDispatch("event", event.eventType, nowEpochSec, event::toJsonString)
     }
 
+    internal fun sendInitialEventOrRefreshSync(event: HostAdapterEvent, nowEpochSec: Long = 0L) {
+        val result = encodeAndDispatch("event", event.eventType, nowEpochSec, event::toJsonString, notifyMutated = false)
+        if (result?.accepted != true) refreshSnapshot(nowEpochSec)
+        onStateMutated?.invoke()
+    }
+
     private fun encodeAndDispatch(
         traceKind: String, name: String, nowEpochSec: Long, encode: () -> String,
+        notifyMutated: Boolean = true,
         canDispatchLocked: () -> Boolean = { true },
-    ): String? {
+    ): ApplySnapshotResult? {
         val json = try {
             encode()
         } catch (error: Exception) {
@@ -243,9 +256,9 @@ class HostSessionStore(
                 recordTraceLocked(kind = traceKind, name = name, errorDetail = detail)
             }
             onTraceUpdated?.invoke()
-            return message
+            return ApplySnapshotResult(false, error = message)
         }
-        return dispatchEncodedJson(json, traceKind, name, nowEpochSec, canDispatchLocked)
+        return dispatchEncodedJson(json, traceKind, name, nowEpochSec, notifyMutated, canDispatchLocked)
     }
 
     val canReleaseToPhone: Boolean get() = today.value.picker?.canReleaseToPhone ?: (device.value.transferPhase != "pulling_offline")
@@ -335,8 +348,14 @@ class HostSessionStore(
             if (raw.status == PcmIngestStatus.ACCEPTED && !raw.needsFullSnapshot &&
                 raw.prevGeneration == currentSnapshot.generation && requestGate.acceptRustGeneration(raw.generation)
             ) {
+                val segments = currentSnapshot.workspaces?.liveMinutes?.segments
+                if (segments !== cachedLiveSegmentsRef) {
+                    cachedLiveMaxEndMs = segments?.maxOfOrNull { it.endMs } ?: 0L
+                    cachedLiveSegmentsRef = segments
+                }
                 val next = currentSnapshot.updatingMicrophoneProgress(
                     raw.generation, lane, raw.nextSequence, raw.durationMs, raw.level, sampleCount,
+                    precomputedMaxSegmentEndMs = cachedLiveMaxEndMs,
                 )
                 publishedSeq = commitFastPathLocked(next, raw.nowEpochSec)
                 slices.updateMicrophoneProgress(next.activeCapture, next.workspaces?.liveMinutes?.coverage)
@@ -452,11 +471,11 @@ class HostSessionStore(
 
     private fun dispatchEncodedJson(
         json: String, traceKind: String, commandType: String, nowEpochSec: Long,
-        canDispatchLocked: () -> Boolean = { true },
-    ): String? {
+        notifyMutated: Boolean, canDispatchLocked: () -> Boolean,
+    ): ApplySnapshotResult? {
         var nullFailure: ApplySnapshotResult? = null
         val pending = synchronized(stateLock) {
-            if (handle == 0L) return "工作区未打开。"
+            if (handle == 0L) return ApplySnapshotResult(false, error = "工作区未打开。")
             if (!canDispatchLocked()) return null
             if (resumeLiveOnCommand && traceKind == "command") {
                 requestGate.reset(0)
@@ -475,8 +494,8 @@ class HostSessionStore(
                 PendingSnapshotDecode(json = response, sessionEpoch = sessionEpoch, projectedNowSec = effectiveNow)
             }
         }
-        if (pending == null) return nullFailure?.let { finishApplyResult(it, notifyMutated = true, notifyTrace = true).error }
-        return decodeAndCommitTraced(pending, traceKind, commandType, notifyMutated = true)?.error
+        if (pending == null) return nullFailure?.let { finishApplyResult(it, notifyMutated, notifyTrace = true) }
+        return decodeAndCommitTraced(pending, traceKind, commandType, notifyMutated)
     }
 
     private fun decodeAndCommitTraced(
@@ -528,6 +547,11 @@ class HostSessionStore(
         }
         if (projectedNowSec > 0L) lastProjectedNowSec = projectedNowSec
         if (decoded != currentSnapshot || resetGate) {
+            // Release the previous transcript even if capture stops before the next PCM block.
+            if (decoded.workspaces?.liveMinutes?.segments !== cachedLiveSegmentsRef) {
+                cachedLiveSegmentsRef = null
+                cachedLiveMaxEndMs = 0L
+            }
             currentSnapshot = decoded
             publishSequence += 1L
             slices.reconcile(decoded, nativeError)
