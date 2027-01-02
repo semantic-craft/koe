@@ -54,16 +54,26 @@ impl KoeRuntime {
             })
     }
 
-    pub(crate) fn pending_members(&self, id: &str) -> Vec<String> {
+    fn speech_members<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a crate::RecordHeader> {
         let note = self.store.voice_note_for_record(id);
         note.into_iter()
             .flat_map(|n| n.members.iter().map(|m| m.record_id.as_str()))
             .chain(note.is_none().then_some(id))
             .filter_map(|id| self.store.record_header(id))
+            .filter(|r| r.is_live() && !r.is_analysis_pending())
+    }
+
+    // A restored note may have no queue entry, and its entry segment may be complete.
+    pub(crate) fn selected_speech_member(&self) -> Option<&str> {
+        self.speech_members(self.selection.location.record.as_deref()?)
+            .find(|r| Self::transcription_incomplete(r))
+            .map(|r| r.id())
+    }
+
+    pub(crate) fn pending_members(&self, id: &str) -> Vec<String> {
+        self.speech_members(id)
             .filter(|r| {
-                r.is_live()
-                    && !r.is_analysis_pending()
-                    && self.needs_transcription(r)
+                self.needs_transcription(r)
                     && !self.processing.has_pending_transcription(r.id())
                     && !self.speech.record_status(r.id()).is_active_capture
             })
@@ -113,6 +123,8 @@ impl KoeRuntime {
             .cloned()
             .collect();
         let cloud = engine == SpeechEngine::Cloud;
+        let was_cloud_allowed =
+            self.store.state().provider.meeting_audio_policy == MeetingAudioPolicy::CloudAllowed;
         let apply = |w: &mut koe_engine::product::ProductWorkspace| {
             let mut config = w.provider_configuration().clone();
             config.speech_engine = engine.clone();
@@ -131,6 +143,11 @@ impl KoeRuntime {
             self.commit_records(&rebind, apply)?;
         }
         if cloud {
+            // Consent covers the selected members below and future audio only.
+            if !was_cloud_allowed {
+                self.processing.auto_transcribe.clear();
+                self.processing.pending_retry_record_id = None;
+            }
             self.processing.clear_audio_policy_error();
         } else if prepare || self.speech.apple_state() != Readiness::Ready {
             // A fresh check must not admit work on the previous readiness report.
@@ -150,7 +167,7 @@ impl KoeRuntime {
                     .record_header(&id)
                     .is_some_and(|r| r.is_transcription_interrupted_or_failed())
             {
-                self.start_transcription(&id)?;
+                self.start_member_transcription(&id)?;
                 self.processing.dequeue_auto_transcribe(&id);
             } else {
                 queued.push(id);

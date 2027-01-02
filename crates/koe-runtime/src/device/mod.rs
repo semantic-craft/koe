@@ -439,7 +439,21 @@ impl DeviceHub {
         if (self.session.device_recording_active || self.session.active_is_realtime)
             && (!self.manual_pull_queue.is_empty() || self.allow_historical_auto_pull)
         {
-            self.clear_pull_requests();
+            if self.queued_transcribe_device_key.is_some()
+                && self.queued_transcribe_device_key.as_deref() == self.catalog_history.confirmed_owner()
+            {
+                // The scheduler waits for realtime to end. Keep only accepted user requests.
+                self.manual_pull_queue
+                    .retain(|id| self.queued_transcribe_files.contains_key(id));
+                self.manual_pull_durations
+                    .retain(|id, _| self.queued_transcribe_files.contains_key(id));
+                self.manual_pull_known_trashed
+                    .retain(|id, _| self.queued_transcribe_files.contains_key(id));
+                self.allow_historical_auto_pull = false;
+                self.auto_pull_idle_key = None;
+            } else {
+                self.clear_pull_requests();
+            }
         }
         if !self.session.is_offline_pull_suspended() {
             self.preempting = false;
@@ -934,6 +948,22 @@ impl DeviceHub {
         if self.queued_transcribe_files.is_empty() {
             self.queued_transcribe_device_key = None;
         }
+    }
+
+    pub(crate) fn take_failed_transcribe_pull(&mut self) -> Option<String> {
+        let transfer = self.session.transfer;
+        let id = transfer.file_id;
+        if transfer.phase != TransferPhaseTag::Failed
+            || self.session.is_offline_pull_suspended()
+            || !self.queued_for_transcribe(id)
+        {
+            return None;
+        }
+        self.finish_transcribe_file(id);
+        self.manual_pull_queue.retain(|&queued| queued != id);
+        self.manual_pull_durations.remove(&id);
+        self.manual_pull_known_trashed.remove(&id);
+        Some(format!("录音取回失败（设备错误 {}），请重试。", transfer.error_code))
     }
 
     // None preserves the original DeviceDownload FIFO. Some represents a request to transcribe.

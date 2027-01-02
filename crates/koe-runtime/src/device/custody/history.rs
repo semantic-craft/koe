@@ -290,12 +290,17 @@ impl CatalogHistory {
 
     // A second device can contain byte-identical audio. Its own successful
     // pull is evidence even when content addressing reused the same record.
-    pub(super) fn received_record(&mut self, id: u32, record: &str) {
-        if let Some(entry) = self
-            .device
-            .as_ref()
-            .and_then(|key| self.disk.entry_mut(key, id))
-        {
+    pub(super) fn received_record(
+        &mut self,
+        file: &koe_engine::session::RecordingEntry,
+        record: &str,
+        now: u64,
+    ) {
+        if let Some(key) = &self.device {
+            let listing = self.disk.devices.entry(key.clone()).or_default();
+            let entry = listing.entries.entry(file.id).or_default();
+            entry.duration_ms = u32::try_from(file.duration_ms).unwrap_or(u32::MAX);
+            entry.last_seen = now;
             entry.record = Some(record.to_owned());
             entry.saved = true;
             self.revision = None;
@@ -463,6 +468,17 @@ impl DeviceHub {
         store: &ProductStore,
         now: u64,
     ) -> Result<(), String> {
+        // A first-page pull can finish before the listing. Persist its owner
+        // without applying a partial catalog or advancing last_checked.
+        let history = &mut self.catalog_history;
+        if history.receipt_changed && !history.current && history.received.is_none() {
+            if history.unreadable {
+                return Err("录音豆历史清单不可读，已暂停自动取回，仍可手动取回".into());
+            }
+            history.disk.save(root)?;
+            history.receipt_changed = false;
+            return Ok(());
+        }
         let revision = store.state().revision;
         if let Some(disk) = self
             .catalog_history

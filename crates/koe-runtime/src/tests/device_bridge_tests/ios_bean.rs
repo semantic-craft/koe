@@ -373,3 +373,79 @@ fn ios_machine_stages_preserve_manual_all_day_and_custom_title() {
     assert!(s["detail"]["displayTitle"].is_null());
     assert_eq!(s["detail"]["title"], "周会");
 }
+
+#[test]
+fn ios_first_page_receipt_survives_restart_without_completing_catalog() {
+    let (dir, mut rt) = ios();
+    let key = connect_simulated_bean_raw(&mut rt, "bean", NOW, 0);
+    page(&mut rt, &[F, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    queue(&mut rt, F, false);
+    audio(&mut rt, &key, 0, 40);
+    let s = rt.snapshot(NOW);
+    assert_eq!(s["device"]["files"][0]["synced"], true);
+    let history = &s["device"]["catalogHistory"];
+    assert_eq!(history["current"], false);
+    assert_eq!(history["lastCheckedEpochSec"], 0);
+    let receipt = &history["entries"][0];
+    assert_eq!(receipt["id"], F);
+    assert_eq!(receipt["saved"], true);
+    assert_eq!(receipt["durationMs"], 800);
+    assert_eq!(receipt["lastSeenEpochSec"], NOW);
+    assert_eq!(receipt["recordId"], s["device"]["files"][0]["entryRecordId"]);
+    assert!(!rt.device.test_session().has_complete_catalog());
+    interrupt(&mut rt);
+    drop(rt);
+
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = HostPlatformKind::Ios;
+    let other = common::build_telemetry_rx_with(b"D3200COLLAR00002", 8, 0, 0);
+    common::connect_simulated_bean_raw(&mut rt, "other", NOW, Some(&other), false, false);
+    page(&mut rt, &[F]);
+    let s = rt.snapshot(NOW);
+    let file = &s["device"]["files"][0];
+    assert_eq!(file["synced"], false);
+    assert!(file["entryRecordId"].is_null());
+    queue(&mut rt, F, false);
+    assert_eq!(pulls(&mut rt), [(F, 0)]);
+}
+
+#[test]
+fn ios_recording_reconnect_resumes_accepted_queue_when_idle() {
+    let (_dir, mut rt) = ios();
+    connect_simulated_bean(&mut rt, "bean", NOW);
+    page(&mut rt, &[F]);
+    interrupt(&mut rt);
+    queue(&mut rt, F, false);
+    let key = connect_simulated_bean_raw(&mut rt, "again", NOW, 1);
+    assert!(pulls(&mut rt).is_empty());
+    assert!(rt.device.queued_for_transcribe(F));
+    rt.ingest_ble_chunk(&build_telemetry_rx(0, 8), NOW);
+    assert_eq!(pulls(&mut rt), [(F, 0)]);
+    audio(&mut rt, &key, 0, 40);
+    let s = rt.snapshot(NOW);
+    let id = s["device"]["files"][0]["entryRecordId"].as_str().unwrap();
+    assert_eq!(s["speech"]["pendingRetryRecordId"], id);
+}
+
+#[test]
+fn ios_terminal_pull_failure_clears_queue_and_allows_retry() {
+    let (_dir, mut rt) = ios();
+    connect_simulated_bean(&mut rt, "bean", NOW);
+    page(&mut rt, &[F]);
+    queue(&mut rt, F, true);
+    assert_eq!(pulls(&mut rt), [(F, 0)]);
+    let mut head = F.to_le_bytes().to_vec();
+    head.extend_from_slice(&u32::MAX.to_le_bytes());
+    head.push(1);
+    rt.ingest_ble_chunk(&build_rx_frame(0x1a, 0x07, &head), NOW);
+    let s = rt.snapshot(NOW);
+    let device = &s["device"];
+    assert_eq!(device["transferPhase"], "failed");
+    assert_eq!(device["transferErrorCode"], 1);
+    let file = &device["files"][0];
+    assert_ne!(file["queuedForTranscribe"], true);
+    assert_ne!(file["queued"], true);
+    assert!(s["error"].as_str().is_some_and(|e| e.contains("取回")));
+    queue(&mut rt, F, true);
+    assert_eq!(pulls(&mut rt), [(F, 0)]);
+}

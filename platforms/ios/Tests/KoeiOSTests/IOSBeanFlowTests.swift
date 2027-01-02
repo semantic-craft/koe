@@ -34,7 +34,7 @@ final class IOSBeanFlowTests: XCTestCase {
         provider["textSummaryConsent"] = consent
         provider["configured"] = configured
         speech["blocker"] = blocker
-        if blocker != nil { speech["pendingRetryRecordId"] = detail["id"] }
+        if blocker != nil && stage != "failed" { speech["pendingRetryRecordId"] = detail["id"] }
         detail["recordStage"] = stage
         detail["needsTextSummaryConsent"] = stage == "needs_consent"
         if longTranscript {
@@ -108,6 +108,15 @@ final class IOSBeanFlowTests: XCTestCase {
         try load("no_speech")
         XCTAssertNoThrow(try home.inspect().find(button: "重新转写"))
         XCTAssertNoThrow(try home.inspect().find(text: "未检测到说话声 · 原音已保存"))
+    }
+
+    func testInterruptedCloudRecordingOffersAppleWithoutQueuedRetry() throws {
+        try load("failed", blocker: "cloud_selected_local_only")
+        XCTAssertNil(store.settings.speech.pendingRetryRecordId)
+        let button = "改用 Apple 本机并开始转写"
+        XCTAssertNoThrow(try IOSRecordDetailView(store: store, recordId: "bean-0").inspect().find(button: button))
+        try home.inspect().find(button: button).tap()
+        XCTAssertEqual(store.recentTraceEntries.last?.name, "resolve_speech_and_transcribe")
     }
 
     func testSpeechBlockersOnHomeAndDetail() throws {

@@ -1744,7 +1744,7 @@ impl DeviceHub {
                     })
                 {
                     if let Some(last) = saved_items.back() {
-                        self.catalog_history.received_record(entry.id, &last.id);
+                        self.catalog_history.received_record(&entry, &last.id, ctx.now);
                     }
                 }
                 if is_disk_staged {
@@ -1935,7 +1935,7 @@ impl DeviceHub {
                     .is_none_or(|r| !r.is_all_day_grouped())
                 && self.session.confirm_disk_custody(receipt)
             {
-                self.catalog_history.received_record(entry.id, &id);
+                self.catalog_history.received_record(&entry, &id, ctx.now);
             }
             if is_disk_staged {
                 if let Some(st) = staging.as_ref() {

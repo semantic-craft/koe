@@ -735,7 +735,7 @@ impl KoeRuntime {
             dto.pending_retry_record_id = self.pending_speech_retry();
             dto.blocker = self.speech_blocker(
                 dto.pending_retry_record_id
-                    .or(self.selection.location.record.as_deref()),
+                    .or_else(|| self.selected_speech_member()),
             );
         }
         dto
@@ -1902,6 +1902,9 @@ impl KoeRuntime {
     }
 
     pub(crate) fn maybe_start_auto_offline_pull(&mut self) -> bool {
+        if let Some(error) = self.device.take_failed_transcribe_pull() {
+            self.set_error(error);
+        }
         if let Err(error) =
             self.device
                 .reconcile_catalog_history(&self.root, &self.store, self.last_now_sec)

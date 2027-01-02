@@ -754,3 +754,40 @@ fn ios_interrupted_binding_blocker_rebind_and_resume() {
         );
     }
 }
+
+#[test]
+fn ios_cloud_consent_excludes_previously_blocked_audio() {
+    let dir = Sandbox::new("ios-cloud-consent");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.platform.kind = crate::host::platform::HostPlatformKind::Ios;
+    let listener = deepseek_listener(&mut rt);
+    dispatch(
+        &mut rt,
+        json!({"type":"set_meeting_audio_policy","policy":"local_only"}),
+    );
+    dispatch(
+        &mut rt,
+        json!({"type":"configure_speech","engine":"apple_speech"}),
+    );
+    for (id, file) in [("earlier", 1), ("target", 2)] {
+        seed_bean_record(&mut rt, &dir.0, id, file, true);
+        rt.enqueue_speech_members(vec![id.into()]);
+    }
+    rt.drive_analysis_queue();
+    assert!(rt.processing.is_auto_transcribe_queued("earlier"));
+    assert!(listener.accept().is_err());
+    let snap = dispatch(
+        &mut rt,
+        json!({"type":"resolve_speech_and_transcribe","engine":"cloud","allowCloudAudio":true,"recordId":"target"}),
+    );
+    assert!(snap["error"].is_null(), "{}", snap["error"]);
+    assert!(!rt.processing.has_pending_transcription("earlier"));
+    assert!(!rt.processing.is_auto_transcribe_queued("earlier"));
+    assert!(rt.processing.has_pending_transcription("target"));
+    reply_deepseek(&mut rt, &listener, 0, Some("已确认"));
+    drain_deepseek(&mut rt, "target");
+    rt.drive_analysis_queue();
+    assert_eq!(rt.store.record_header("target").unwrap().segment_count(), 1);
+    assert!(!rt.processing.has_pending_transcription("earlier"));
+    assert!(listener.accept().is_err());
+}

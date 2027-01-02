@@ -1563,6 +1563,22 @@ impl KoeRuntime {
     }
 
     pub(crate) fn start_transcription(&mut self, id: &str) -> Result<(), String> {
+        if self
+            .store
+            .voice_note_for_record(id)
+            .is_some_and(|note| note.members.len() > 1)
+        {
+            let mut pending = self.pending_members(id).into_iter();
+            if let Some(first) = pending.next() {
+                self.start_member_transcription(&first)?;
+                self.enqueue_speech_members(pending.collect());
+                return Ok(());
+            }
+        }
+        self.start_member_transcription(id)
+    }
+
+    fn start_member_transcription(&mut self, id: &str) -> Result<(), String> {
         if self.device.awaiting_bean_original(&self.store, id) {
             return Err("正在核对录音豆原音，请稍后再转写".into());
         }

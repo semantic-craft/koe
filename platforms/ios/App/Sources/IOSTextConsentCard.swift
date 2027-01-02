@@ -35,8 +35,7 @@ struct IOSProcessingGuidance: View {
 
     static func hasSpeechCard(_ detail: RecordDetailSnapshot, speech: SpeechSnapshot) -> Bool {
         guard speech.blocker != nil else { return false }
-        return detail.recordStage == "pending_transcribe" ||
-            (detail.recordStage == "failed" && speech.pendingRetryRecordId == detail.id)
+        return detail.recordStage == "pending_transcribe" || detail.recordStage == "failed"
     }
 
     static func needsTextSetup(_ detail: RecordDetailSnapshot, provider: ProviderSnapshot) -> Bool {
